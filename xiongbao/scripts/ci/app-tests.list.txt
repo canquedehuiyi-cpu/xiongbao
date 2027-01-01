@@ -40,6 +40,7 @@ tests/agent-dialog-built-in-edit.test.tsx
 tests/agent-roster-error.test.tsx
 tests/agent-shared-with-you.test.ts
 tests/agents.test.ts
+tests/answer-drafts.test.tsx
 tests/answer-width.test.tsx
 tests/app-access-action.test.tsx
 tests/app-access-card.test.tsx

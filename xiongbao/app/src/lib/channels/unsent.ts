@@ -395,11 +395,19 @@ function asFound(stored: Stored): UnsentMessage {
 /** 这段对话里没发出去的、说不准的，先发的在前。正排着队、正在发的不在里面。 */
 export function unsentAt(place: UnsentPlace): UnsentMessage[] {
   return keysUnder(prefixOf(place))
-    .flatMap((key) => read(key) ?? [])
-    .filter((stored) => !isHeld(stored))
-    .map(asFound)
+    .flatMap((key) => {
+      const stored = read(key);
+      if (!stored || isHeld(stored)) return [];
+      const { hereOnly: _, ...message } = asFound(stored);
+      // 存没存进浏览器，读的时候看，不信写下的。
+      return memory.has(key) ? { ...message, hereOnly: true } : message;
+    })
     .sort((a, b) => a.at - b.at);
 }
+
+/** 浏览器没存下、只在这一页里的：关掉页面就没了。还不知道是谁的那一会儿不算，认出来以后会再存。 */
+export const isHereOnly = (place: UnsentPlace, id: string): boolean =>
+  !place.pageOnly && memory.has(keyOf(place, id));
 
 /** 一个人在哪几段对话里有没发出去的，各有几条。首页用它带人回去。 */
 export function unsentPlaces(
@@ -429,6 +437,8 @@ type Taken = {
   taken: string[];
   unclear: boolean;
   gone: string[];
+  /** 已经到了服务器、正在准备或刚开工，还没落库的。升级时旧的进程不答这一项。 */
+  arriving?: string[];
 };
 
 /** 问服务器：这些编号收到没有，这些附件还在不在，现在有没有一轮在跑。只问，不改。 */
@@ -463,11 +473,70 @@ export type Settled = {
   taken: string[];
   /** 确定没有送到的，和说不准的：对话页上不该再当作说过的话画着。 */
   missing: string[];
+  /** 还在确认的，和那句话是什么时候发的。 */
+  waiting: { id: string; since: number }[];
   /** 送到了的、还在确认的，有一轮正在服务器上跑，多半就是它。 */
   running: boolean;
+  /** 服务器上这段对话什么都没在跑。在跑的是别的一轮时，两样都是 false。 */
+  idle: boolean;
 };
 
-const NOTHING: Settled = { taken: [], missing: [], running: false };
+const NOTHING: Settled = {
+  taken: [],
+  missing: [],
+  waiting: [],
+  running: false,
+  idle: false,
+};
+
+/** 这段对话服务器上已经没有了，或者不再给这个人看：什么都不用等了。 */
+export const CONVERSATION_GONE: Settled = { ...NOTHING, idle: true };
+
+/**
+ * 服务器这一次怎么说这几个编号。不答 `arriving` 的（升级时旧的进程），有一轮在跑就当它正在路上：宁可多等一会儿，
+ * 不能请人再发一遍。答了又不在里面的，在跑的是别的一轮：不用等它，更不该请人去停它。
+ */
+function standing(answer: Taken, ids: readonly string[]) {
+  const arriving = answer.arriving ?? (answer.running ? ids : []);
+  return {
+    taken: ids.some((id) => answer.taken.includes(id)),
+    arriving: ids.some((id) => arriving.includes(id)),
+    /** 没有送到，说得准。 */
+    missing:
+      !answer.unclear && (!answer.running || answer.arriving !== undefined),
+  };
+}
+
+/**
+ * 对话页正等着的那几条，直接问服务器。不看也不改存着的那几行：另一个窗口先问到了、本人把那一行移除了，行就没了，
+ * 那一轮可能还在做。
+ */
+export async function askAfter(
+  channelId: string,
+  awaited: ReadonlyMap<string, number>,
+): Promise<Settled> {
+  const answer = await askTaken(channelId, {
+    ids: [...awaited.keys()],
+    since: Math.min(Date.now(), ...awaited.values()),
+  });
+  const settled: Settled = {
+    taken: [],
+    missing: [],
+    waiting: [],
+    running: false,
+    idle: !answer.running,
+  };
+  for (const [id, since] of awaited) {
+    const found = standing(answer, [id]);
+    if (found.taken) settled.taken.push(id);
+    else if (found.arriving) settled.waiting.push({ id, since });
+    // 说不准、又什么都没在跑：不再等，也不当作说过的话画着，和 `settleUnsent` 一样。
+    else if (found.missing || !answer.running) settled.missing.push(id);
+  }
+  settled.running =
+    answer.running && settled.taken.length + settled.waiting.length > 0;
+  return settled;
+}
 
 /**
  * 问一遍，把结果写回去。`only` 只问这几条；不给就是这段对话里没人拿着的全部。问不到时抛出，由调用的人决定怎么说。
@@ -489,21 +558,28 @@ export async function settleUnsent(
       message.attachments.some((file) => attachmentRow(file) !== undefined),
   );
   if (place.pageOnly || asking.length === 0) return NOTHING;
+  const ids = asking.flatMap((message) => message.sentAs);
   const answer = await askTaken(place.channelId, {
-    ids: asking.flatMap((message) => message.sentAs),
+    ids,
     since: Math.min(...asking.map((message) => message.at)),
     files: asking.flatMap((message) =>
       message.attachments.flatMap((file) => attachmentRow(file) ?? []),
     ),
   });
-  const taken = new Set(answer.taken);
   const gone = new Set(answer.gone);
-  const settled: Settled = { taken: [], missing: [], running: false };
+  const settled: Settled = {
+    taken: [],
+    missing: [],
+    waiting: [],
+    running: false,
+    idle: !answer.running,
+  };
   for (const message of asking) {
     // 问的这一会儿，本人可能已经删掉它，别的窗口可能已经在重发。
     const now = read(keyOf(place, message.id));
     if (!now || (!only && isHeld(now))) continue;
-    if (message.sentAs.some((id) => taken.has(id))) {
+    const found = standing(answer, message.sentAs);
+    if (found.taken) {
       settled.taken.push(...message.sentAs);
       settled.running = answer.running;
       forgetUnsent(place, message.id);
@@ -519,19 +595,22 @@ export async function settleUnsent(
         .map((file) => file.filename ?? "附件"),
     ];
     const { status, reason } = message;
-    // 已经确定没送到的不再改口：在跑的是别的一轮。
-    const verdict: Pick<UnsentMessage, "status" | "reason"> =
-      status === "unsent" || message.untraceable
+    // 确定没送到的，只有服务器说「在路上」才改口；别的一轮在跑，不算。
+    const verdict: Pick<UnsentMessage, "status" | "reason"> = found.arriving
+      ? { status: "checking", reason: ASKING_REASON }
+      : status === "unsent" || message.untraceable
         ? { status, reason }
-        : answer.running
-          ? status === "unknown"
-            ? { status, reason }
-            : { status: "checking", reason: ASKING_REASON }
-          : answer.unclear
+        : found.missing
+          ? { status: "unsent", reason: NOT_TAKEN_REASON }
+          : !answer.running || status === "unknown"
             ? { status: "unknown", reason: UNCLEAR_REASON }
-            : { status: "unsent", reason: NOT_TAKEN_REASON };
-    if (verdict.status === "checking") settled.running = true;
-    else settled.missing.push(...message.sentAs);
+            : { status: "checking", reason: ASKING_REASON };
+    if (verdict.status === "checking") {
+      settled.running = true;
+      settled.waiting.push(
+        ...message.sentAs.map((id) => ({ id, since: message.at })),
+      );
+    } else settled.missing.push(...message.sentAs);
     keepUnsent(place, {
       ...message,
       ...verdict,
@@ -554,6 +633,12 @@ export function keepAsking(
   let timer: ReturnType<typeof setTimeout> | undefined;
   let busy = false;
   let rounds = 0;
+  // 打开时还在确认的，和从这一页发出去的一样：这时排在它后面的等它。
+  for (const { id, status, sentAs } of unsentAt(place)) {
+    const as = sentAs.at(-1);
+    if (status === "checking" && as !== undefined)
+      sentFrom(place.channelId).set(id, as);
+  }
   const waiting = () =>
     unsentAt(place).some((message) => message.status === "checking");
   const look = async (first = false) => {
@@ -624,11 +709,52 @@ export type Sending = {
 };
 
 /**
+ * 每段对话里从这一页发出去（或者打开时还在确认）、还不知道送到的是哪几条，各用的哪个编号。从哪儿发的都算：输入框、通话、卡片上的按钮、
+ * 新对话的第一句。
+ */
+const sentFromHere = new Map<string, Map<string, string>>();
+function sentFrom(channelId: string): Map<string, string> {
+  const sent = sentFromHere.get(channelId) ?? new Map<string, string>();
+  sentFromHere.set(channelId, sent);
+  return sent;
+}
+
+/** 这个编号的一句，员工接下做完了：本人已经往下走了，以前没送到的那些不再拦着后面的。没收下的不算，照样拦着。 */
+export function turnWentThrough(channelId: string, sentAs: string): void {
+  const sent = sentFromHere.get(channelId);
+  for (const [id, as] of sent ?? []) if (as !== sentAs) sent?.delete(id);
+}
+
+/**
+ * 排着的这一句还不能自己走：比它先打的一句没送到，或者说不准。等那一句送到了、删掉了，或者又做完了别的一轮。
+ */
+export function waitsBehind(place: UnsentPlace, id: string): boolean {
+  const sent = sentFromHere.get(place.channelId);
+  if (!sent?.size) return false;
+  const at = read(keyOf(place, id))?.message.at ?? Number.POSITIVE_INFINITY;
+  return unsentAt(place).some(
+    (message) => sent.has(message.id) && message.at <= at,
+  );
+}
+
+/** 这一页上还有排着队的。 */
+const hasQueue = (place: UnsentPlace): boolean =>
+  keysUnder(prefixOf(place)).some((key) => {
+    const stored = read(key);
+    return stored?.holder?.page === page && stored.message.status === "queued";
+  });
+
+/** 刚断的、服务器说没做成的，正在问它收到没有：这一会儿不接着发别的。 */
+const beingAsked = new Map<string, number>();
+export const isBeingAsked = (channelId: string): boolean =>
+  (beingAsked.get(channelId) ?? 0) > 0;
+
+/**
  * 把话发出去，从按下到有结果都记着。
  *
  * 成功就忘掉。失败分两种：服务器说清楚了的（拒绝了，或者这一轮出错收尾），`box` 那一条还给输入框，错误照旧抛出；
  * 没听到回音的，和账号断开的，一条都不还：留在这里，先问服务器收到没有，再告诉本人。还回输入框的话，人会以为没发，
- * 再按一次就是让员工做第二遍。
+ * 再按一次就是让员工做第二遍。后面还排着别的，也不还：还了就没有东西拦着后面的，员工会丢下这一句先做下一句。
  */
 export async function sendUnsent(
   place: UnsentPlace,
@@ -642,6 +768,7 @@ export async function sendUnsent(
     tell?: (settled: Settled) => void;
   } = {},
 ): Promise<"sent" | "kept"> {
+  const sent = sentFrom(place.channelId);
   let sending: readonly UnsentMessage[] = parts;
   const mark = (as: string) => {
     sending = parts.map((part) => ({
@@ -651,7 +778,10 @@ export async function sendUnsent(
         ? []
         : [...part.sentAs.filter((known) => known !== as), as],
     }));
-    for (const part of sending) keepUnsent(place, part);
+    for (const part of sending) {
+      sent.set(part.id, as);
+      keepUnsent(place, part);
+    }
   };
   const before = parts.flatMap((part) => part.sentAs);
   const last = before.at(-1);
@@ -662,7 +792,11 @@ export async function sendUnsent(
     await send({ id, before, as: mark });
   } catch (error) {
     const failure = classifySendFailure(error);
-    const box = failure.keep && !place.pageOnly ? undefined : options.box?.();
+    // 员工还忙着，没有接：它没有发过，不排在别的前面。
+    if (failure.notNow) for (const part of parts) sent.delete(part.id);
+    const stays =
+      (failure.keep && !place.pageOnly) || (!failure.notNow && hasQueue(place));
+    const box = stays ? undefined : options.box?.();
     if (box !== undefined) forgetUnsent(place, box);
     const kept = sending.filter((part) => part.id !== box);
     if (failure.outcome === "unknown" && !place.pageOnly)
@@ -682,7 +816,10 @@ export async function sendUnsent(
     if (box !== undefined) throw error;
     return "kept";
   }
-  for (const part of sending) forgetUnsent(place, part.id);
+  for (const part of sending) {
+    sent.delete(part.id);
+    forgetUnsent(place, part.id);
+  }
   return "sent";
 }
 
@@ -695,17 +832,23 @@ async function ask(
   tell: ((settled: Settled) => void) | undefined,
 ): Promise<void> {
   const ids = parts.map((part) => part.id);
+  const { channelId } = place;
   let unreachable = false;
-  await Promise.race([
-    settleUnsent(place, ids).then(
-      // 答得慢、这里已经不等了，也要说。
-      (settled) => tell?.(settled),
-      () => {
-        unreachable = true;
-      },
-    ),
-    new Promise((resolve) => setTimeout(resolve, 3_000)),
-  ]);
+  beingAsked.set(channelId, (beingAsked.get(channelId) ?? 0) + 1);
+  try {
+    await Promise.race([
+      settleUnsent(place, ids).then(
+        // 答得慢、这里已经不等了，也要说。
+        (settled) => tell?.(settled),
+        () => {
+          unreachable = true;
+        },
+      ),
+      new Promise((resolve) => setTimeout(resolve, 3_000)),
+    ]);
+  } finally {
+    beingAsked.set(channelId, (beingAsked.get(channelId) ?? 1) - 1);
+  }
   for (const id of ids) {
     const stored = read(keyOf(place, id));
     if (stored?.message.status === "sending") {

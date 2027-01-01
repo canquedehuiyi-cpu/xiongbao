@@ -84,6 +84,8 @@ export type QueuedMessage = {
   crewTemplateId?: string | null;
   /** Files it had that are not on the server any more: sent again, it goes without them. */
   lostFiles?: readonly string[];
+  /** The browser could not store it: it goes with this page, and the person is told to copy it. */
+  hereOnly?: boolean;
 };
 
 export type QueueAction =

@@ -6,6 +6,8 @@ import {
   useQueryClient,
 } from "@tanstack/react-query";
 import { useEffect, useRef, useState } from "react";
+import { HERE_ONLY_NOTE } from "@/components/channels/composer/queue-recovery";
+import { useAnswerDraft } from "@/lib/answer-drafts";
 import {
   type ApprovalDecision,
   answerPersonQuestion,
@@ -238,7 +240,7 @@ function QuestionAnswer({
   onDecide: OnBoardAnswer;
   busy: boolean;
 }) {
-  const [draft, setDraft] = useState("");
+  const [draft, setDraft, hereOnly] = useAnswerDraft(questionId);
   const empty = !draft.trim();
   return (
     <form
@@ -247,8 +249,8 @@ function QuestionAnswer({
       onSubmit={(event) => {
         event.preventDefault();
         if (busy || empty) return;
+        // 字留到送到为止：没送到的话卡片会挪回来，框里还是这些字（`answer-drafts.ts`）。
         onDecide(questionId, "answer", draft);
-        setDraft("");
       }}
     >
       <span
@@ -274,6 +276,11 @@ function QuestionAnswer({
       >
         {busy ? "提交中…" : "回答"}
       </button>
+      {hereOnly ? (
+        <span className="basis-full text-destructive" role="alert">
+          {HERE_ONLY_NOTE}
+        </span>
+      ) : null}
     </form>
   );
 }

@@ -28,6 +28,7 @@ import {
   users,
   xiongbaoAccountLinks,
 } from "../db/schema";
+import { takeBackAskedElsewhere } from "../devices/asked-elsewhere";
 import { closedBySelf } from "../people/self-closure";
 import {
   ACCOUNT_REVOKER,
@@ -228,6 +229,9 @@ export function createAccountService(deps: {
           await endWikiAtCut(transaction, userId);
           const after = await deps.takeBackUndone?.(transaction, userId);
           await actAs(transaction, "platform");
+          await takeBackAskedElsewhere(transaction, userId, {
+            keepOwn: !(await ownAlsoEnds(userId, transaction)),
+          });
           await noteCutAt(transaction, userId);
           return after ?? (() => {});
         }),

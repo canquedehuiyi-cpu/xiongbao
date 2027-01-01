@@ -61,7 +61,12 @@ import { isProjectWikiThread } from "../project-wiki/turn-scope";
 import type { QuotaService } from "../quota/limits";
 import { HELD_EVENT_COUNT, RUN_STALE_MS } from "../recovery/interrupted-runs";
 import { gotTo, mayHaveActed } from "../tasks/acted";
-import { answersInFull, askOf, lastWordsOf } from "../tasks/answer-only";
+import {
+  answerHandedIn,
+  leftFiles,
+  withAnswerAsked,
+  wordsOnly,
+} from "../tasks/answer-only";
 import {
   createDelivery,
   type Delivery,
@@ -70,6 +75,7 @@ import {
   runErrorOf,
 } from "../tasks/delivery";
 import {
+  askedBeforeWait,
   endsOnQuestion,
   personCame,
   toolsAsked,
@@ -399,6 +405,55 @@ async function whenThreadPersisted(
   } finally {
     clearTimeout(timer);
   }
+}
+
+/**
+ * Per thread, the messages that came in with a turn the database may not know yet: from the moment its
+ * request is here, through the time its agent is got ready, until its last write is in. What a turn was
+ * given is on record only with its first batch (`FLUSH_EVERY_MS`). {@link PostgresAgentRunner.tookMessages}
+ * says of them that they are on their way, so a page that lost its connection meanwhile does not offer to
+ * send them again.
+ */
+const onTheirWay = new Map<
+  string,
+  Set<{
+    tenant: string;
+    ids: ReadonlySet<string>;
+    runId: string;
+    /** The runner has its turn, maybe over by now: nothing a stop could still keep from starting. */
+    here?: boolean;
+    /** Its person was told that it is stopped: it does not start, however long it takes to get here. */
+    stopped?: boolean;
+  }>
+>();
+
+/** Note them. The caller says when they are on record, or when the turn came to nothing. */
+export function noteOnTheirWay(
+  tenant: string,
+  threadId: string,
+  runId: string,
+  ids: readonly string[],
+): () => void {
+  const note = { tenant, ids: new Set(ids), runId };
+  const notes = onTheirWay.get(threadId) ?? new Set();
+  notes.add(note);
+  onTheirWay.set(threadId, notes);
+  return () => {
+    notes.delete(note);
+    if (notes.size === 0 && onTheirWay.get(threadId) === notes)
+      onTheirWay.delete(threadId);
+  };
+}
+
+/** The runner has the turn `runId` of `tenant` from here on. True when it was stopped on its way. */
+function cameIn(tenant: string, threadId: string, runId: string): boolean {
+  let stopped = false;
+  for (const note of onTheirWay.get(threadId) ?? [])
+    if (note.tenant === tenant && note.runId === runId) {
+      note.here = true;
+      stopped ||= note.stopped === true;
+    }
+  return stopped;
 }
 
 function entering(threadId: string): boolean {
@@ -1193,6 +1248,7 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
        */
       const threadId = request.threadId;
       const runId = request.input.runId;
+      const stoppedOnItsWay = cameIn(tenant, threadId, runId);
       // A held turn is on the list already, and may have been stopped since.
       const arriving: EnteringTurn = enteringRuns.get(threadId)?.get(runId) ?? {
         tenant,
@@ -1220,7 +1276,7 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
       const runs = enteringRuns.get(threadId) ?? new Map();
       runs.set(runId, arriving);
       enteringRuns.set(threadId, runs);
-      if (wasStoppedAhead(runId, tenant, threadId))
+      if (stoppedOnItsWay || wasStoppedAhead(runId, tenant, threadId))
         stopEntering(threadId, tenant, { runId });
       let entered = false;
       const enter = () => {
@@ -1234,6 +1290,16 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
       };
       let inner: Subscription | undefined;
       let closed = false;
+      const settled = noteOnTheirWay(
+        tenant,
+        threadId,
+        runId,
+        request.input.messages.map(({ id }) => id),
+      );
+      cameIn(tenant, threadId, runId);
+      // The turn is over, or never began: gone once what there is to write of it is written.
+      const ended = () =>
+        void Promise.resolve(persisting.get(runId)).then(settled, settled);
       void (async () => {
         /*
          * F03：在问额度、开卡之前。注定在运行里失败的一轮（没有模型可调）不该开卡、不该扣这个月的一次任务。
@@ -1354,14 +1420,22 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
         ({ followed, receiptAsked, cutSince }) => {
           if (closed) {
             enter();
+            settled();
             return;
           }
           // A turn that throws on its way in leaves the way in, and says so to its caller.
           try {
             inner = this.stream(
-              receiptAsked
-                ? { ...request, input: withReceiptAsked(request.input) }
-                : request,
+              {
+                ...request,
+                input: withAnswerAsked(
+                  receiptAsked
+                    ? withReceiptAsked(request.input)
+                    : request.input,
+                  // Nobody came or they declined, on a card of its own: how an answer in words counts.
+                  carriedHow?.undone === true && !cardIsTaken && !followed,
+                ),
+              },
               tenant,
               cardIsTaken || followed !== null,
               lane,
@@ -1376,14 +1450,17 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
               cutSince,
               arriving,
               answers,
+              ended,
             ).subscribe(subscriber);
           } catch (thrown) {
             enter();
+            settled();
             subscriber.error(thrown);
           }
         },
         (thrown: unknown) => {
           enter();
+          settled();
           if (thrown instanceof ThreadBusyError)
             standBack(threadId, runId, arriving).subscribe(subscriber);
           else subscriber.error(thrown);
@@ -1697,6 +1774,8 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
     arriving: EnteringTurn = { tenant },
     /** The work it goes on with after its person's answer (`answerFor`). */
     answers?: string,
+    /** Called once the turn is over, whether or not anybody was still listening. */
+    ended: () => void = () => {},
   ): Observable<BaseEvent> {
     const { threadId } = request;
     const runId = request.input.runId;
@@ -1709,7 +1788,10 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
      */
     const busyHere = () =>
       storeRunning(threadId) || enteringOthers(threadId, runId);
-    if (idleOnly && busyHere()) return standBack(threadId, runId, arriving);
+    if (idleOnly && busyHere()) {
+      ended();
+      return standBack(threadId, runId, arriving);
+    }
     // `RunAgentInput` carries no agent id, so the agent instance is the only place it lives; the
     // fallback is honest about a caller that ran an anonymous agent rather than inventing one.
     const agentId = request.agent.agentId ?? "unknown";
@@ -1810,7 +1892,7 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
       failed: boolean,
       thrown?: unknown,
       tenantId = tenant,
-      notBegun = false,
+      unbegun?: { notBegun: boolean; earlier: boolean },
     ) =>
       this.delivery.runEnded(tenantId, taskId, {
         runId,
@@ -1818,7 +1900,7 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
         workRef: entryCardRef ?? adopted ?? answers,
         ...(failed
           ? {
-              notBegun,
+              ...unbegun,
               error:
                 runErrorOf(events) ??
                 (thrown instanceof Error ? thrown.message : undefined) ??
@@ -1862,22 +1944,28 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
        */
       const brokeAtComputer =
         failed && carried?.atComputer === true && !wasStopped(runId);
+      // As `passwords/resume.ts` tells it in the conversation: of this work, and of all before it.
+      const got = (ever: boolean) =>
+        runAsTenant(tenant, () =>
+          gotTo(this.database, [
+            ...askedBeforeWait(
+              request.input.messages,
+              request.input.context,
+              ever,
+            ),
+            ...toolsAsked(events),
+          ]),
+        );
       const otherRounds = async (done?: string | null) => {
         if (rounds.length === 0) return;
-        const notBegun =
-          brokeAtComputer &&
-          (await runAsTenant(tenant, () =>
-            gotTo(this.database, toolsAsked(events)),
-          )) === "not begun";
+        const notBegun = brokeAtComputer && (await got(false)) === "not begun";
+        const earlier = notBegun && (await got(true)) === "unclear";
         for (const round of rounds)
           if (round.taskId !== done)
-            await roundEnded(
-              round.taskId,
-              failed,
-              thrown,
-              round.tenantId,
+            await roundEnded(round.taskId, failed, thrown, round.tenantId, {
               notBegun,
-            );
+              earlier,
+            });
       };
       if (followed) {
         /*
@@ -1952,13 +2040,13 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
       const waiting = endedWaiting(events);
       const unanswered =
         !deliverableRef && carried?.undone === true && !personCame(events);
-      // An answer in words, where that is all it was asked for, is something to show.
+      // An answer in words, where that is all it was asked for and the coworker says it is whole, is something to show.
       const answered =
         unanswered &&
         !failed &&
         !waiting &&
         !endsOnQuestion(events, false) &&
-        answersInFull(askOf(request.input.messages), lastWordsOf(events));
+        answerHandedIn(request.input, events);
       const nothingToShow =
         (unanswered && !answered) ||
         (!deliverableRef && saidNothing(events, earlier));
@@ -1987,12 +2075,17 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
               return false;
             }));
           // Another way may have been found: what was done, however it is told, is its person's to look at.
-          const undone =
-            waiting !== undefined ||
-            (nothingToShow &&
-              !(await runAsTenant(tenant, () =>
-                mayHaveActed(this.database, events),
-              ).catch(() => true)));
+          const onlyTalked =
+            (nothingToShow || answered) &&
+            !(await runAsTenant(tenant, () =>
+              mayHaveActed(this.database, events),
+            ).catch(() => true));
+          const undone = waiting !== undefined || (nothingToShow && onlyTalked);
+          // A step that got no answer, the approved one too, may have been done all the same: 「没有动手」 is not said then.
+          const unsure =
+            answered &&
+            onlyTalked &&
+            (leftFiles(events) || (await got(false)) === "unclear");
           // Before the card: whoever hears that it closed finds the step saying so. The card closes either way.
           if (crewRunId && note && !failed && !voided)
             await runAsTenant(tenant, () =>
@@ -2018,9 +2111,15 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
                       ? VOIDED_GOING_ON
                       : await doneBefore(),
                 }
-              : atComputer && carried?.firing
-                ? { failed: true, deliverableRef }
-                : { ...end, deliverableRef }),
+              : {
+                  // An automation's firing that waits at the computer has failed, as when its turn first stops there.
+                  ...(atComputer && carried?.firing ? { failed: true } : end),
+                  // Its person decides whether a few words were all they wanted: the card says that is all there is.
+                  deliverableRef:
+                    answered && onlyTalked
+                      ? wordsOnly(events, unsure)
+                      : deliverableRef,
+                }),
             // A card that failed stays failed when nothing was done yet or it stopped to wait again.
             // A void card says so instead of keeping a generic failure.
             ...(!voided && undone ? { keepFailed: true } : {}),
@@ -2282,7 +2381,14 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
      */
     const kept = new ReplaySubject<BaseEvent>();
     // One that ends before the runtime took it is not on its way in any more either.
-    turn.pipe(finalize(entered)).subscribe(kept);
+    turn
+      .pipe(
+        finalize(() => {
+          entered();
+          ended();
+        }),
+      )
+      .subscribe(kept);
     // Whoever holds the stream is looking at the thread for as long as they hold it (`thread-viewers.ts`).
     return watched(tenant, threadId, kept.asObservable());
   }
@@ -2692,12 +2798,29 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
    * Read from what every turn records first, the messages it was given, so a turn that broke off, was
    * stopped or never began ({@link neverRuns}) answers as one that ended well does. A turn with a row and
    * no such record is one whose process went down in its first seconds: what it was given is not known.
+   *
+   * `arriving` are those of them that are here and not on record yet: {@link noteOnTheirWay} in this
+   * process, and any not seen elsewhere while a turn of another replica has yet to record what it was given.
    */
   async tookMessages(
     threadId: string,
     ids: readonly string[],
     since: number,
-  ): Promise<{ running: boolean; taken: string[]; unclear: boolean }> {
+  ): Promise<{
+    running: boolean;
+    taken: string[];
+    unclear: boolean;
+    arriving: string[];
+  }> {
+    // Read first: one that is settled while the rows are read is in them, or came to nothing.
+    const tenant = currentTenant();
+    const here = [...(onTheirWay.get(threadId) ?? [])].filter(
+      (note) => note.tenant === tenant,
+    );
+    const mine = new Set<string | undefined>([
+      ...(enteringRuns.get(threadId)?.keys() ?? []),
+      storeOf(threadId)?.currentRunId,
+    ]);
     const running = await this.isRunning({ threadId });
     await whenThreadPersisted(threadId);
     // Both columns hold their JSON as a string (the driver writes it so), or as itself.
@@ -2710,15 +2833,20 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
       lt(threadRunEvents.seq, 4),
       sql`${event} ->> 'type' = ${EventType.RUN_STARTED}`,
     );
-    const [inRuns, inThread, [lost]] = await Promise.all([
+    const staleSecs = Math.max(1, this.livenessStaleMs / 1000);
+    const [inRuns, inThread, unrecorded] = await Promise.all([
       this.database.select({ id: given }).from(threadRunEvents).where(started),
       this.database
         .select({ id: kept })
         .from(threads)
         .where(eq(threads.id, threadId)),
       this.database
-        .select({ id: threadRuns.id })
+        .select({
+          id: threadRuns.id,
+          live: sql<boolean>`coalesce(${threadRunLiveness.status} = 'running' and ${threadRunLiveness.heartbeatAt} > now() - make_interval(secs => ${staleSecs}), false)`,
+        })
         .from(threadRuns)
+        .leftJoin(threadRunLiveness, eq(threadRunLiveness.runId, threadRuns.id))
         .where(
           and(
             eq(threadRuns.threadId, threadId),
@@ -2730,15 +2858,32 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
               .from(threadRunEvents)
               .where(and(started, eq(threadRunEvents.runId, threadRuns.id)))})`,
           ),
-        )
-        .limit(1),
+        ),
     ]);
     const seen = new Set([...inRuns, ...inThread].map(({ id }) => id));
+    // What a turn of this process was given is known here (`here`); of another's only that it has begun.
+    const begunElsewhere = unrecorded.some(
+      ({ live, id }) => live && !mine.has(id) && !runIsLive(threadId, id),
+    );
+    const arriving = ids.filter(
+      (id) =>
+        !seen.has(id) &&
+        (begunElsewhere || here.some((note) => note.ids.has(id))),
+    );
     return {
-      running,
+      // One whose agent is still being got ready is about to run, whether or not it was asked about. A note
+      // may outlive its turn (the response nobody reads any more), so only one that is not on record counts.
+      running:
+        running ||
+        arriving.length > 0 ||
+        here.some((note) => [...note.ids].some((id) => !seen.has(id))),
       taken: ids.filter((id) => seen.has(id)),
-      // One that is running has written nothing yet: it will have by the next time it is asked.
-      unclear: !running && lost !== undefined,
+      // One that is running has written nothing yet: it will have by the next time it is asked. Another
+      // that went down is no clearer for it.
+      unclear: running
+        ? unrecorded.some(({ live, id }) => !live && !runIsLive(threadId, id))
+        : unrecorded.length > 0,
+      arriving,
     };
   }
 
@@ -2837,6 +2982,17 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
       return stoppedEntering;
     if (runId && isTenantFramed() && !runIsLive(threadId, runId))
       stopAhead(runId, currentTenant(), threadId);
+    // Its agent may still be getting ready. A page that lost its connection names no run.
+    const stoppedOnItsWay =
+      !keepOwn && isTenantFramed()
+        ? [...(onTheirWay.get(threadId) ?? [])].filter(
+            (note) =>
+              note.tenant === currentTenant() &&
+              !note.here &&
+              (!runId || note.runId === runId),
+          )
+        : [];
+    for (const note of stoppedOnItsWay) note.stopped = true;
     const stoppedLocally = await super.stop({
       ...request,
       ...storeScope(request.threadId),
@@ -2852,7 +3008,7 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
         return stoppedThere || stoppedEntering;
       }
     }
-    return stoppedLocally || stoppedEntering;
+    return stoppedLocally || stoppedEntering || stoppedOnItsWay.length > 0;
   }
 
   /**

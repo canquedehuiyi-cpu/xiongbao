@@ -5,11 +5,31 @@
 import { afterAll, beforeAll, expect, test } from "bun:test";
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
-import { type BaseEvent, EventType } from "@ag-ui/client";
+import { type BaseEvent, EventType, type Message } from "@ag-ui/client";
+import {
+  ALREADY_WAITING,
+  CUT_OFF_BEFORE_START,
+  DECLINED_BY_PERSON,
+  NOT_RUN_WHILE_WAITING,
+  notRun,
+  WITHDRAWN_APPROVALS_OFF,
+  WITHDRAWN_RULE_ALLOWS,
+} from "@xiongbao/shared/approval-outcomes";
+import { NO_ANSWER_CAME } from "@xiongbao/shared/bot-prompt";
+import { PUT_TO } from "@xiongbao/shared/handoff-markers";
+import { frameFiring } from "@xiongbao/shared/routine-firing";
+import {
+  INTERRUPTED_NOTICE,
+  SEGMENTS_NOTICE,
+  timeUpNotice,
+} from "@xiongbao/shared/turn-notices";
 import { Glob } from "bun";
 import { eq } from "drizzle-orm";
 import { DEFERRED_TOOLS, TOOL_BRIEFS } from "../src/agents/prompt-slim";
+import { wakeUpInstruction } from "../src/agents/wake-up";
 import { DESKTOP_WRITE_TOOLS } from "../src/approvals/desktop-policy";
+import { questionAnswerId } from "../src/approvals/questions";
+import { groupFraming, groupTurnMessage } from "../src/channels/group";
 import { createDatabase } from "../src/db/client";
 import { users } from "../src/db/schema";
 import { mcpServers, mcpTools } from "../src/db/schema/plugins";
@@ -20,8 +40,9 @@ import {
   gotTo,
   mayHaveActed,
 } from "../src/tasks/acted";
-import { toolsAsked } from "../src/tasks/delivery-stream";
+import { askedBeforeWait, toolsAsked } from "../src/tasks/delivery-stream";
 import { asPlatform, runAsTenant } from "../src/tenant/context";
+import { COMPACTION_SUMMARY_CONTEXT } from "../src/threads/context-usage";
 import { TEST_POOL, testDatabaseUrl } from "./support/database";
 
 const database = createDatabase(testDatabaseUrl(), TEST_POOL);
@@ -189,6 +210,382 @@ test.each([
     expect(
       await runAsTenant(owner, () => gotTo(database, toolsAsked(events))),
     ).toBe(then);
+  },
+);
+
+/**
+ * 请本人来以前的对话：`人` 是一句交代或回答，`人:` 后面是这句话的编号开头，`人说:` 后面是他的原话；`说` 是员工把话说完了，
+ * `说:` 后面是他的原话；别的是员工叫过的工具，冒号后面是它的答复，`没轮到` 是还没有答复。
+ */
+const talked = (...turns: string[]): Message[] =>
+  turns.flatMap((turn, at): Message[] => {
+    const [name = "", ...rest] = turn.split(":");
+    const content = rest.join(":") || "ok";
+    if (name === "人")
+      return [
+        {
+          id: rest.length > 0 ? `${content}:${at}` : `${at}`,
+          role: "user",
+          content: `第 ${at} 句话`,
+        },
+      ];
+    if (name === "人说") return [{ id: `${at}`, role: "user", content }];
+    if (name === "说")
+      return [
+        {
+          id: `${at}`,
+          role: "assistant",
+          content: rest.length > 0 ? content : "做好了。",
+        },
+      ];
+    const call = {
+      id: `${at}`,
+      role: "assistant" as const,
+      content: "",
+      toolCalls: [
+        {
+          id: `call-${at}`,
+          type: "function" as const,
+          function: { name, arguments: "{}" },
+        },
+      ],
+    };
+    return content === "没轮到"
+      ? [call]
+      : [
+          call,
+          { id: `${at}-r`, role: "tool", toolCallId: `call-${at}`, content },
+        ];
+  });
+
+test.each([
+  ["只看过", ["人", "computer_snapshot"], false],
+  ["发过邮件", ["人", "mail_send", "computer_snapshot"], true],
+  [
+    "上一件活发过、也说完了，这一件没有",
+    ["人", "mail_send", "说", "人", "look"],
+    false,
+  ],
+  [
+    "发过以后没说完就断了，再来一遍：还是同一件活",
+    ["人", "mail_send", "人", "look"],
+    true,
+  ],
+  ...[INTERRUPTED_NOTICE, SEGMENTS_NOTICE, timeUpNotice(25)].map(
+    (notice): [string, string[], boolean] => [
+      `发过以后这一轮停了，写着「${notice.slice(0, 12)}…」，他又说了一句`,
+      ["人", "mail_send", `说:${notice}`, "人", "look"],
+      true,
+    ],
+  ),
+  ...["继续", "继续。", "请继续", "接着做", "接着发完", "再试一次", "重试"].map(
+    (words): [string, string[], boolean] => [
+      `发过以后话说到一半就断了，他说「${words}」`,
+      [
+        "人",
+        "mail_send",
+        "说:已经发给华东三家了，接着",
+        `人说:${words}`,
+        "look",
+      ],
+      true,
+    ],
+  ),
+  [
+    "发过以后话说到一半就断了，同样的话再发一遍",
+    [
+      "人说:把报价发给三家客户",
+      "mail_send",
+      "说:已经发给华东三家了，接着",
+      "人说: 把报价发给三家客户 ",
+      "look",
+    ],
+    true,
+  ],
+  [
+    "说完了又另外交代一件，和更早那一件的话一样",
+    [
+      "人说:查一下天气",
+      "mail_send",
+      "说",
+      "人说:看看订单",
+      "look",
+      "说",
+      "人说:查一下天气",
+      "look",
+    ],
+    false,
+  ],
+  [
+    "发过以后问了他一句，他答了：还是同一件活",
+    ["人", "mail_send", `ask_person:${PUT_TO}本人`, "人", "look"],
+    true,
+  ],
+  [
+    "问他的时候又说了一句，也是同一件活",
+    ["人", "mail_send", `ask_person:${PUT_TO}本人`, "说", "人", "look"],
+    true,
+  ],
+  ...[
+    "可以",
+    "好的。",
+    "发吧",
+    "嗯",
+    "用第二版",
+    "对，就这样",
+    "乙先不发，丙按原价发，抬头写公司名",
+  ].map((words): [string, string[], boolean] => [
+    `发过一家，话里问他别的发不发，他答「${words}」`,
+    [
+      "人",
+      "mail_send",
+      "说:甲已经发了。乙、丙也用这一版发吗？",
+      `人说:${words}`,
+      "look",
+    ],
+    true,
+  ]),
+  [
+    "发过一家，说等他定了再发别的",
+    [
+      "人",
+      "mail_send",
+      "说:甲已经发了，等你定了用哪一版再发乙、丙。",
+      "人",
+      "look",
+    ],
+    true,
+  ],
+  [
+    "发完了，客套一句「需要的话告诉我」：他再说的是新的一件",
+    ["人", "mail_send", "说:都发了，别的需要的话告诉我。", "人", "look"],
+    false,
+  ],
+  [
+    "先答应一声，接着另外交代一件长的",
+    [
+      "人",
+      "mail_send",
+      "说",
+      "人说:好的，再帮我看看明天去上海的高铁最早几点",
+      "look",
+    ],
+    false,
+  ],
+  [
+    "每天同一条自动任务：昨天发过、说完了，今天的是新的一件",
+    [
+      `人说:${frameFiring("把昨天的报表发给老板")}`,
+      "mail_send",
+      "说:发好了。还要抄送别人吗？",
+      `人说:${frameFiring("把昨天的报表发给老板")}`,
+      "look",
+    ],
+    false,
+  ],
+  [
+    "心跳每次的话都一样：上次发过，这次的是新的一件",
+    ["人:heartbeat", "mail_send", "说", "人:heartbeat", "look"],
+    false,
+  ],
+  [
+    "自动任务发过以后没说完就断了，又来一遍：还是那一件",
+    [
+      `人说:${frameFiring("把昨天的报表发给老板")}`,
+      "mail_send",
+      `人说:${frameFiring("把昨天的报表发给老板")}`,
+      "look",
+    ],
+    true,
+  ],
+  [
+    "再往前那一件发过，问答只连着这一件",
+    ["人", "mail_send", "说", "人", `ask_person:${PUT_TO}本人`, "人", "look"],
+    false,
+  ],
+  [
+    "发过、说完了，后来催办叫起来的",
+    ["人", "mail_send", "说", "人:task-nudge", "look"],
+    true,
+  ],
+  [
+    "发过、说完了，本人答了早先的一个提问",
+    ["人", "mail_send", "说", `人:${questionAnswerId("q")}`, "look"],
+    true,
+  ],
+  [
+    "发过、说完了，本人在卡上又回了一句",
+    ["人", "mail_send", "说", "人:card-user", "look"],
+    true,
+  ],
+  [
+    "和停下来等的那一步同一口气叫的，还没有轮到",
+    ["人", "look", "mail_send:没轮到"],
+    false,
+  ],
+])("请本人来以前动过手没有：%s", (_name, turns, sent) => {
+  expect(
+    askedBeforeWait(talked(...turns)).some(({ name }) => name === "mail_send"),
+  ).toBe(sent);
+});
+
+const followUp = frameFiring(
+  wakeUpInstruction({
+    reason: "看看乙回了没有",
+    scheduledAt: "2027-01-01T08:00:00.000Z",
+  } as Parameters<typeof wakeUpInstruction>[0]),
+);
+const daily = frameFiring("把昨天的报表发给老板");
+/** 群组里的一轮：开头是身份说明，后面拼着群聊记录。 */
+const inGroup = (...text: string[]) =>
+  `人说:${
+    groupTurnMessage(
+      "group-user:1",
+      [groupFraming("小王", ["小李"], { handoffTool: true }), ...text].join(
+        "\n\n",
+      ),
+      [{ id: "g1", agentId: null, text: "把报价发给三家客户？" }],
+    ).content
+  }`;
+
+test.each([
+  ["员工自己约的跟进", ["说:甲已经发了。", `人说:${followUp}`]],
+  [
+    "还有一句没答，员工自己约的跟进先到了",
+    ["说:甲已经发了。乙用哪一版？", `人说:${followUp}`],
+  ],
+  ["只回了一个文件", ["说:甲已经发了。", "人说:  "]],
+  ["点着名叫它继续", ["说:甲已经发了。", "人说:@小王 继续"]],
+  ["英文叫它继续", ["说:甲已经发了。", "人说:go on"]],
+  ["在群组里叫它继续", ["说:甲已经发了。", inGroup("@小王 接着发")]],
+  [
+    "在群组里答它问的",
+    ["说:甲已经发了。乙、丙也发吗？", inGroup("可以，发吧")],
+  ],
+  [
+    "在群组里同样的话再说一遍",
+    [inGroup("发给三家"), "说:甲已经发了。", inGroup("发给三家")],
+  ],
+  ["它请他确认，没带问号", ["说:甲已经发了，乙的请你确认。", "人说:2"]],
+  ["它要他回一句，没带问号", ["说:甲已经发了。乙的回复我一声。", "人说:行"]],
+  ...[
+    ...["可以。", "行，发吧", "没问题", "没意见", "就这么办", "那就发", "都发"],
+    ...[
+      "2",
+      "第二个",
+      "用第二版",
+      "OK",
+      "go ahead",
+      "looks good",
+      "👍",
+      "沒問題",
+    ],
+  ].map((words): [string, string[]] => [
+    `没带问号，他短短地答应「${words}」`,
+    ["说:甲已经发了，乙、丙打算用这一版。", `人说:${words}`],
+  ]),
+  ...[
+    "说:甲已经发了。乙的邮箱有问题，要不要换成新邮箱再发？",
+    "说:甲已经发了。需要的话，我把乙、丙也发了，可以吗？",
+    "说:甲已经发了。还有其他两家，现在发吗？",
+  ].map((said): [string, string[]] => [
+    `像客套、其实在问：「${said.slice(2)}」`,
+    [said, "人说:老客户打九五折再发"],
+  ]),
+] as [string, string[]][])(
+  "发过邮件，接着说的还是那件活：%s",
+  (_name, turns) => {
+    const first = turns[0]?.startsWith("人说:") ? [] : ["人"];
+    const [before, ...rest] = turns;
+    expect(
+      askedBeforeWait(
+        talked(
+          ...first,
+          ...(first.length > 0 ? [] : [before as string]),
+          "mail_send",
+          ...(first.length > 0 ? turns : rest),
+          "look",
+        ),
+      ).some(({ name }) => name === "mail_send"),
+    ).toBe(true);
+  },
+);
+
+test.each([
+  ["老客户打九五折再发", "说:甲已经发了。乙、丙打算用这一版。"],
+  ["把剩下两家也发了", "说:甲已经发了，接着"],
+  ["查一下明天的天气", "说:都发了。还有什么需要的告诉我。"],
+  ["对比一下两家的报价", "说:都发了，有问题随时联系我。"],
+])(
+  "看不出是不是接着那件活说的「%s」：这件活里不算，整段对话里查得到，不能说什么都没有改动",
+  (words, said) => {
+    const messages = talked("人", "mail_send", said, `人说:${words}`, "look");
+    const sent = (ever?: boolean) =>
+      askedBeforeWait(messages, [], ever).some(
+        ({ name }) => name === "mail_send",
+      );
+    expect([sent(), sent(true)]).toEqual([false, true]);
+  },
+);
+
+test.each(["人:task-nudge", "人:card-user", `人说:${followUp}`])(
+  "接着做的是更早的一件，中间隔着别的事：分不清是哪一件，整段都算（%#）",
+  (wakes) => {
+    expect(
+      askedBeforeWait(
+        talked("人", "mail_send", "说", "人", "look", "说", wakes, "look"),
+      ).some(({ name }) => name === "mail_send"),
+    ).toBe(true);
+  },
+);
+
+test("每天的自动任务，上一次话说到一半就断了：这次还是新的一件，以前发过的查得到", () => {
+  const messages = talked(
+    `人说:${daily}`,
+    "mail_send",
+    "说:已经发给老板了，接着",
+    `人说:${daily}`,
+    "look",
+  );
+  expect(
+    [false, true].map((ever) =>
+      askedBeforeWait(messages, [], ever).some(
+        ({ name }) => name === "mail_send",
+      ),
+    ),
+  ).toEqual([false, true]);
+});
+
+test("前面压缩成了摘要，看不出动过手没有：按可能动过算，直到又新交代了一件", async () => {
+  const context = [{ description: COMPACTION_SUMMARY_CONTEXT, value: "摘要" }];
+  const far = async (...turns: string[]) =>
+    gotTo(database, askedBeforeWait(talked(...turns), context));
+  expect(await far("computer_snapshot")).toBe("unclear");
+  expect(await far("人", "computer_snapshot")).toBe("unclear");
+  expect(await far("说", "人", "computer_snapshot")).not.toBe("unclear");
+});
+
+test.each([
+  ["本人不批准，再来一遍会再问他一次", DECLINED_BY_PERSON, "not begun"],
+  ["一样的还在等他批准", ALREADY_WAITING, "not begun"],
+  ["停下时还没开始", CUT_OFF_BEFORE_START, "same again"],
+  ["还没轮到", NOT_RUN_WHILE_WAITING, "same again"],
+  ["不用再问，撤回了", WITHDRAWN_APPROVALS_OFF, "same again"],
+  ["有规则允许了，撤回了", WITHDRAWN_RULE_ALLOWS, "same again"],
+  ["没等到答复，说不准", NO_ANSWER_CAME, "unclear"],
+  [
+    "话接着往下说了，它的答复一直没来，说不准",
+    // 网页补上的那一句（`app/src/lib/copilot/repair-history.ts` 的 `UNANSWERED`）。
+    notRun(
+      "no result came back for this call before the conversation moved on.",
+    ),
+    "unclear",
+  ],
+  ["被规则挡下", "Refused. Not allowed here.", "same again"],
+] as [string, string, GotTo][])(
+  "答复写明没有做的，不算动过手；说不准的算：%s",
+  async (_, result, then) => {
+    expect(await gotTo(database, [{ name: app("send"), result }])).toBe(then);
   },
 );
 

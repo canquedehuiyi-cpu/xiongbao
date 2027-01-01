@@ -5,12 +5,14 @@
  * 和 TOOL_CALL_RESULT 配对；答复是 `delivered: true` 才算。被挡回、被拒、读不懂的都不算。
  * 服务器判这一轮成败（`threads/postgres-runner.ts`）和复盘（`learning/retrospect.ts`）都用这一处。
  */
-import type { BaseEvent } from "@ag-ui/client";
+import type { BaseEvent, Message, RunAgentInput } from "@ag-ui/client";
 import { EventType } from "@ag-ui/client";
 import type { AskedTool } from "@xiongbao/toolkit/run-turn";
 import { askedPerson } from "../agents/ask-end";
 import { answerFailed } from "../learning/tool-outcome";
+import { COMPACTION_SUMMARY_CONTEXT } from "../threads/context-usage";
 import { acceptedDelivery } from "./delivery-end";
+import { resultOf, whereWorkBegan } from "./work-began";
 
 type ToolEvent = BaseEvent & {
   toolCallId?: string;
@@ -58,6 +60,47 @@ export function toolsAsked(events: readonly BaseEvent[]): AskedTool[] {
     asked.set(id, call);
   }
   return [...asked.values()];
+}
+
+/** 对话前面那一段压缩成了摘要，叫过哪些工具看不见了。哪里都不认识它，所以按可能动过手算（`acted.ts`）。 */
+export const SUMMARISED_AWAY = "(summarised away)";
+
+/**
+ * 请本人来以前叫过的工具：接着做的一轮带着整段对话，停下以前做过什么都在里面。只要这件活的（`work-began.ts`）；
+ * `ever` 要整段对话的，别的活也在内。
+ */
+export function askedBeforeWait(
+  messages: readonly Message[],
+  context: RunAgentInput["context"] = [],
+  ever = false,
+): AskedTool[] {
+  const from = ever ? 0 : whereWorkBegan(messages);
+  const summarised =
+    from === 0 &&
+    context.some(
+      ({ description }) => description === COMPACTION_SUMMARY_CONTEXT,
+    );
+  const asked = new Map<string, AskedTool>();
+  for (const message of messages.slice(from)) {
+    if (message.role === "assistant") {
+      for (const call of message.toolCalls ?? [])
+        asked.set(call.id, { name: call.function.name });
+    } else if (message.role === "tool") {
+      asked.set(message.toolCallId, {
+        name: asked.get(message.toolCallId)?.name ?? "",
+        result: resultOf(message.content),
+      });
+    }
+  }
+  // 和停下来等的那一步同一口气叫的，没有轮到。
+  const last = messages.findLast(({ role }) => role === "assistant");
+  if (last?.role === "assistant")
+    for (const { id } of last.toolCalls ?? [])
+      if (asked.get(id)?.result === undefined) asked.delete(id);
+  return [
+    ...(summarised ? [{ name: SUMMARISED_AWAY }] : []),
+    ...asked.values(),
+  ];
 }
 
 /** 第一个被接受的 `deliver_task` 答复在事件里的下标；没有是 -1。 */

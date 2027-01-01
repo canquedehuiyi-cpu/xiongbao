@@ -306,15 +306,6 @@ function chips({ container }: RenderResult) {
     .map((label) => label.slice("移除 ".length));
 }
 
-/** What the last user turn on the agent is carrying, as the wire sees it. */
-function lastUserContent() {
-  const messages = currentAgent().messages;
-  const last = [...messages]
-    .reverse()
-    .find((message) => message.role === "user");
-  return last?.content;
-}
-
 /**
  * FINDING 1. A drained turn whose send fails must not delete rows the transcript is still showing.
  *
@@ -361,13 +352,16 @@ test("a drained turn whose send fails keeps the rows behind the message the tran
   await waitFor(() => expect(runs).toHaveLength(2));
 
   // The drained message reached the wire carrying the row, which is what makes the release below
-  // wrong: the same message is now in `agent.messages` and drawn in the transcript.
-  await waitFor(() =>
-    expect(JSON.stringify(lastUserContent())).toContain(
-      attachmentUrl("stored-plan.txt"),
-    ),
+  // wrong: refused, the same message is listed as not sent, its file with it.
+  expect(JSON.stringify(runs[1]?.messages.at(-1)?.content)).toContain(
+    attachmentUrl("stored-plan.txt"),
   );
-  expect(view.getAllByText("Use the attached plan").length).toBeGreaterThan(0);
+  await waitFor(() =>
+    expect(view.getAllByText("Use the attached plan")).toHaveLength(1),
+  );
+  expect(JSON.stringify(currentAgent().messages)).not.toContain(
+    "Use the attached plan",
+  );
 
   // THE FINDING. Nothing may delete a row that a message on this screen still points at. The
   // release that used to happen here left the transcript showing an attachment whose bytes were

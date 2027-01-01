@@ -131,6 +131,11 @@ export type TaskProjector = {
     tenantId: string;
     runRef: string;
     deliverableRef?: unknown;
+    /**
+     * An entry (a group, a crew) closes the card of a turn that closes it itself too, and has nothing of
+     * its own to add: that the turn only said something ({@link DeliverableRef.wordsOnly}) stays on it.
+     */
+    sameTurn?: boolean;
     failed?: boolean;
     /**
      * Its run was stopped before it had said what it had to (`threads/stopped-runs.ts`): not finished, so
@@ -218,6 +223,11 @@ export type DeliverableComponent = {
  */
 export type DeliverableRef = {
   kind: "deliverable";
+  /**
+   * Nothing but words came of a turn its person had not helped along (`tasks/answer-only.ts`): the first
+   * of `notes` says so. Nowhere shown as work that was done before its person has looked at it.
+   */
+  wordsOnly?: true;
   components?: DeliverableComponent[];
   /** Attachment ids, as `/api/attachments/<id>` serves them. */
   attachments?: string[];
@@ -734,7 +744,9 @@ export function createTaskProjector(
                 : null
               : input.voided
                 ? sql`${tasks.deliverableRef}`
-                : (input.deliverableRef ?? null),
+                : input.sameTurn && !input.deliverableRef && !input.failed
+                  ? sql`case when ${tasks.deliverableRef} -> 'wordsOnly' = 'true'::jsonb then ${tasks.deliverableRef} end`
+                  : (input.deliverableRef ?? null),
             pendingApprovalId: waiting ?? null,
             updatedAt: new Date(),
           })

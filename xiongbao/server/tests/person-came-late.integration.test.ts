@@ -8,6 +8,7 @@ import {
   AbstractAgent,
   type BaseEvent,
   EventType,
+  type Message,
   type RunAgentInput,
 } from "@ag-ui/client";
 import { PUT_TO } from "@xiongbao/shared/handoff-markers";
@@ -27,9 +28,11 @@ import { HumanHasControlError } from "../src/computer/client";
 import { personSeat } from "../src/computer/computer-key";
 import { createHeadlessComputerTools } from "../src/computer/headless-tools";
 import {
+  brokeOffInStep,
   NOT_BEGUN_ASKED_IN_STEP,
   NOT_BEGUN_IN_STEP,
   NOT_COMING_BACK,
+  STILL_FOLLOWED_IN_STEP,
   wentOnNote,
 } from "../src/computer/nobody-came";
 import {
@@ -49,6 +52,7 @@ import {
   groupTaskTemplates,
   intelligenceChannelMappings,
   signInRequests,
+  taskEvents,
   tasks,
   users,
   wakerGroupMembers,
@@ -56,10 +60,13 @@ import {
   workItems,
 } from "../src/db/schema";
 import {
+  actedBefore,
   createSignInResumer,
   createWaitResumer,
   notBegun,
   STOPPED_HALF_WAY,
+  STOPPED_HALF_WAY_FOLLOWED,
+  stillFollowed,
 } from "../src/passwords/resume";
 import { createSignInService } from "../src/passwords/service";
 import { createPasswordStore } from "../src/passwords/store";
@@ -68,9 +75,19 @@ import { CALLED_OFF_REASONS, runCalledOff } from "../src/pipeline/parked";
 import { createPipelineStore } from "../src/pipeline/store";
 import { createPipelineStepRunner } from "../src/pipeline/turn-channel";
 import { createTurnRunner } from "../src/routines/run-turn";
+import {
+  ANSWER_ASKED,
+  ANSWERED_IN_FULL,
+  WORDS_ONLY,
+  WORDS_UNSURE,
+} from "../src/tasks/answer-only";
 import { createDelivery } from "../src/tasks/delivery";
 import { deliveryTools } from "../src/tasks/delivery-tools";
-import { createTaskProjector } from "../src/tasks/projector";
+import { NUDGE_RUN_PREFIX } from "../src/tasks/initiator";
+import {
+  createTaskProjector,
+  type DeliverableRef,
+} from "../src/tasks/projector";
 import { asPlatform, runAsTenant } from "../src/tenant/context";
 import { NeverBeganError } from "../src/threads/one-at-a-time";
 import { PostgresAgentRunner } from "../src/threads/postgres-runner";
@@ -126,15 +143,51 @@ const until = async (happened: () => boolean, what: string) => {
   }
 };
 
+/** 一张接下了、还在跟的卡。 */
+async function followedCard({
+  bot,
+  ...card
+}: {
+  tenantId: string;
+  threadRef: string;
+  bot: string;
+  acceptedAt: Date;
+  runRef?: string;
+  status?: "running" | "needs_action";
+}): Promise<string> {
+  const [row] = await database
+    .insert(tasks)
+    .values({
+      title: "另一件活",
+      source: "chat",
+      tracked: true,
+      executorAgentId: bot,
+      ...card,
+    })
+    .returning({ id: tasks.id });
+  return row.id;
+}
+
 const LIMITED = "429 Too Many Requests";
+
+/** 只答了一段话的卡上写的第一句。 */
+const WORDS_SAID = new Map([
+  [WORDS_ONLY, "只有一段话"],
+  [WORDS_UNSURE, "一段话，先核对"],
+]);
 
 /** 员工每问一次模型，照着做一件：调一个工具、交一张图、问本人一句、只说一句，或者一个字不说。 */
 const SAYS = {
   说没做成: "没有登录上，报价没有发",
   说发好了: "不用登录了，报价我改用邮件发出去了",
   说出答案: "查到了：公开网页上写着，明天北京晴，最高 8 度，最低零下 3 度。",
+  交出答复: `没等到你，我查了公开的：明天北京晴，最高 8 度。\n自查：看了中国天气网的公开页面。\n${ANSWERED_IN_FULL}`,
+  结论是没做完:
+    "结论：未完成，天气要你登录后台后再查。\n自查：打开过后台，停在登录页。",
   问一句: "用哪一版报价？",
   不说话: "",
+  // 正好断在那一句上：后面本来还有话。
+  说到一半: `明天北京晴。\n自查：看了中国天气网。\n${ANSWERED_IN_FULL}`,
 };
 type Says = keyof typeof SAYS;
 type Calls =
@@ -163,17 +216,30 @@ const CALLS: Record<Calls, [name: string, args: object]> = {
 class Scripted extends AbstractAgent {
   static readonly of = new Map<
     string,
-    { moves: Move[]; played: number; pause?: Promise<void> }
+    {
+      moves: Move[];
+      played: number;
+      /** 每问一次模型，说明里有几句「要的只是一句答复、也答全了，怎么写」。 */
+      toldHow: number[];
+      pause?: Promise<void>;
+    }
   >();
   private readonly stopped = Promise.withResolvers<void>();
   override abortRun() {
     this.stopped.resolve();
   }
-  override run({ threadId, runId }: RunAgentInput): Observable<BaseEvent> {
+  override run({
+    threadId,
+    runId,
+    context,
+  }: RunAgentInput): Observable<BaseEvent> {
     const script = Scripted.of.get(this.agentId ?? "");
     const move = script?.moves[script.played];
     if (!script || !move) throw new Error("剧本里没有这一轮");
     script.played += 1;
+    script.toldHow.push(
+      context.filter(({ value }) => value === ANSWER_ASKED).length,
+    );
     if (move === "模型断了")
       return from([
         { type: EventType.RUN_STARTED, threadId, runId },
@@ -224,7 +290,15 @@ class Scripted extends AbstractAgent {
                 : []),
               ...(move === "不说话" ? [] : says(SAYS[move as Says])),
             ]),
-      { type: EventType.RUN_FINISHED, threadId, runId },
+      {
+        type: EventType.RUN_FINISHED,
+        threadId,
+        runId,
+        // 到了长度上限，收尾的事件里就带着这一句。
+        ...(move === "说到一半"
+          ? { metadata: { finishReason: "length" } }
+          : {}),
+      },
     ] as BaseEvent[];
     const { pause } = script;
     if (!pause) return from(events);
@@ -256,12 +330,15 @@ async function start(
   const script: {
     moves: Move[];
     played: number;
+    toldHow: number[];
     pause?: Promise<void>;
     /** 轮到接着做时为什么不做了（`passwords/carry-on.ts`）。 */
     over?: string;
     /** 接着做时断了没有人会再叫它：在对话里说的话（登录请求的那一路，同一个文件）。 */
     unheard?: string;
-  } = { moves, played: 0 };
+    /** 批准以后替他做的那个动作，答的是什么。 */
+    approvedSays?: string;
+  } = { moves, played: 0, toldHow: [] };
   /** 真的做了几次：员工自己或子代理发的邮件，问本人的话，批准以后替他做的动作。 */
   const did = { 发邮件: 0, 问本人: 0, 批准的动作: 0 };
   Scripted.of.set(bot, script);
@@ -633,7 +710,8 @@ async function start(
     ({ runId } = await pipeline.start({
       tenantId: id,
       templateId,
-      task: "整条流程",
+      // 整条流程要的，和第一步写的一样。
+      task: ask,
       initiatedBy: id,
     } as Parameters<typeof pipeline.start>[0]));
     await pipeline.advance({ tenantId: id, runId });
@@ -655,9 +733,13 @@ async function start(
             .from(groupTaskRuns)
             .where(eq(groupTaskRuns.id, runId))
         : [];
+      const words = card?.delivered as DeliverableRef | null | undefined;
       return {
         卡: card?.status,
-        交了: card?.delivered != null,
+        交了:
+          words?.wordsOnly === true
+            ? WORDS_SAID.get(words.notes?.[0] ?? "")
+            : card?.delivered != null,
         ...(run ? { 流程: run.status, 写着: run.steps[0]?.error } : {}),
       };
     });
@@ -686,7 +768,7 @@ async function start(
     }),
     executeApprovedAction: async () => {
       did.批准的动作 += 1;
-      return "发出去了";
+      return script.approvedSays ?? "发出去了";
     },
     database,
     responsibilityStore: {},
@@ -761,6 +843,42 @@ async function start(
           .where(eq(tasks.title, "整理报价")),
       ),
     anotherCard,
+    /** 停下来等的那一轮，对话里更早有一件活：发过邮件，也说完了，没有再问什么。 */
+    sentBefore: () =>
+      asPlatform(async () => {
+        const [row] = await database
+          .select()
+          .from(computerWaits)
+          .where(eq(computerWaits.ownerUserId, id));
+        const continuation = row?.continuation as { messages: Message[] };
+        const messages: Message[] = [
+          { id: "b1", role: "user", content: "把合同发给甲" },
+          {
+            id: "b2",
+            role: "assistant",
+            content: "",
+            toolCalls: [
+              {
+                id: "b3",
+                type: "function",
+                function: { name: "mail_send", arguments: "{}" },
+              },
+            ],
+          },
+          { id: "b4", role: "tool", toolCallId: "b3", content: "发好了" },
+          { id: "b5", role: "assistant", content: "合同发给甲了。" },
+          ...continuation.messages,
+        ];
+        await database
+          .update(computerWaits)
+          .set({ continuation: { ...continuation, messages } })
+          .where(eq(computerWaits.ownerUserId, id));
+      }),
+    /** 这段对话里以前接下、还在跟的另一件活。 */
+    followsAnother: (acceptedAt = new Date(Date.now() - 60_000)) =>
+      own(() =>
+        followedCard({ tenantId: id, threadRef: threadId, bot, acceptedAt }),
+      ),
     cardOf,
     askApproval,
     /** 等本人决定的那个动作，后来写着什么。 */
@@ -808,7 +926,14 @@ async function start(
     answers,
     abort: () => own(() => pipeline.abort({ tenantId: id, runId })),
     handled: () =>
-      own(() => pipeline.resume({ tenantId: id, runId, output: "我处理完了" })),
+      own(() =>
+        pipeline.resume({
+          tenantId: id,
+          runId,
+          output: "我处理完了",
+          byPerson: true,
+        }),
+      ),
     skipped: () =>
       own(async () => {
         await pipeline.skip({ tenantId: id, runId, stepId: "one" });
@@ -952,6 +1077,11 @@ describe("他来了，员工接着做到一半停了", () => {
       await s.answers("completed")();
       await Bun.sleep(100);
       expect([s.did[what], s.script.played]).toEqual([1, 3]);
+      expect(s.told).toEqual([
+        what === "发邮件"
+          ? STOPPED_HALF_WAY
+          : notBegun(new Error(LIMITED), true),
+      ]);
       expect(await s.look()).toEqual(FAILED);
     },
     30_000,
@@ -1026,7 +1156,7 @@ describe("他来了，员工还没动手，模型就限流了", () => {
     ]);
   }, 30_000);
 
-  test("接下活、又发了邮件才限流：可能动过手了，请他先核对，那张卡照旧跟着", async () => {
+  test("接下活、又发了邮件才限流：可能动过手了，请他先核对；那张卡照旧跟着，不叫他重新交代", async () => {
     const s = await start("自动任务", [
       "请他来",
       "接下活",
@@ -1035,7 +1165,7 @@ describe("他来了，员工还没动手，模型就限流了", () => {
     ]);
     await s.carriesOn(s.answers("completed"));
     await Bun.sleep(100);
-    expect(s.told).toEqual([STOPPED_HALF_WAY]);
+    expect(s.told).toEqual([STOPPED_HALF_WAY_FOLLOWED]);
     expect(await s.takenOn()).toMatchObject([{ 还在跟: true }]);
   }, 30_000);
 
@@ -1070,31 +1200,256 @@ describe("他来了，员工还没动手，模型就限流了", () => {
   }, 30_000);
 });
 
+describe("请他来以前已经动过手，他来了以后一动手模型就限流", () => {
+  const limited = new Error(LIMITED);
+  const before = { before: true, asked: false, followed: false };
+
+  test("发过邮件，一直限流：写以前动过手、请他先看看，不说什么都没有改动", async () => {
+    const s = await start("自动任务", [
+      "发邮件",
+      "请他来",
+      ...Array.from({ length: MAX_RESUME_ATTEMPTS }, () => "模型断了" as const),
+    ]);
+    for (let tried = 1; tried <= MAX_RESUME_ATTEMPTS; tried += 1) {
+      await s.answers("completed")();
+      await Bun.sleep(50);
+    }
+    expect(s.did.发邮件).toBe(1);
+    expect(s.told).toEqual([actedBefore(limited, false)]);
+    expect(s.told[0]).not.toContain("什么都没有改动");
+    expect(s.told[0]).toContain("限流");
+    expect(await s.look()).toEqual(FAILED);
+  }, 30_000);
+
+  test.each([
+    ["又问了他一句", ["发邮件", "请他来", "问本人", "模型断了"], true],
+    ["请他登录，头一次就限流", ["发邮件", "请他登录", "模型断了"], false],
+  ] as [string, Move[], boolean][])(
+    "群组流程，发过邮件，%s：那一步上写以前动过手",
+    async (_, moves, asked) => {
+      const s = await start("群组流程", moves);
+      s.script.unheard = "这一轮没有做完";
+      await s.carriesOn(
+        moves[1] === "请他登录" ? s.signsIn : s.answers("completed"),
+      );
+      await Bun.sleep(100);
+      const { 写着 } = await s.look();
+      expect(写着).toBe(brokeOffInStep({ ...before, asked }));
+      expect(写着).toContain("已经动过手");
+      expect(写着).not.toContain("什么都没有改动");
+    },
+    30_000,
+  );
+
+  test("发邮件的是更早交代、说完了的一件：只说这次交代的还没开始，不说什么都没有改动，以前做过的不用再交代", async () => {
+    const s = await start("自动任务", [
+      "请他来",
+      ...Array.from({ length: MAX_RESUME_ATTEMPTS }, () => "模型断了" as const),
+    ]);
+    await s.sentBefore();
+    for (let tried = 1; tried <= MAX_RESUME_ATTEMPTS; tried += 1) {
+      await s.answers("completed")();
+      await Bun.sleep(50);
+    }
+    expect(s.told).toEqual([notBegun(limited, false, false, true)]);
+    expect(s.told[0]).toContain("这次交代的还没开始做");
+    expect(s.told[0]).toContain("以前做过的不用再交代");
+    expect(s.told[0]).not.toContain("什么都没有改动");
+  }, 30_000);
+
+  test("更早动过手，这次刚接下活就限流：那张卡也只说这次交代的还没开始", async () => {
+    const s = await start("自动任务", ["请他来", "接下活", "模型断了"]);
+    await s.sentBefore();
+    await s.carriesOn(s.answers("completed"));
+    await Bun.sleep(100);
+    expect(s.told).toEqual([notBegun(limited, false, false, true)]);
+    expect(await s.takenOn()).toEqual([
+      {
+        卡: "failed",
+        还在跟: false,
+        写着: "员工接下以后出错停了，这次交代的还没开始做；以前做过的不用再交代。",
+      },
+    ]);
+  }, 30_000);
+
+  test("群组流程的一步里也有更早的一件：重新开是整步从头来，写先看看", async () => {
+    const s = await start("群组流程", ["请他来", "模型断了"]);
+    await s.sentBefore();
+    s.script.unheard = "这一轮没有做完";
+    await s.carriesOn(s.answers("completed"));
+    await Bun.sleep(100);
+    expect(await s.look()).toMatchObject({ 写着: brokeOffInStep(before) });
+  }, 30_000);
+
+  test("以前批准过的动作已经替他做了：那一步上也写动过手", async () => {
+    const s = await start("群组流程", ["请他登录", "模型断了"], true);
+    await s.carriesOn(s.approve);
+    s.script.unheard = "这一轮没有做完";
+    await s.carriesOn(s.signsIn);
+    await Bun.sleep(100);
+    expect(await s.look()).toMatchObject({
+      流程: "awaiting_action",
+      写着: brokeOffInStep(before),
+    });
+  }, 30_000);
+});
+
+describe("活早就接下了、卡还在跟，他来了以后员工还没动手就限流", () => {
+  test("自动任务：说它到时间会自己接着做，不叫他重新交代，那张卡照旧跟着", async () => {
+    const s = await start("自动任务", [
+      "接下活",
+      "请他来",
+      ...Array.from({ length: MAX_RESUME_ATTEMPTS }, () => "模型断了" as const),
+    ]);
+    for (let tried = 1; tried <= MAX_RESUME_ATTEMPTS; tried += 1) {
+      await s.answers("completed")();
+      await Bun.sleep(50);
+    }
+    expect(s.told).toEqual([notBegun(new Error(LIMITED), false, true)]);
+    expect(s.told[0]).toContain("不用重新交代");
+    expect(await s.takenOn()).toMatchObject([{ 还在跟: true }]);
+  }, 30_000);
+
+  test("跟着的是这段对话里的另一件活：这一件没有人会再叫，照实写还没开始", async () => {
+    const s = await start("自动任务", [
+      "请他来",
+      ...Array.from({ length: MAX_RESUME_ATTEMPTS }, () => "模型断了" as const),
+    ]);
+    await s.followsAnother();
+    for (let tried = 1; tried <= MAX_RESUME_ATTEMPTS; tried += 1) {
+      await s.answers("completed")();
+      await Bun.sleep(50);
+    }
+    expect(s.told).toEqual([notBegun(new Error(LIMITED), false)]);
+    expect(s.told[0]).not.toContain("不用重新交代");
+  }, 30_000);
+
+  test("认的是这件活自己的卡：这一轮的，催办叫起来的，或者最后接下的；等本人的不算还在跟", async () => {
+    const id = `late-${randomUUID()}`;
+    made.push(id);
+    await asPlatform(() =>
+      database.insert(users).values({ id, email: `${id}@example.test` }),
+    );
+    const at = (minute: number) => new Date(Date.UTC(2027, 0, 1, 0, minute));
+    await runAsTenant(id, async () => {
+      const card = (
+        minute: number,
+        more: { runRef?: string; status?: "running" | "needs_action" } = {},
+      ) =>
+        followedCard({
+          tenantId: id,
+          threadRef: "room",
+          bot: "bot",
+          acceptedAt: at(minute),
+          ...more,
+        });
+      const first = await card(1);
+      const waiting = await card(2, { status: "needs_action" });
+      await card(3, { runRef: "round" });
+      const followed = (
+        snapshot: object,
+        tookOn = false,
+        until = at(9),
+      ): Promise<boolean> =>
+        stillFollowed(
+          database,
+          { ownerUserId: id, botId: "bot" } as never,
+          { threadId: "room", runId: "none", ...snapshot } as never,
+          tookOn,
+          until,
+        );
+      const nudged = (taskId: string) => ({
+        initiator: { kind: "routine", id: `${NUDGE_RUN_PREFIX}${taskId}` },
+      });
+      expect(await followed({})).toBe(false);
+      expect(await followed({ runId: "round" })).toBe(true);
+      expect(await followed({ cardRef: "round" })).toBe(true);
+      expect(await followed(nudged(first))).toBe(true);
+      expect(await followed(nudged(waiting))).toBe(false);
+      // 最后接下的那一张，不是随便哪一张。
+      expect(await followed({}, true)).toBe(true);
+      expect(await followed({}, true, at(2))).toBe(false);
+      expect(await followed({}, true, at(1))).toBe(true);
+      expect(await followed({}, true, at(0))).toBe(false);
+      expect(await followed({ threadId: "elsewhere" }, true)).toBe(false);
+      // 接下以后他又说了一句，叫起来的那一轮：卡上记着它，也是这件活的。
+      await database.insert(taskEvents).values({
+        tenantId: id,
+        taskId: first,
+        kind: "run_ended",
+        actor: "system",
+        detail: { runId: "later" },
+      });
+      expect(await followed({ runId: "later" })).toBe(true);
+    });
+  });
+
+  test("群组流程：那一步上写先不要重新开，免得做两遍", async () => {
+    const s = await start("群组流程", ["接下活", "请他登录", "模型断了"]);
+    s.script.unheard = "这一轮没有做完";
+    await s.carriesOn(s.signsIn);
+    await Bun.sleep(100);
+    expect(await s.look()).toMatchObject({
+      流程: "awaiting_action",
+      写着: STILL_FOLLOWED_IN_STEP,
+    });
+    expect(STILL_FOLLOWED_IN_STEP).toContain("先不要重新开");
+    expect(await s.takenOn()).toMatchObject([{ 还在跟: true }]);
+  }, 30_000);
+});
+
 describe("本人没来，员工用一段话作答", () => {
   const ASK = "登录后台，查一下明天北京的天气";
-  const ANSWERED = { ...DONE, 交了: false };
+  /** 卡上照实写着只有一段话。 */
+  const ANSWERED = { ...DONE, 交了: "只有一段话" };
   test.each([
-    ["要的就是答复，完整说了：待查收", ASK, ["看一眼", "说出答案"], ANSWERED],
+    [
+      "要的就是答复，写死答全了、怎么查的：待查收",
+      ASK,
+      ["看一眼", "交出答复"],
+      ANSWERED,
+    ],
+    // 服务器不猜话里答上了没有。
+    ["只说了一段话，没写明答全了：没做完", ASK, ["看一眼", "说出答案"], FAILED],
     ["要的是答复，没做成：没做完", ASK, ["看一眼", "说没做成"], FAILED],
+    ["写了结论，结论是没做完：没做完", ASK, ["看一眼", "结论是没做完"], FAILED],
     ["要的是答复，又问他一句：还没做完", ASK, ["问一句"], FAILED],
     [
-      "还要一份文件，只说了话：没做完",
+      "还要一份文件，只给了答复：没做完",
       `${ASK}，做成表格`,
-      ["看一眼", "说出答案"],
+      ["看一眼", "交出答复"],
       FAILED,
     ],
     ["要文件，真交了：待查收", `${ASK}，做成表格`, ["交图"], DONE],
     [
-      "还要动手，只说了话：没做完",
-      `${ASK}，发给客户`,
+      "要动手，只说了话：没做完",
+      "去店铺后台点一下续费按钮",
       ["看一眼", "说出答案"],
+      FAILED,
+    ],
+    [
+      "要的是答复，话说到一半被截断：没做完",
+      ASK,
+      ["看一眼", "说到一半"],
       FAILED,
     ],
     [
       "还要动手，真发了：待查收",
       `${ASK}，发给客户`,
       ["发邮件", "说出答案"],
-      ANSWERED,
+      { ...DONE, 交了: false },
+    ],
+    [
+      "发过邮件，又写答全了：待查收，不说没有动手",
+      ASK,
+      ["发邮件", "交出答复"],
+      { ...DONE, 交了: false },
+    ],
+    [
+      "子代理发完邮件才断，答的是没做成，又写答全了：待查收，叫他先核对",
+      ASK,
+      ["派子代理", "交出答复"],
+      { ...DONE, 交了: "一段话，先核对" },
     ],
   ] as [string, string, Move[], Record<string, unknown>][])(
     "%s",
@@ -1107,23 +1462,35 @@ describe("本人没来，员工用一段话作答", () => {
     30_000,
   );
 
-  test("要的就是答复，还没说模型就断了：没做完；自己再试，说完整了才是待查收", async () => {
+  test("要的就是答复，还没说模型就断了：没做完；自己再试，答全了才是待查收", async () => {
     const s = await start(
       "自动任务",
-      ["请他来", "更新计划", "模型断了", "说出答案"],
+      ["请他来", "更新计划", "模型断了", "交出答复"],
       false,
       ASK,
     );
     await s.answers("cancelled")();
     await Bun.sleep(100);
     expect(await s.look()).toEqual(FAILED);
-    // 什么都没做过，自己再试，这回说完整了。
+    // 什么都没做过，自己再试，这回答全了。
     await s.carriesOn(s.answers("cancelled"));
     expect(await s.look()).toEqual(ANSWERED);
   }, 30_000);
 
-  test("他不批准，员工换个办法查到了、说完整了：待查收", async () => {
-    const s = await start("自动任务", ["看一眼", "说出答案"], true, ASK);
+  test("他批准的那一步没有收到结果，员工又写答全了：不说没有动手，叫他先核对", async () => {
+    const s = await start("自动任务", ["看一眼", "交出答复"], true, ASK);
+    s.script.approvedSays = JSON.stringify({
+      ok: false,
+      error: "这项操作可能已经执行，但没有收到结果。",
+      outcomeUnknown: true,
+    });
+    await s.carriesOn(s.approve);
+    expect(s.did.批准的动作).toBe(1);
+    expect(await s.look()).toEqual({ ...DONE, 交了: "一段话，先核对" });
+  }, 30_000);
+
+  test("他不批准，员工换个办法查到了、答全了：待查收", async () => {
+    const s = await start("自动任务", ["看一眼", "交出答复"], true, ASK);
     await s.carriesOn(() => s.approve("deny"));
     expect(await s.look()).toEqual(ANSWERED);
   }, 30_000);
@@ -1131,7 +1498,7 @@ describe("本人没来，员工用一段话作答", () => {
   test("群组流程的一步：卡待查收，那一步写明员工说了什么，等他点", async () => {
     const s = await start(
       "群组流程",
-      ["请他来", "看一眼", "说出答案"],
+      ["请他来", "看一眼", "交出答复"],
       false,
       ASK,
     );
@@ -1139,8 +1506,42 @@ describe("本人没来，员工用一段话作答", () => {
     expect(await s.look()).toEqual({
       ...ANSWERED,
       流程: "awaiting_action",
-      写着: wentOnNote(SAYS.说出答案),
+      写着: wentOnNote(SAYS.交出答复),
     });
+    // 本人自己做完、点了「我处理完了」：卡上不再写这件活还没有做完。
+    await s.handled();
+    expect(await s.look()).toMatchObject({
+      流程: "done",
+      卡: "awaiting_review",
+      交了: false,
+    });
+  }, 30_000);
+
+  test("群组流程的一步，他不批准以后员工答全了：流程收这一步时，卡上那句话还在", async () => {
+    const s = await start("群组流程", ["看一眼", "交出答复"], true, ASK);
+    await s.carriesOn(() => s.approve("deny"));
+    for (let i = 0; i < 100 && (await s.look()).流程 === "running"; i += 1)
+      await Bun.sleep(20);
+    // 流程记下这一步以后，才再收一次卡（`pipeline/store.ts` `closeCard`）。
+    await Bun.sleep(200);
+    expect(await s.look()).toMatchObject({
+      卡: ANSWERED.卡,
+      交了: ANSWERED.交了,
+    });
+  }, 30_000);
+
+  test("怎么写才算答全了，只在他没来、不批准以后告诉员工；后来他来了就不说了", async () => {
+    const s = await start(
+      "自动任务",
+      ["请他来", "看一眼", "请他来", "看一眼", "说发好了"],
+      false,
+      ASK,
+    );
+    expect(s.script.toldHow).toEqual([0]);
+    await s.carriesOn(s.answers("cancelled"));
+    expect(s.script.toldHow).toEqual([0, 1, 1]);
+    await s.carriesOn(s.answers("completed"));
+    expect(s.script.toldHow).toEqual([0, 1, 1, 0, 0]);
   }, 30_000);
 });
 

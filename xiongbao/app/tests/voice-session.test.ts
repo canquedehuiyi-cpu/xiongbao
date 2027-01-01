@@ -266,7 +266,7 @@ test("voice bridge returns only the new agent answer and respects shared thread 
     send: async (request: string) => {
       requests.push(request);
       messages.push({ id: "new", role: "assistant", content: "New answer" });
-      return "New answer";
+      return { reply: "New answer" };
     },
   };
   const signal = new AbortController().signal;
@@ -277,6 +277,24 @@ test("voice bridge returns only the new agent answer and respects shared thread 
   busy = false;
   expect(await askChannelAgent("Hello", signal, channel)).toBe("New answer");
   expect(requests).toEqual(["Hello"]);
+});
+
+test("a request nobody heard back about is not asked for again by the one on the call", async () => {
+  const signal = new AbortController().signal;
+  const asking = (send: () => Promise<{ reply: string; failed?: unknown }>) =>
+    askChannelAgent("Send the quote", signal, { busy: () => false, send });
+  await expect(
+    asking(async () => ({
+      reply: "",
+      failed: new TypeError("Failed to fetch"),
+    })),
+  ).rejects.toThrow(/not known yet.*do not send it again/);
+  // A refusal is told as it is: nothing was taken, and nothing is kept.
+  await expect(
+    asking(async () => {
+      throw new Error("这位员工还在忙。");
+    }),
+  ).rejects.toThrow("这位员工还在忙。");
 });
 
 // An emoji is two UTF-16 units; each text below is one unit over its limit, so a plain slice

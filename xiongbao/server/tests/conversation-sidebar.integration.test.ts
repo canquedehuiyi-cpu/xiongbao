@@ -40,6 +40,7 @@ import {
   type MeteredBinding,
   sha256Hex,
 } from "../src/models/token-metering";
+import { wordsOnly } from "../src/tasks/answer-only";
 import { clockOf } from "../src/tasks/due-time";
 import { appendTaskEvent, type TaskEventKind } from "../src/tasks/events";
 import { createTaskProjector } from "../src/tasks/projector";
@@ -549,6 +550,29 @@ describe("conversation sidebar", () => {
     }).channel(channelId);
     expect(byChannel.status).toBe(200);
     expect(byChannel.body).toEqual(body);
+  });
+
+  test("员工只答了一段话就交了的：本人查收以前不说「已完成」", async () => {
+    const viewer = await person();
+    const agentId = await employee(viewer, "跟班");
+    const { threadId } = await directChat(viewer, agentId);
+    const shown = async () =>
+      (await routesFor(viewer).thread(threadId)).body.goal?.lastCheck;
+    await card(viewer, {
+      title: "昨天有几单",
+      channelRef: threadId,
+      status: "awaiting_review",
+      executorAgentId: agentId,
+      deliverableRef: wordsOnly([]),
+    });
+    expect(await shown()).toStartWith("只答了一段话，待查收");
+    await runAsTenant(viewer, () =>
+      database
+        .update(tasks)
+        .set({ deliverableRef: null })
+        .where(eq(tasks.tenantId, viewer)),
+    );
+    expect(await shown()).toStartWith("已完成，待查收");
   });
 
   test("云端部署：主人看得到员工另外能用的那台电脑，没配对时是 null，读不到时不给", async () => {

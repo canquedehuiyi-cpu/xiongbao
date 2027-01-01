@@ -2,8 +2,10 @@ import { randomUUID } from "node:crypto";
 import { changesNothing } from "../../../shared/runner-actions";
 import { computerActionOrigin } from "../computer/action-identity";
 import { consentDue } from "../legal/gate";
-import { arrangedNow } from "../xiongbao-account/sign-in";
+import { arrangedNow, cutSinceAsked } from "../xiongbao-account/sign-in";
 import {
+  ACTION_CUT,
+  ASKED_ACTION_CUT,
   actionFingerprint,
   DEVICE_PAUSED,
   DeviceDeliveryError,
@@ -590,6 +592,14 @@ export function createDeviceChannel(options?: {
             return Promise.reject(new DeviceOfflineError(target.deviceId));
           return (async () => {
             const signedInWith = await arrangedNow(target.tenantId);
+            const asker =
+              origin?.actorId === target.tenantId ? undefined : origin?.actorId;
+            const askedWith = asker ? await arrangedNow(asker) : undefined;
+            if (asker && askedWith && (await cutSinceAsked(asker, askedWith))) {
+              // One that is there already, and may have been done, is answered as what became of it, below.
+              if (!(await queue.receipt(target, key)))
+                throw new DeviceDeliveryError(ASKED_ACTION_CUT, false);
+            }
             // Stopped since it was asked for: it is not left waiting for the computer.
             if (caller?.aborted)
               throw new DeviceActionError(
@@ -600,10 +610,16 @@ export function createDeviceChannel(options?: {
               action,
               payload,
               signedInWith,
+              ...(askedWith ? { askedWith } : {}),
               ...(origin ? { origin } : {}),
               ...(timeoutMs ? { timeoutMs } : {}),
             });
             const receipt = await queue.receipt(target, key);
+            if (receipt?.dropped)
+              throw new DeviceDeliveryError(
+                asker ? ASKED_ACTION_CUT : ACTION_CUT,
+                false,
+              );
             if (receipt?.state === "completed") return receipt.output as T;
             if (receipt?.state === "unknown" || receipt?.state === "failed")
               throw new DeviceDeliveryError(

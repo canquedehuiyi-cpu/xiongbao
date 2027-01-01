@@ -17,6 +17,8 @@ export type ClassifiedSendFailure = {
   ended: boolean;
   /** 不还给输入框，留成一条「没发出去」：没听到回音的，和账号断开的。 */
   keep: boolean;
+  /** 员工还忙着，没有接：这句话没有离开过这一页。 */
+  notNow: boolean;
 };
 
 /**
@@ -28,6 +30,7 @@ export class SendFailureError extends Error {
   readonly accountCut: boolean;
   readonly ended: boolean;
   readonly httpStatus: number | undefined;
+  readonly notNow: boolean;
 
   constructor(
     message: string,
@@ -36,6 +39,7 @@ export class SendFailureError extends Error {
       accountCut?: boolean;
       ended?: boolean;
       httpStatus?: number;
+      notNow?: boolean;
     },
   ) {
     super(message);
@@ -43,11 +47,21 @@ export class SendFailureError extends Error {
     this.accountCut = options.accountCut ?? false;
     this.ended = options.ended ?? false;
     this.httpStatus = options.httpStatus;
+    this.notNow = options.notNow ?? false;
   }
 }
 
 export const BUSY_UNSENT_REASON =
   "服务器正忙，没有收下这句话，员工没有看到。原文和附件都在。";
+/** 浏览器存满了、或者不让存的那一条，另写一句：它只在这一页里。 */
+export const HERE_ONLY_NOTE =
+  "浏览器存不下它，关掉或刷新这一页就没了，请先复制。";
+const BEGUN = "这一轮员工已经开始了，先看看做到哪了，再决定要不要重新发送。";
+/** 出错收尾、话要还给输入框的那一轮，员工已经开始了：原话再发一次，做过的会再做一遍，所以接着出错的原因说一句。 */
+export function begunBeforeItBroke(reason: string): string {
+  if (/[。！？]$/.test(reason)) return `${reason}${BEGUN}`;
+  return `${reason}${/[.!?]$/.test(reason) ? " " : "。"}${BEGUN}`;
+}
 export const DISCONNECTED_UNSENT_REASON =
   "账号已断开或登录失效，消息未发送，已保留原文和附件。";
 export const DISCONNECTED_UNKNOWN_REASON =
@@ -78,6 +92,8 @@ export function isUnheard(error: unknown): boolean {
   if (status !== undefined) return status >= 500 || status === 408;
   const { name, cause } = (error ?? {}) as { name?: unknown; cause?: unknown };
   return (
+    // 换成一句人话再抛出来的，原来的错误在 `cause` 里。
+    (cause !== undefined && cause !== error && isUnheard(cause)) ||
     error instanceof TypeError ||
     name === "TypeError" ||
     name === "NetworkError" ||
@@ -96,6 +112,7 @@ export function classifySendFailure(error: unknown): ClassifiedSendFailure {
       accountCut: error.accountCut,
       ended: error.ended,
       keep: error.accountCut || !error.ended,
+      notNow: error.notNow,
     };
   }
   const message =
@@ -112,6 +129,7 @@ export function classifySendFailure(error: unknown): ClassifiedSendFailure {
       accountCut: true,
       ended: true,
       keep: true,
+      notNow: false,
     };
   }
   if (httpStatusOfError(error) === 401) {
@@ -121,6 +139,7 @@ export function classifySendFailure(error: unknown): ClassifiedSendFailure {
       accountCut: true,
       ended: true,
       keep: true,
+      notNow: false,
     };
   }
   const unheard = isUnheard(error);
@@ -131,6 +150,7 @@ export function classifySendFailure(error: unknown): ClassifiedSendFailure {
     accountCut: false,
     ended: !unheard,
     keep: unheard,
+    notNow: false,
   };
 }
 

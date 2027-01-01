@@ -6,6 +6,7 @@ import {
 import { offersStandingRule as offersStandingRuleFor } from "@xiongbao/shared/standing-rule";
 import { TURN_TIME_LIMIT_MINUTES } from "@xiongbao/shared/turn-notices";
 import { isVoided } from "@xiongbao/shared/voided-work";
+import { forgetAnswerDraft } from "@/lib/answer-drafts";
 import { atOnce } from "@/lib/at-once";
 import { botLifecycleKeys } from "@/lib/bot-lifecycle/queries";
 import { client } from "@/lib/client";
@@ -446,8 +447,8 @@ export const answerPersonQuestion = async (
   id: string,
   response: string,
   inConversation = false,
-) =>
-  (await client<boolean | undefined>(
+) => {
+  const continueHere = await client<boolean | undefined>(
     `/api/approvals/questions/${encodeURIComponent(id)}/respond`,
     "continueHere",
     {
@@ -455,12 +456,18 @@ export const answerPersonQuestion = async (
       body: inConversation ? { response, inConversation } : { response },
       fallback: "你的回答没能保存。",
     },
-  )) === true;
-export const dismissPersonQuestion = (id: string) =>
-  client(`/api/approvals/questions/${encodeURIComponent(id)}/dismiss`, {
-    method: "POST",
-    fallback: "没能放下这个问题。",
-  });
+  );
+  forgetAnswerDraft(id);
+  return continueHere === true;
+};
+export const dismissPersonQuestion = async (id: string) => {
+  const answer = await client(
+    `/api/approvals/questions/${encodeURIComponent(id)}/dismiss`,
+    { method: "POST", fallback: "没能放下这个问题。" },
+  );
+  forgetAnswerDraft(id);
+  return answer;
+};
 export const updateApprovalRule = (
   id: string,
   input: Partial<ApprovalRuleInput>,

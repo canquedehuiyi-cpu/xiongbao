@@ -2,6 +2,7 @@ import { useInfiniteQuery } from "@tanstack/react-query";
 import { Link, useNavigate } from "@tanstack/react-router";
 import { useMemo, useState, useSyncExternalStore } from "react";
 import { isGroupChannel } from "@/components/app-sidebar/roster";
+import { HERE_ONLY_NOTE } from "@/components/channels/composer/queue-recovery";
 import { usePageAccount } from "@/lib/auth/page-account";
 import { conversationLabel } from "@/lib/channels/label";
 import {
@@ -203,6 +204,7 @@ function Unstarted({
         {files.length > 0 && message.text.trim()
           ? `附件：${files.join("、")}。`
           : ""}
+        {message.hereOnly ? HERE_ONLY_NOTE : ""}
       </p>
       {said ? (
         <p className="m-0 text-[12px]" role="alert">

@@ -41,6 +41,7 @@ import {
   attachmentRow,
   forgetUnsent,
   heldHere,
+  isHereOnly,
   keepAsking,
   keepUnsent,
   leaveUnsent,
@@ -53,6 +54,7 @@ import {
   type UnsentMessage,
   type UnsentPlace,
   unsentAt,
+  waitsBehind,
   watchUnsent,
 } from "@/lib/channels/unsent";
 import { newId } from "../../lib/new-id";
@@ -377,12 +379,6 @@ export function ConversationView({
     };
   }, []);
 
-  /**
-   * What the last send left unsent or unheard of. What was typed behind it waits until it is gone from
-   * the queue: found to have arrived after all, or removed; or until another turn has gone out.
-   */
-  const heldBack = useRef<ReadonlySet<string>>(new Set());
-
   /** Read through a ref so an inline `onSubmit` from the route does not re-run the drain effect. */
   const submitRef = useRef(onSubmit);
   submitRef.current = onSubmit;
@@ -412,7 +408,6 @@ export function ConversationView({
           },
         );
       } finally {
-        heldBack.current = new Set(parts.map((part) => part.id));
         setRunning(false);
       }
     },
@@ -492,13 +487,17 @@ export function ConversationView({
   );
 
   useEffect(() => {
-    if (inFlight) {
-      heldBack.current = new Set();
-      return;
-    }
-    if (disabled || !queued.some((message) => !isHeldMessage(message))) return;
+    if (inFlight || disabled) return;
+    if (!queued.some((message) => !isHeldMessage(message))) return;
     mirror();
-    if (queuedRef.current.some((message) => heldBack.current.has(message.id)))
+    // What was sent from here and did not arrive, wherever from: what was typed behind it waits until it
+    // is gone from the queue, or until another turn has begun.
+    if (
+      queuedRef.current.some(
+        (message) =>
+          !isHeldMessage(message) && waitsBehind(placeRef.current, message.id),
+      )
+    )
       return;
     const next = apply({ type: "settle" });
     if (!next.run) {
@@ -513,13 +512,20 @@ export function ConversationView({
   );
   /*
    * One being asked after that the transcript already shows is not drawn twice: where it stands is said
-   * under the transcript until the answer comes.
+   * under the transcript until the answer comes. But one the browser could not store: that it goes with
+   * this page is said nowhere else.
    */
-  const waiting = queued.filter(
-    (message) =>
-      message.status !== "checking" ||
-      !(message as UnsentMessage).sentAs.some((id) => drawn.has(id)),
-  );
+  const waiting = queued
+    .filter(
+      (message) =>
+        message.status !== "checking" ||
+        isHereOnly(place, message.id) ||
+        !(message as UnsentMessage).sentAs.some((id) => drawn.has(id)),
+    )
+    // One still in line goes with this page too, when the browser could not store it.
+    .map((message) =>
+      isHereOnly(place, message.id) ? { ...message, hereOnly: true } : message,
+    );
 
   /*
    * The conversation stands at a message the server kept and no coworker was given: 熊宝 was cut before

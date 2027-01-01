@@ -34,6 +34,7 @@ import {
 import type { ActionStepRunner } from "./action-step";
 import { decide, routeAfter, stepBudget } from "./decision";
 import { stepThreadId } from "./initiator";
+import { errorAtStep, noteAtStep } from "./parked";
 import { reapAbandonedPipelineRuns } from "./reap";
 
 /**
@@ -736,6 +737,7 @@ export function createPipelineStore(options: {
     runRef: string,
     failed: boolean,
     pipelineRunId?: string,
+    sameTurn?: boolean,
   ) {
     if (!runRef) return;
     await board
@@ -744,6 +746,7 @@ export function createPipelineStore(options: {
         runRef,
         failed,
         ...(pipelineRunId ? { pipelineRunId } : {}),
+        ...(sameTurn ? { sameTurn } : {}),
       })
       .catch(() => undefined);
   }
@@ -1818,7 +1821,15 @@ export function createPipelineStore(options: {
               state: "awaiting_action",
               ...(approvalId ? { approvalId } : {}),
               ...(question ? { question } : {}),
-              ...(result.note ? { error: result.note } : {}),
+              ...(result.note
+                ? {
+                    error: noteAtStep(result.note, {
+                      cursor,
+                      steps: records,
+                      flowId: run.flowId,
+                    }),
+                  }
+                : {}),
             };
             if (
               !(await writeRun(
@@ -1857,7 +1868,11 @@ export function createPipelineStore(options: {
             // biome-ignore lint/style/noNonNullAssertion: the loop condition is this array's own length
             ...records[cursor]!,
             state: "failed",
-            error: result.error,
+            error: errorAtStep(result.error, {
+              cursor,
+              steps: records,
+              flowId: run.flowId,
+            }),
           };
           if (
             !(await writeRun(
@@ -2023,7 +2038,7 @@ export function createPipelineStore(options: {
           ? {
               ...record,
               state: "failed",
-              error: reason,
+              error: errorAtStep(reason, run),
               approvalId: undefined,
               question: undefined,
             }
@@ -2150,6 +2165,8 @@ export function createPipelineStore(options: {
        * driver, so a person's answer is not held open while the crew works through what follows.
        */
       drive?: boolean;
+      /** The person answered for the step themselves (「我处理完了」), not its own turn as it went on. */
+      byPerson?: boolean;
       /** WF7: answer only if the run is still parked on this step, waiting on this child. */
       parked?: { stepId: string; childRunId: string };
     }): Promise<RunOutcome> {
@@ -2183,7 +2200,11 @@ export function createPipelineStore(options: {
         records[cursor] = {
           ...parked,
           state: "failed",
-          error: input.error,
+          error: errorAtStep(input.error, {
+            cursor,
+            steps: records,
+            flowId: run.flowId,
+          }),
           approvalId: undefined,
           question: undefined,
         };
@@ -2236,7 +2257,13 @@ export function createPipelineStore(options: {
         return currentOutcome(input.tenantId, input.runId);
       }
       if (parked.runRef)
-        await closeCard(input.tenantId, parked.runRef, false, input.runId);
+        await closeCard(
+          input.tenantId,
+          parked.runRef,
+          false,
+          input.runId,
+          !input.byPerson,
+        );
       /*
        * Then the rest of the plan, through the same door the first press used.
        *

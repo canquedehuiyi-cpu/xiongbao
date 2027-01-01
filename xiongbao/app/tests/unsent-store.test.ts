@@ -15,6 +15,8 @@ import {
   keepUnsent,
   leaveUnsent,
   newUnsent,
+  readyToResend,
+  settleUnsent,
   unsentAt,
   unsentPlaces,
   watchUnsent,
@@ -61,7 +63,12 @@ function otherWindowHolds(id: string, at: number): void {
 
 describe("留多久", () => {
   test("二十九天还在，过了三十天不再列，存的也删掉", () => {
-    keepUnsent(alice, newUnsent({ text: "记着", status: "unsent" }));
+    keepUnsent(
+      alice,
+      newUnsent({ text: "记着", status: "unsent", hereOnly: true }),
+    );
+    // 存进去了，就不再说它只在这一页。
+    expect(unsentAt(alice)[0]).not.toHaveProperty("hereOnly");
     later(29 * DAY);
     expect(texts(alice)).toEqual(["记着"]);
     later(30 * DAY + 1);
@@ -76,8 +83,62 @@ describe("留多久", () => {
   });
 });
 
+describe("服务器说在路上", () => {
+  const real = globalThis.fetch;
+  let said: object = {};
+  beforeEach(() => {
+    globalThis.fetch = (async () =>
+      Response.json({
+        running: false,
+        taken: [],
+        unclear: false,
+        gone: [],
+        arriving: [],
+        ...said,
+      })) as unknown as typeof fetch;
+  });
+  afterEach(() => {
+    globalThis.fetch = real;
+  });
+  const keep = (status: "unsent" | "unknown") => {
+    const message = newUnsent({
+      text: "把报价发出去",
+      status,
+      sentAs: ["m-1"],
+    });
+    keepUnsent(alice, message);
+    return message.id;
+  };
+
+  for (const status of ["unsent", "unknown"] as const)
+    test(`已经写成${status === "unsent" ? "没送到" : "说不准"}的也改口成正在确认，按重新发送拿不到`, async () => {
+      const id = keep(status);
+      said = { running: true, arriving: ["m-1"] };
+      expect(await readyToResend(alice, id)).toBeNull();
+      expect(unsentAt(alice)).toMatchObject([{ status: "checking" }]);
+      // 正在确认的，连按都不让按。
+      expect(await readyToResend(alice, id)).toBeNull();
+      said = { taken: ["m-1"] };
+      await settleUnsent(alice);
+      expect(unsentAt(alice)).toEqual([]);
+    });
+
+  test("在跑的是别的一轮：没送到的照旧能重新发送", async () => {
+    const id = keep("unsent");
+    said = { running: true };
+    expect(await readyToResend(alice, id)).toMatchObject({ id });
+  });
+
+  test("升级时碰上旧的进程，它不答这一项：有一轮在跑就先当它在路上", async () => {
+    const id = keep("unsent");
+    said = { running: true, arriving: undefined };
+    expect(await readyToResend(alice, id)).toBeNull();
+    expect(unsentAt(alice)).toMatchObject([{ status: "checking" }]);
+  });
+});
+
 describe("存满了、不让存", () => {
-  test("这一页里照样有，能重发能删；别人一样看不到", () => {
+  test("这一页里照样有，说清楚只在这一页；能重发能删；别人一样看不到", () => {
     const real = localStorage;
     const full = {
       getItem: () => null,
@@ -97,7 +158,9 @@ describe("存满了、不让存", () => {
     try {
       const message = newUnsent({ text: "存不下", status: "unsent" });
       keepUnsent(alice, message);
-      expect(texts(alice)).toEqual(["存不下"]);
+      expect(unsentAt(alice)).toMatchObject([
+        { text: "存不下", hereOnly: true },
+      ]);
       expect(texts({ ...alice, accountId: "bob" })).toEqual([]);
       expect(holdUnsent(alice, message.id)).toBe(true);
       leaveUnsent(alice, message.id);

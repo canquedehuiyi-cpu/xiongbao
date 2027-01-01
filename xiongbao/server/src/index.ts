@@ -416,6 +416,7 @@ import {
 import { wecomEnabled } from "./delivery/wecom/config";
 import { createWeComInbound } from "./delivery/wecom/inbound";
 import { createWeComTransport } from "./delivery/wecom/transport";
+import { endAskedElsewhere } from "./devices/asked-elsewhere";
 import { conversationUnderWay, createCallDevices } from "./devices/call-device";
 import { createDeviceChannel, type DispatchTarget } from "./devices/channel";
 import { connectComputerTools } from "./devices/connect-offer-tool";
@@ -1655,6 +1656,7 @@ await startupLifecycle.run(async (startup) => {
     accountOnly: config.xiongbaoAccount?.only === true,
     initialAdminEmails: config.auth?.initialAdminEmails ?? [],
     signedIn: (headers) => sessionFor(headers),
+    accessRevokedOf: (userId) => isAccessRevoked(database, userId),
   });
   const { resolveRequestActor, identifyUser, identifyActor } =
     createRequestActor({
@@ -5726,6 +5728,9 @@ await startupLifecycle.run(async (startup) => {
     );
     endWaits?.();
     await tellDroppedTurns?.(userId);
+    // 请同事的员工做、还等着同事那台电脑的，也一样。
+    for (const hirer of await endAskedElsewhere(database, userId, { keepOwn }))
+      await tellDroppedTurns?.(hirer);
   };
   const accountService =
     config.xiongbaoAccount && accountClient && accountSessions

@@ -1,113 +1,236 @@
 /**
- * 交代的本来就只是要一个答复，员工也把答复完整说了出来：话就是成果，不能因为没有文件、没有改动就记成没做完。
+ * 交代的本来就只是要一句答复，员工也答全了：话就是成果，不能因为没有文件、没有改动就记成没做完。
  *
  * 只在一种情形下问（`threads/postgres-runner.ts`）：等本人的那一步他没来、取消了或不批准，员工接着做了一轮，没有交东西，
- * 也没有做过可能改动了什么的事。这时说的是「没登录上」还是答案，从事件里看不出来，只能看交代的话和说的话。
+ * 也没有做过可能改动了什么的事。这时说的是「没登录上」还是答案，从事件里看不出来。
  *
- * 不再问一次模型，所以宁可漏、不可错：交代里有一点要动手、要文件的意思，或者说的话里有一点没做成、还要等人、还没说完的
- * 意思，都不算，照旧按实际结果记没做完。漏掉的，话仍然在对话里。算上的也只是待查收，由本人看过才算完。
+ * 由员工明说，服务器不猜。靠认字去猜「这句话答上了没有」试过几遍，每一遍都把没答上的、答的是别的事的算成做完了。所以
+ * 接着做以前告诉它（{@link ANSWER_ASKED}）：要的只是一句答复、也答全了，最后一行才写 {@link ANSWERED_IN_FULL}。这一句得
+ * 一字不差，写在最后：「结论：还没查到」也是结论，写了「结论」不等于答全了。没写的照旧按实际结果记没做完，话仍然在对话里；
+ * 写了的也只是待查收，由本人看过才算完，卡上照实写着只有一段话（{@link WORDS_ONLY}）。
  */
-import { type BaseEvent, EventType, type Message } from "@ag-ui/client";
-import { readFiring } from "@xiongbao/shared/routine-firing";
+import { type BaseEvent, EventType, type RunAgentInput } from "@ag-ui/client";
+import { FOLLOW_UP_OPENS, readFiring } from "@xiongbao/shared/routine-firing";
+import { TURN_ARTIFACTS_EVENT } from "../../../shared/turn-artifacts";
+import { textOf } from "../agents/message-text";
+import { groupAround, groupWords } from "../channels/group-transcript";
+import { cutAtCodeUnits } from "../channels/text";
+import { COMPACTION_SUMMARY_CONTEXT } from "../threads/context-usage";
+import { namesAct, namesThing, onlyAsks } from "./only-asks";
+import type { DeliverableRef } from "./projector";
 
-/** 交代的那句外面包着的说明：定时的、自动任务的、流程派下来的一步。前面几步的产出、随触发送来的内容也不是交代。 */
-function askIn(text: string): string {
-  const said = readFiring(text) ?? text;
-  const automation =
-    /^自动任务「([\s\S]*?)」已触发，请(?:按以下要求执行：\n\n([\s\S]*)|完成这项任务。[\s\S]*)$/.exec(
-      said,
+type Conversation = Pick<RunAgentInput, "messages"> &
+  Partial<Pick<RunAgentInput, "context">>;
+
+/** 员工写在最后一行的话：三样都得当着本人的面说死，没答全的、还要动手的、要文件的都说不出口。 */
+export const ANSWERED_IN_FULL =
+  "每一问都答全了，没有要动手的，也没有要交的文件。";
+
+/** 等本人的那一步没成以后，接着做的那一轮听到的话。 */
+export const ANSWER_ASKED = `这一轮是接着做：你停下来等本人（批准、到电脑前、登录网站），他没来、取消了、不同意，或者那一步没做成。所以这件活默认记成没做完。只有一种情形例外：对方要的从头到尾只是一句答复，而你没靠那一步也查到了，每一问都答全了。这时回复的最后两行这样写：先单独一行，用「自查：」开头，写你从哪里查到、怎么核对的；再单独一行，一字不差地写「${ANSWERED_IN_FULL}」，后面不要再写别的。只要有一件没查到、只查到一部分或者说不准，或者他还要你动手（点、发、回复、付、改、补货、下单、每天提醒等）、要文件，就不要写这最后一行，别的答上了也不写：直接说没做成、缺什么。`;
+
+const ABOUT = "接着做";
+
+/**
+ * 这一轮的说明里有没有 {@link ANSWER_ASKED}：不是对话里的一句话，是给员工的说明。停下来再等本人的一轮，说明跟着记下的东西
+ * 一起留着；他后来来了，就得拿掉。
+ */
+export function withAnswerAsked(
+  input: RunAgentInput,
+  asked: boolean,
+): RunAgentInput {
+  const given = input.context ?? [];
+  const others = given.filter(({ description }) => description !== ABOUT);
+  if (!asked && others.length === given.length) return input;
+  return {
+    ...input,
+    context: asked
+      ? [...others, { description: ABOUT, value: ANSWER_ASKED }]
+      : others,
+  };
+}
+
+/** 卡上先写的一句：服务器确定知道的只有这些（再早动过手的不在内），要的是不是只有一句答复，由本人看。 */
+export const WORDS_ONLY =
+  "员工接着做的这一轮只答了一段话，没有动手，也没有交文件。要的不只是一句答复的话，这件活还没有做完。";
+const SHOWN = 1_000;
+
+/**
+ * 说不准有没有动过手时写的：批准过的一步、这一轮里的一步没有等到答复，或者电脑上多了文件。这时不能说「没有动手」，他照着再
+ * 交代一遍就做了两次。
+ */
+export const WORDS_UNSURE =
+  "员工接着做的这一轮只答了一段话。这件活里有的步骤可能已经做了，或者留下了文件，这里没有写全：要重新交代以前，请先到对话里核对。";
+
+/** 这一轮结束时，电脑上有新的或改过的文件（服务器自己查的）。 */
+export const leftFiles = (events: readonly BaseEvent[]): boolean =>
+  events.some((event) => {
+    const { type, name, value } = event as BaseEvent & {
+      name?: unknown;
+      value?: { files?: unknown };
+    };
+    return (
+      type === EventType.CUSTOM &&
+      name === TURN_ARTIFACTS_EVENT &&
+      Array.isArray(value?.files) &&
+      value.files.length > 0
     );
-  return (automation ? (automation[2] ?? automation[1] ?? "") : said)
-    .replace(/^这是组里一次流程派给你的一个步骤[^\n]*\n\n/, "")
-    .split(
-      /\n\n(?:前面步骤的产出：|此步骤的输入：|注意：|这次由(?:事件入口|API 调用)触发)/,
-    )[0] as string;
+  });
+
+/** 这段话当成果时，卡上写的：{@link WORDS_ONLY}，说不准的写 {@link WORDS_UNSURE}，再是它说的话。 */
+export function wordsOnly(
+  events: readonly BaseEvent[],
+  unsure = false,
+): DeliverableRef {
+  const said = linesOf(lastWordsOf(events))
+    .filter((line) => !isHandIn(line))
+    .join("\n");
+  return {
+    kind: "deliverable",
+    wordsOnly: true,
+    components: [],
+    attachments: [],
+    notes: [
+      unsure ? WORDS_UNSURE : WORDS_ONLY,
+      said.length > SHOWN
+        ? `${cutAtCodeUnits(said, SHOWN)}……全文在对话里`
+        : said,
+    ],
+  };
 }
 
-/** 这一轮是为哪句话做的：对话里最后一句人话。 */
-export function askOf(messages: readonly Message[]): string {
-  const content = messages.findLast(({ role }) => role === "user")?.content;
-  if (typeof content === "string") return askIn(content);
-  if (!Array.isArray(content)) return "";
-  return askIn(
-    content
-      .map((part) => (part as { text?: unknown }).text)
-      .filter((part) => typeof part === "string")
-      .join("\n"),
-  );
+/** 员工问过要不要做一样东西、一件事，他可能答应了。 */
+const OFFERS =
+  /[？?吗]|要不要|需要|可以|我能|的话|打算|准备|\b(?:want me|shall i|should i|i can|i could|would you like|let me know)\b/i;
+const offersMore = (said: string): boolean =>
+  namesThing(said) || (OFFERS.test(said) && namesAct(said));
+
+/** 到点的交代里带着这些，说的就不只是它自己：「照上次的样子」「把刚才那件做完」。 */
+const LOOKS_BACK =
+  /[刚剛]才|上[次回面]|[之以]前|前面|那[个個份张張件些]|照|同上|老样子|一[样樣]|[继繼][续續]|接着|要求|说[过好的]|\b(?:previous|last|earlier|before|same|that|those|continue|as (?:agreed|asked))\b/i;
+/** 自动任务、流程的一步，前后包着的说明。 */
+const WRAPPED =
+  /^(?:自动任务「[^」\n]*」已触发，请按以下要求执行：|这是组里一次流程派给你的一个步骤[^\n]*)\n\n/;
+
+/**
+ * 要的从头到尾只是一句答复：这段对话里他说的每一句都只是在问、叫它去看（{@link onlyAsks}）。
+ *
+ * 不去分辨哪一句说的是手上这件活，整段对话一起看：答应了一声、答了员工问的、附了东西来、前面压缩成摘要看不见了的，都当还
+ * 要别的。只有到点由服务器交代的那一轮每次都把话说全，只看它自己。
+ *
+ * 看严了，最多是答全了的也记没做完，话还在对话里；看漏了，卡进待查收，上面照实写着员工只答了一段话（{@link wordsOnly}）。
+ */
+function wordsWereAll({ messages, context }: Conversation): boolean {
+  const asked = messages.findLastIndex(({ role }) => role === "user");
+  const wordsOf = (content: unknown) => {
+    const words = groupWords(textOf(content)).trim();
+    return (readFiring(words) ?? words).replace(WRAPPED, "");
+  };
+  const last = groupWords(textOf(messages[asked]?.content)).trim();
+  const alone =
+    (readFiring(last) !== null || WRAPPED.test(last)) &&
+    !wordsOf(last).startsWith(FOLLOW_UP_OPENS) &&
+    !LOOKS_BACK.test(wordsOf(last));
+  if (
+    asked < 0 ||
+    (!alone &&
+      context?.some(
+        ({ description }) => description === COMPACTION_SUMMARY_CONTEXT,
+      ))
+  )
+    return false;
+  return messages.slice(alone ? asked : 0).every((message, at) => {
+    if (message.role === "user") {
+      const { content } = message;
+      // 群聊里说过的、别的员工转来时带着的：说不准是不是还要他接着做。
+      const around = groupAround(textOf(content));
+      return (
+        onlyAsks(wordsOf(content), alone) &&
+        !namesThing(around) &&
+        !namesAct(around) &&
+        // 附了东西来，多半是要照着做、改好。
+        (!Array.isArray(content) ||
+          content.every(({ type }) => type === "text"))
+      );
+    }
+    if (message.role !== "assistant") return true;
+    return (
+      // 这一轮里说的，他还没有看到，不会是答应了。
+      (alone || at > asked || !offersMore(textOf(message.content))) &&
+      // 接活、提问时写的。看电脑的那些，写的是去看哪里。
+      (message.toolCalls ?? []).every(
+        ({ function: call }) =>
+          call.name.startsWith("computer_") ||
+          !(namesThing(call.arguments) || namesAct(call.arguments)),
+      )
+    );
+  });
 }
 
-/** 员工最后说的话：最后一次用工具以后说的，前面「我先看看」不算。 */
-export function lastWordsOf(events: readonly BaseEvent[]): string {
-  const from = events.findLastIndex(
-    ({ type }) =>
+/** 员工最后说的那一段话：最后一次用工具以后、分几段说的只看最后一段。前面写过、后来又改口的不算。 */
+function lastWordsOf(events: readonly BaseEvent[]): string {
+  let said = "";
+  let speaking: unknown;
+  for (const event of events) {
+    const { type, delta, messageId } = event as BaseEvent & {
+      delta?: unknown;
+      messageId?: unknown;
+    };
+    if (
       type === EventType.TOOL_CALL_START ||
       type === EventType.TOOL_CALL_CHUNK ||
-      type === EventType.TOOL_CALL_RESULT,
-  );
-  let said = "";
-  for (const event of events.slice(from + 1)) {
-    const { type, delta } = event as BaseEvent & { delta?: unknown };
-    if (
+      type === EventType.TOOL_CALL_RESULT
+    )
+      said = "";
+    else if (
       (type === EventType.TEXT_MESSAGE_CONTENT ||
         type === EventType.TEXT_MESSAGE_CHUNK) &&
       typeof delta === "string"
-    )
-      said += delta;
-    else if (type === EventType.TEXT_MESSAGE_END) said += "\n";
+    ) {
+      said = messageId === speaking ? said + delta : delta;
+      speaking = messageId;
+    }
   }
-  return said.trim();
+  return said;
 }
 
-/** 问、查、看、算、比、讲。 */
-const WANTS_WORDS =
-  /[?？]|什么|多少|哪|谁|[几](?:个|点|号|天|次|家|位|月)|怎么|为啥|是不是|是否|有没有|查|看|找|搜|了解|告诉我|跟我说|说说|说一下|讲|介绍|解释|总结|概括|归纳|汇总|统计|分析|比较|对比|算|估|翻译|列出|列一下|推荐|建议|评价|核对|调研|\b(?:what|which|who|when|where|how|why|check|look|find|search|tell me|summari[sz]e|compare|translate)\b/i;
+/** 模型不是自己说完的：到了长度上限、被拦下、出了岔子（`RUN_FINISHED` 带的 `finishReason`，不是每种员工都带）。 */
+const cutShort = (events: readonly BaseEvent[]): boolean =>
+  events.some((event) => {
+    if (event.type !== EventType.RUN_FINISHED) return false;
+    const reason = (event as { metadata?: { finishReason?: unknown } }).metadata
+      ?.finishReason;
+    return reason != null && reason !== "stop" && reason !== "tool-calls";
+  });
 
-/** 这些词后面跟着它们，说的是一件事的情况，不是叫人去做。 */
-const AS_A_NOUN =
-  "(?!截止|时间|日期|费|条件|人数|情况|结果|进度|流程|材料|资本|地址|量|数|率|价|规则|要求|方式|方法|记录|状态|了多少|了几|了没|多少|的)";
+/** 去掉加粗。引用（`>`）和代码块的记号留着：引来的、举例的不是它自己说的。 */
+const linesOf = (said: string): string[] =>
+  said
+    .split("\n")
+    .map((line) => line.replaceAll("**", "").trim())
+    .filter((line) => line !== "");
 
-/** 要动手，或者要一份东西。 */
-const WANTS_MORE = new RegExp(
-  [
-    "(?<![开研批沙头出突爆触并引蒸])发(?!现|生|展|票|言|音|烧|明|达|源|动|布会|薪|行|挥|热|炎|育|货情况|货了)",
-    `(?:提交|上传|下载|发布|更新|同步|备份|安装|卸载|升级|部署|运行|执行|处理|取消|测试|配置|设置|报名|申请|注册|预约|预订|预定|支付|付款|缴费|充值|退款|退货|审批|批准|签到|打卡|登记|投票|投递|授权|开通)${AS_A_NOUN}`,
-    "寄|递交|上交|交给|交付|转(?:给|告|达|账|成|换|为|发)|传(?:给|到)|导出|导入|回(?:复|信|电|他|她|邮件|消息)",
-    "通知(?!里|中|的|说)|提醒|联系(?!方式|人|电话)|催|邀请|告诉(?!我)|约(?:个|一|他|她|时间)",
-    "写(?!了什么|的是什么|着)|改(?!了什么|了哪)|删|保存|存(?:成|到|进|为|好)|记(?:到|进|下|一笔|账)|记录(?:下|到|进|一下)|录(?:入|制|屏|下)|填|新?建(?!议|筑|设)|做(?!什么|法)|制作|生成|画(?:一|个|张|出|成)|拍(?:照|一|张|下)|剪辑|打印|排版|整理|合并|拆分|替换|添加|加(?:到|入|上|进|购)|移(?:到|动|走)|清(?:理|空|除)|归档|设(?:为|成|定)|调(?:整|高|低|价)|修(?:复|改|好)|启动|重启|关(?:掉|闭|机)",
-    "买|下单|下(?:一?个?)订单|订(?!单|阅)|付(?:给|掉|清)|缴|退(?:订|掉)|签(?:收|字|署|名)|领(?:取|券)|抢|开(?:票|发票|户|具)|安排(?:一下|个|好|人)|办(?:理|好|完|一)|完成|搞定|跟进|盯|监控",
-    "(?:成|给我|要|出|(?<![这那])[份张篇个版])[^，。；\\n]{0,12}(?:文件|文档|表格|报告|附件|图片|图表|截图|视频|音频|海报|幻灯片|方案|脚本|excel|word|ppt|pdf|csv)",
-    "\\b(?:send|e-?mail|reply|post|submit|buy|order|book|pay|write|create|make|update|edit|delete|upload|download|fill|install|run|schedule|cancel|sign up|register)\\b",
-  ].join("|"),
-  "i",
-);
+/** 就是那一句，末尾的句号写没写、写成什么都行。长的不是它，也不逐字去找行尾。 */
+const isHandIn = (line: string): boolean => {
+  const end = (words: string) => words.replace(/[。.！!]+$/, "");
+  return (
+    line.length <= ANSWERED_IN_FULL.length + 5 &&
+    end(line) === end(ANSWERED_IN_FULL)
+  );
+};
 
-/** 没做成、只做了一半、还要等人、还没说完，或者这一轮到此为止。 */
-const FALLS_SHORT =
-  /没(?:有)?(?:能|法|办法|做|查|找|看|拿|取|读|打开|登|成功|完成|弄|搞|发|处理|权限|得到|收到|等到|连上|进|加载|结果|数据|信息)|未(?:能|登录|登陆|完成|成功|找到|查到|获取|读取|发送|执行)|无法|不能|[查找打看登进连读取拿搜做点]不(?:到|出|着|开|见|上|进|去|了|成|动)|失败|出错|报错|错误|被拒|超时|需要(?:你|您|本人|先|登录|授权|批准|账号)|(?:请|麻烦|等|得|要)(?:你|您|本人)|(?:登录|登陆|授权|批准|确认)(?:以?后|之后|了?才|了?再)|才能|稍后|稍等|正在|接下来|我(?:会|将|去|再|来|这就|马上|现在|准备|打算|可以)|我先(?!查了|看了|从|在|按|用)|还(?:没|差|需|要|得|缺|不)|抱歉|对不起|不好意思|不(?:确定|清楚|知道|完整|全)|(?:一|大?)部分|到这里|先这样|停(?:下|止|了)|不(?:再|做了)|跳过|放弃|[?？]|\b(?:cannot|can't|couldn't|could not|unable|failed|sorry|please|not able|need you|I will|I'll)\b/i;
-
-/** 说出了一点实在的：有数目，冒号后面有内容，或者说明白查到了、是什么。 */
-const SAYS_SOMETHING =
-  /\d|[:：][\s\S]{4,}|(?:查|看|找|搜|算)(?:到|出)|结果是|答案是|一共|总共|分别是|如下/;
-
-/** 开头先交代一句本人没来、没登录，说的不是活做得怎么样。后面说的另看。 */
-const PERSON_DID_NOT =
-  /^(?:好的?[，,。])?\s*(?:你|您|本人)?(?:刚才|这次)?(?:没有?|未|取消了?|不(?:用|必|需要))[^，,。；;：:\n]{0,8}(?:登录|登陆|接管|批准|同意|处理|到电脑前)[^，,。；;：:\n]{0,6}[，,。；;]/;
-
-/** 末尾客气一句「还要别的就说」：话已经说完了。 */
-const OFFER =
-  /^(?:如果|如|若|要是|需要|要不要|想|还需要|还想|有需要|有别的|随时)[^\n]*(?:告诉我|跟我说|说一声|叫我|找我|随时|我(?:可以|再|来)|吗|即可|就行)[^\n]*$/;
-
-/** 员工这样说，是不是把 `ask` 要的答复完整说了出来。看不准的都答不是。 */
-export function answersInFull(ask: string, said: string): boolean {
-  if (!WANTS_WORDS.test(ask) || WANTS_MORE.test(ask)) return false;
-  const lines = said
-    .trim()
-    .replace(PERSON_DID_NOT, "")
-    .split(/(?<=[。！!；;?？\n])/)
-    .map((line) => line.trim())
-    .filter(Boolean);
-  while (lines.length > 1 && OFFER.test(lines.at(-1) as string)) lines.pop();
-  const words = lines.join("\n");
-  return SAYS_SOMETHING.test(words) && !FALLS_SHORT.test(words);
+/**
+ * 员工把答复当成果交了：话说完了，写了怎么查的，最后一行就是那一句。交代里要实物的，员工写了也不算。
+ */
+export function answerHandedIn(
+  conversation: Conversation,
+  events: readonly BaseEvent[],
+): boolean {
+  if (cutShort(events)) return false;
+  const lines = linesOf(lastWordsOf(events));
+  return (
+    isHandIn(lines.at(-1) ?? "") &&
+    lines.some((line) => /^(?:[-*•]\s*)?自查\s*[：:]\s*\S/.test(line)) &&
+    wordsWereAll(conversation)
+  );
 }

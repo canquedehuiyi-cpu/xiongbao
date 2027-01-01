@@ -255,6 +255,7 @@ const SRC_DOORS: Record<string, Record<string, number>> = {
   // 跨租户认领到期的已绑定账号（加租约），`renewLease` 只续自己持有的租约。处理每条消息都在
   // `runAsTenant(account.tenantId, …)` 里，不在 `platform` 帧写别的表。
   "src/delivery/wechat/store.ts": { 'runAsTenant("platform"': 3 },
+  "src/devices/asked-elsewhere.ts": { "asPlatform(": 1 },
   // 同事用着电脑主人的员工时，排着的操作归主人，交代它的话归同事。轮到它以前要问两个人各自有没有收回，所以在占着这台电脑的
   // 同一笔事务里换到同事的帧问一次，再换回来。只问出有没有收回；主人为什么停下员工，不告诉同事。
   "src/devices/queue.ts": { "actAs(": 2 },

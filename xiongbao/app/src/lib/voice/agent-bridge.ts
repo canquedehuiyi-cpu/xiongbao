@@ -1,4 +1,5 @@
 import type { Message } from "@ag-ui/core";
+import { SendFailureError } from "@/components/channels/composer/queue-recovery";
 import { closingOf } from "./cut";
 
 export function messageText(message: Message): string {
@@ -37,18 +38,34 @@ export async function askChannelAgent(
   signal: AbortSignal,
   channel: {
     busy(): boolean;
-    send(request: string): Promise<string>;
+    /** It is not known yet whether the last message arrived; `busy` is true then, with no Stop to press. */
+    unsure?(): boolean;
+    /** `failed`: the chat keeps it, and lists what became of it. A refusal nothing waits behind throws. */
+    send(request: string): Promise<{ reply: string; failed?: unknown }>;
   },
 ): Promise<string> {
   signal.throwIfAborted();
+  if (channel.unsure?.())
+    throw new Error(
+      "This was not sent: it is not known yet whether the agent received the previous request. The chat is checking. Ask the caller to look at the chat, and do not ask again until it is settled there.",
+    );
   if (channel.busy())
     throw new Error(
       "The agent is still working. Wait for its result or use the stop button in chat before asking it to do something else.",
     );
-  const answer = await channel.send(request);
+  const { reply, failed } = await channel.send(request);
   signal.throwIfAborted();
+  // The one on the call asks again when it is only told of an error, and the work would be done twice.
+  if (failed instanceof SendFailureError && failed.outcome === "unsent")
+    throw new Error(
+      "The agent did not receive this. The chat lists it as not sent, and what is queued there waits. Ask the caller to press retry there, and do not send it again yourself.",
+    );
+  if (failed !== undefined)
+    throw new Error(
+      "It is not known yet whether the agent received this. The chat is checking and lists it there. Ask the caller to look at the chat, and do not send it again yourself.",
+    );
   return (
-    answer ||
+    reply ||
     "The agent finished without a text response. Ask the caller to check the chat for any visual output."
   );
 }

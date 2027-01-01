@@ -134,7 +134,9 @@ import type { ChannelActivityEvent } from "./events";
 import { runIdFor } from "./group-run-id";
 import {
   GROUP_PERSON_SPEAKER,
+  GROUP_ROLE,
   GROUP_TRANSCRIPT_HEADER,
+  handedOn,
 } from "./group-transcript";
 
 export const GROUP_TURN_KIND = "group.turn";
@@ -1987,7 +1989,7 @@ export function groupFraming(
   options: { handoffTool?: boolean; freed?: ReadonlySet<string> } = {},
 ): string {
   const peers = others.length ? ` with ${others.join(", ")}` : "";
-  const base = `You are ${self}, one of several Bots in this group conversation${peers}. Answer only your own part. The other Bots answer in their own turns, so do not write replies for them.`;
+  const base = `You are ${self}${GROUP_ROLE}${peers}. Answer only your own part. The other Bots answer in their own turns, so do not write replies for them.`;
   const [example] = others;
   if (example === undefined) return base;
   const reaching = `To have a peer take something on, name them in your reply as @ plus their whole name (for example @${example}): that is the only way a request reaches them, and telling the person a peer has been asked without naming them that way is not true.`;
@@ -2585,6 +2587,7 @@ export function createGroupConversations(deps: {
         tenantId: turn.ownerUserId,
         runRef: runId,
         failed,
+        sameTurn: true,
         ...(deliverableRef ? { deliverableRef } : {}),
         ...(afterDecision ? { keepFailed: true } : {}),
       });
@@ -2698,22 +2701,7 @@ export function createGroupConversations(deps: {
     const said = turn.inResponseTo
       ? `In response to your question: ${turn.inResponseTo}\n\n${turn.text}`
       : turn.text;
-    /*
-     * A peer's hop carries the paragraph that named it and the rest of the reply as context
-     * (`addressedPart`). Both are said plainly, and in that order: the peer is doing a part of what
-     * was written, not reviewing the whole answer the person has already read -- which is what it
-     * answered with when the whole reply arrived under one heading (2026-11-16, L4-3).
-     */
-    const instruction = from
-      ? [
-          role,
-          `${from} addressed you in this group conversation: do the part it asks of you, and answer that in your own words. The person has already read its reply, so do not repeat it back.`,
-          `What ${from} asks of you:\n${said}`,
-          ...(turn.context
-            ? [`The rest of ${from}'s reply, for context:\n${turn.context}`]
-            : []),
-        ].join("\n\n")
-      : `${role}\n\n${said}`;
+    const instruction = `${role}\n\n${from ? handedOn(from, said, turn.context) : said}`;
     // A peer turn's prompt is the peer's reply, so that row is left out of the transcript under it.
     const exclude = new Set(
       turn.fromAgentId

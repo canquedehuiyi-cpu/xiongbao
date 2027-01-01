@@ -1,5 +1,20 @@
 import { describe, expect, test } from "bun:test";
+import { wordsOnly } from "../src/tasks/answer-only";
 import { mergeDeliverables } from "../src/tasks/delivery";
+
+test("交过一段话的卡后来真的交了东西：「只答了一段话，还没有做完」不再跟着", () => {
+  const words = wordsOnly([]);
+  const file = {
+    kind: "deliverable" as const,
+    workspaceFiles: ["reports/订单.xlsx"],
+    notes: ["12 行"],
+  };
+  expect(mergeDeliverables(words, file)).toEqual(file);
+  // 别的记录照旧合在一起。
+  expect(
+    mergeDeliverables({ kind: "deliverable", notes: ["初稿"] }, file).notes,
+  ).toEqual(["初稿", "12 行"]);
+});
 
 describe("mergeDeliverables: unverifiedFiles", () => {
   test("a later hand-in that checked the path takes it off the unverified list", () => {
