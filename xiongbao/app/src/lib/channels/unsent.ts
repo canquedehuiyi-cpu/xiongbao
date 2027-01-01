@@ -563,7 +563,12 @@ export function newUnsent(
 }
 
 /** 一次发送用的编号。走别的编号的（回答员工的提问，编号跟着问题走）用 `as` 说一声。 */
-export type Sending = { readonly id: string; as(id: string): void };
+export type Sending = {
+  readonly id: string;
+  /** 以前没发成的那几次用过的编号：上次是回答哪个问题，看它就知道。 */
+  readonly before: readonly string[];
+  as(id: string): void;
+};
 
 /**
  * 把话发出去，从按下到有结果都记着。
@@ -595,10 +600,11 @@ export async function sendUnsent(
     }));
     for (const part of sending) keepUnsent(place, part);
   };
-  const id = (options.sameId && parts.at(-1)?.sentAs.at(-1)) || newId();
+  const before = parts.flatMap((part) => part.sentAs);
+  const id = (options.sameId && before.at(-1)) || newId();
   mark(id);
   try {
-    await send({ id, as: mark });
+    await send({ id, before, as: mark });
   } catch (error) {
     const failure = classifySendFailure(error);
     const box = failure.keep && !place.pageOnly ? undefined : options.box?.();

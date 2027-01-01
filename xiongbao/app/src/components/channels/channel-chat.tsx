@@ -24,7 +24,9 @@ import {
   answerMessage,
   askedSinceLastMessage,
   conversationQuestion,
+  isAnswerId,
   QuestionNotice,
+  questionAnsweredBefore,
   shownAnswer,
   useConversationQuestion,
 } from "@/components/approvals/question-notice";
@@ -1871,14 +1873,23 @@ export function ChannelChat({
    * moment the Bot asks can be ahead of it: their answer went as a plain message, the question stayed
    * open, and its card and badge came back after the turn it should have closed. So when the
    * transcript shows the Bot asked since the person last spoke, the inbox is read again first.
+   *
+   * An answer that did not arrive and is sent again (`before`, the ids it went under) still goes to the
+   * question it was for. When that one is over, it goes as a message.
    */
-  const waitingQuestion = async () => {
-    if (question || !askedSinceLastMessage(agentRef.current.messages))
+  const waitingQuestion = async (before: readonly string[]) => {
+    const again = before.some(isAnswerId);
+    if (
+      !again &&
+      (question || !askedSinceLastMessage(agentRef.current.messages))
+    )
       return question;
     const inbox = await queryClient
       .fetchQuery({ ...approvalInboxOptions(), staleTime: 0 })
       .catch(() => undefined);
-    return conversationQuestion(inbox, channel.id, channel.threadId);
+    return again
+      ? questionAnsweredBefore(inbox, channel.id, before)
+      : conversationQuestion(inbox, channel.id, channel.threadId);
   };
 
   /*
@@ -2013,6 +2024,8 @@ export function ChannelChat({
       text: string,
       attachments: Attachment[] = [],
       kept?: UnsentMessage,
+      /** Refused, it throws and the words go back to what sent them, which offers them again itself. */
+      { back = false }: { back?: boolean } = {},
     ) => {
       const send = (sending?: Sending) =>
         sayRef.current(
@@ -2021,15 +2034,15 @@ export function ChannelChat({
           sending && userMessage(sending.id, text, attachments),
         );
       if (place === null) await send();
-      else
-        await sendUnsent(
-          place,
-          [kept ?? newUnsent({ text, attachments })],
-          send,
-          {
-            tell: onSettled,
-          },
-        );
+      else {
+        const message = kept ?? newUnsent({ text, attachments });
+        await sendUnsent(place, [message], send, {
+          ...(back
+            ? { box: () => (onScreen.current ? message.id : undefined) }
+            : {}),
+          tell: onSettled,
+        });
+      }
     },
     [onSettled, place],
   );
@@ -2205,7 +2218,9 @@ export function ChannelChat({
                   ? {
                       onResend: (card: { key: string; prompt: string }) => {
                         setAcpResent((shown) => new Set(shown).add(card.key));
-                        return say(card.prompt).catch((error: unknown) => {
+                        return sayKept(card.prompt, [], undefined, {
+                          back: true,
+                        }).catch((error: unknown) => {
                           setAcpResent((shown) => {
                             const next = new Set(shown);
                             next.delete(card.key);
@@ -2243,7 +2258,7 @@ export function ChannelChat({
                           turnStopTracker,
                           async (text) => {
                             await runModel.beforeSend();
-                            return sayRef.current(text);
+                            return sayKept(text, [], undefined, { back: true });
                           },
                         ),
                     }
@@ -2262,7 +2277,7 @@ export function ChannelChat({
                           stepLimitTracker,
                           async (text) => {
                             await runModel.beforeSend();
-                            return sayRef.current(text);
+                            return sayKept(text, [], undefined, { back: true });
                           },
                         ),
                     }
@@ -2561,7 +2576,7 @@ export function ChannelChat({
                 draft.attachments.length === 0 &&
                 draft.commandIds.length === 0 &&
                 !handsOff
-                  ? await waitingQuestion()
+                  ? await waitingQuestion(sending.before)
                   : undefined;
               if (asked) {
                 await answerTo(draft.text, asked, sending);
