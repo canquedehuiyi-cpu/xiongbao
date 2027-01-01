@@ -14,7 +14,13 @@ import { createDatabase } from "../src/db/client";
 import { users } from "../src/db/schema";
 import { mcpServers, mcpTools } from "../src/db/schema/plugins";
 import { toolNameFor } from "../src/plugins/store-helpers";
-import { changesNothing, mayHaveActed } from "../src/tasks/acted";
+import {
+  changesNothing,
+  type GotTo,
+  gotTo,
+  mayHaveActed,
+} from "../src/tasks/acted";
+import { toolsAsked } from "../src/tasks/delivery-stream";
 import { asPlatform, runAsTenant } from "../src/tenant/context";
 import { TEST_POOL, testDatabaseUrl } from "./support/database";
 
@@ -148,6 +154,51 @@ test.each([
   expect(await runAsTenant(owner, () => mayHaveActed(database, events))).toBe(
     acted,
   );
+});
+
+test.each([
+  ["一个工具都没叫", [], "same again"],
+  [
+    "只看过、更新过计划",
+    [...called("computer_snapshot"), ...called("update_plan")],
+    "same again",
+  ],
+  [
+    "问了本人一句",
+    [...called("computer_snapshot"), ...called("ask_person")],
+    "not begun",
+  ],
+  ["接下了活", called("accept_task"), "not begun"],
+  [
+    "要改的，开头写明被拒了",
+    called("mail_send", "Refused. 没有这个权限"),
+    "same again",
+  ],
+  ["点了网页", called("computer_click"), "unclear"],
+  ["要改的没做成，说不准", called("mail_send", '{"ok":false}'), "unclear"],
+  ["叫了还没等到答复", called("mail_send").slice(0, 2), "unclear"],
+  [
+    "问过以后又改了",
+    [...called("ask_person"), ...called(app("send"))],
+    "unclear",
+  ],
+  ["不认识的工具", called("made_up"), "unclear"],
+] as [string, BaseEvent[], GotTo][])(
+  "出错停下以前，%s",
+  async (_name, events, then) => {
+    expect(
+      await runAsTenant(owner, () => gotTo(database, toolsAsked(events))),
+    ).toBe(then);
+  },
+);
+
+test("查不到工具会不会改东西的，按可能动过手算", async () => {
+  const broken = {
+    select: () => {
+      throw new Error("连不上");
+    },
+  } as unknown as typeof database;
+  expect(await gotTo(broken, [{ name: app("search") }])).toBe("unclear");
 });
 
 /** 做成了就算可能改动了什么的，说不准的也在这里。 */

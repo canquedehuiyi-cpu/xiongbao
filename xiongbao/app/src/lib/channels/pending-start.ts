@@ -1,3 +1,12 @@
+import { rememberForSession } from "@/lib/session-memory";
+import {
+  type FirstWords,
+  forgetBoxed,
+  keepStart,
+  startFailed,
+  stillTheirs,
+} from "./unstarted";
+
 /**
  * A conversation that has been asked for and does not exist yet.
  *
@@ -14,12 +23,22 @@ export type PendingStart = {
   text: string;
   /** The Bot the person named with `@`, when they did; null while one is still being picked. */
   agentId: string | null;
+  /**
+   * What the person wrote, as it left the box. Kept until the conversation has it (`unstarted.ts`):
+   * nothing else here survives the page, and picking a Bot and making the channel take seconds.
+   */
+  words?: FirstWords;
 };
 
 const pendingStarts = new Map<string, PendingStart>();
 
 export function beginPendingStart(id: string, start: PendingStart): void {
   pendingStarts.set(id, start);
+  if (!start.words) return;
+  // Sent from the box, so an earlier one that had come back into it is done with.
+  forgetBoxed();
+  const { words } = start;
+  keepStart(id, { ...words, to: words.agentId ? [words.agentId] : [] });
 }
 
 export function readPendingStart(id: string): PendingStart | null {
@@ -67,6 +86,10 @@ export type FailedStart = {
   error: string;
   /** 随这条消息选的文件，还没上传（或者没传上去）：和字一起回到首页的输入框，不丢（审计 F10）。 */
   files?: readonly File[];
+  /** The `@` it was addressed with, so that sent again it goes to the same Bot. */
+  agentId?: string | null;
+  /** The start it was, when it is kept (`unstarted.ts`). */
+  startId?: string;
 };
 
 let failedStart: FailedStart | null = null;
@@ -81,7 +104,15 @@ let failedStart: FailedStart | null = null;
 const failedStartListeners = new Set<() => void>();
 
 export function stashFailedStart(failed: FailedStart): void {
-  failedStart = failed;
+  // Its person has signed out meanwhile: it is on their own list, and no home page is theirs now.
+  if (failed.startId && !stillTheirs(failed.startId)) return;
+  if (failed.startId) startFailed(failed.startId, failed.error);
+  handBackHome(failed);
+}
+
+/** The same for one the person took from the list of what was not sent. */
+export function handBackHome(words: FailedStart): void {
+  failedStart = words;
   for (const listener of failedStartListeners) listener();
 }
 
@@ -107,3 +138,31 @@ export function takeFailedStart(): FailedStart | null {
   failedStart = null;
   return taken;
 }
+
+/** The person deleted that one from the list of what was not sent: it does not come back by itself. */
+export function dropFailedStart(startId: string): void {
+  if (failedStart?.startId === startId) failedStart = null;
+}
+
+/**
+ * Words on their way back into the box of `/channel/new`, by the new conversation they are for
+ * (`newConversation` in history state). Home takes its own through `takeFailedStart`; these were
+ * addressed to somebody, so they go where the To: field is.
+ */
+const handedBack = new Map<string, FailedStart>();
+
+export function handBack(composition: string, words: FailedStart): void {
+  handedBack.set(composition, words);
+}
+
+export function handedBackTo(composition: string): FailedStart | undefined {
+  return handedBack.get(composition);
+}
+
+// Signing out does not reload the page: whoever signs in next must not be given any of this.
+rememberForSession(() => {
+  pendingStarts.clear();
+  startedChannels.clear();
+  handedBack.clear();
+  failedStart = null;
+});

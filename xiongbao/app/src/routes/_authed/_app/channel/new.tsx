@@ -1,7 +1,7 @@
 import type { Message } from "@ag-ui/core";
 import { useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
 import { createFileRoute, redirect } from "@tanstack/react-router";
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { CreateAgentDialog } from "@/components/agents/create-agent-dialog";
 import AgentOrb from "@/components/agents/orb/agent-orb";
 import { ChannelAvatar } from "@/components/channels/avatar";
@@ -13,6 +13,7 @@ import {
 } from "@/components/channels/compose-state";
 import {
   type ComposerDraft,
+  readdressed,
   toAgentOptions,
   toGroupOptions,
   withGroupMembers,
@@ -40,8 +41,10 @@ import {
   agentListQueryOptions,
   agentQueryOptions,
 } from "@/lib/agents/queries";
+import { handedBackTo } from "@/lib/channels/pending-start";
 import { firstMessagePreview } from "@/lib/channels/start";
 import { useStartFromWords } from "@/lib/channels/start-from-words";
+import { keepTyped, noteBox, useStartBox } from "@/lib/channels/unstarted";
 import { useEveryModel } from "@/lib/models/choices";
 import { useDraftModel } from "@/lib/models/run-model";
 import {
@@ -209,7 +212,15 @@ function NewConversation({
   const { startFromWords, startChosen, startGroup, pending } =
     useStartFromWords(fallback?.id);
 
-  const [error, setError] = useState<string | null>(null);
+  // 「放回输入框」交来的字和文件，只在这一页挂载时读一次（`lib/channels/unstarted.ts`）。
+  const [back] = useState(() => handedBackTo(composition));
+  useStartBox(back?.startId);
+  const noteBoxEmpty = useCallback((empty: boolean) => noteBox({ empty }), []);
+  const noteBoxFiles = useCallback(
+    (files: readonly File[]) => noteBox({ files: files.length }),
+    [],
+  );
+  const [error, setError] = useState<string | null>(back?.error ?? null);
   /** Enter or Send was pressed with nobody in To: and nobody to route to. Said until one is chosen. */
   const [askedForBot, setAskedForBot] = useState(false);
   const pickerInput = useRef<HTMLInputElement>(null);
@@ -685,6 +696,21 @@ function NewConversation({
             }
           : {})}
         messages={sent ? [sent] : []}
+        onEmptyChange={noteBoxEmpty}
+        box={{
+          ...(back
+            ? {
+                initialValue: readdressed(
+                  back.text,
+                  selected.find(({ id }) => id === back.agentId),
+                ),
+                ...(back.files ? { initialFiles: back.files } : {}),
+              }
+            : {}),
+          onFilesChange: noteBoxFiles,
+          onTakenAway: (draft) =>
+            keepTyped({ ...draft, to: recipients.map(({ id }) => id) }),
+        }}
         starterSuggestions={
           !group && !sent ? (
             <StarterSuggestions

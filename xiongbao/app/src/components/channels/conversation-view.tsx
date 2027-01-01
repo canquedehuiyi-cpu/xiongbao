@@ -5,6 +5,7 @@ import {
   type Ref,
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -23,24 +24,37 @@ import {
   Composer,
   type ComposerDraft,
   type ComposerFill,
+  type ComposerProps,
   type CrewOption,
   type DroppedAttachments,
   type QueueAction,
   type QueuedMessage,
   reduceQueue,
 } from "@/components/channels/composer";
-import {
-  classifySendFailure,
-  DISCONNECTED_UNSENT_REASON,
-  isHeldMessage,
-  type RecoveryScope,
-  readUnsentQueue,
-  saveUnsentQueue,
-} from "@/components/channels/composer/queue-recovery";
+import { isHeldMessage } from "@/components/channels/composer/queue-recovery";
+import { ContinueLine } from "@/components/channels/step-limit-note";
 import { NotifyPrompt } from "@/components/notifications/notify-prompt";
-import { onSessionEvent } from "@/lib/auth/session-watch";
 import { attachmentUrl } from "@/lib/channels/attachments";
+import { notStartedMessage } from "@/lib/channels/not-started";
 import type { RunStage } from "@/lib/channels/run-stage";
+import {
+  attachmentRow,
+  forgetUnsent,
+  heldHere,
+  keepAsking,
+  keepUnsent,
+  leaveUnsent,
+  newUnsent,
+  readyToResend,
+  type Sending,
+  type Settled,
+  sendUnsent,
+  takeUpUnsent,
+  type UnsentMessage,
+  type UnsentPlace,
+  unsentAt,
+  watchUnsent,
+} from "@/lib/channels/unsent";
 import { newId } from "../../lib/new-id";
 
 // Only offer optional notifications on a simple first request. A tool can ask
@@ -57,6 +71,21 @@ function firstRequestWithoutTools(messages: readonly Message[]): boolean {
   }
   return asked;
 }
+/** What is kept of a message from the moment it leaves the box. */
+const leavingBox = (
+  draft: ComposerDraft,
+  id: string,
+  status: "queued" | "sending",
+) =>
+  newUnsent({
+    id,
+    text: draft.text,
+    commandIds: [...draft.commandIds],
+    attachments: [...draft.attachments],
+    agentId: draft.agentId,
+    crewTemplateId: draft.crewTemplateId,
+    status,
+  });
 
 export function ConversationView({
   messages,
@@ -95,7 +124,9 @@ export function ConversationView({
   suggestion,
   fillRef,
   onEmptyChange,
+  box,
   onSubmit,
+  onSettled,
   onStop,
   voiceCall,
   modelPicker,
@@ -216,7 +247,15 @@ export function ConversationView({
   fillRef?: Ref<ComposerFill>;
   /** 输入框空不空。See `Composer`. */
   onEmptyChange?: (empty: boolean) => void;
-  onSubmit: (draft: ComposerDraft) => void | Promise<void>;
+  /** 新对话页的输入框：放回来的字和文件，和它们的去向。See `Composer`. */
+  box?: Pick<
+    ComposerProps,
+    "initialValue" | "initialFiles" | "onFilesChange" | "onTakenAway"
+  >;
+  /** `sending` carries the id to send it under, which is what the server is asked about afterwards. */
+  onSubmit: (draft: ComposerDraft, sending: Sending) => void | Promise<void>;
+  /** What the server answered about messages nobody had heard back about (`lib/channels/unsent.ts`). */
+  onSettled?: (settled: Settled) => void;
   /** Stop the Bot mid-answer; forwarded to turn the send button into a stop button. */
   onStop?: () => void;
   voiceCall?: { active: boolean; supported: boolean; onStart(): void };
@@ -228,23 +267,26 @@ export function ConversationView({
   routine?: { agentId: string; channelId: string };
 }) {
   const orbs = useBotLook() === "orb";
-  const scope = useMemo<RecoveryScope | null>(
+  /*
+   * Where what this conversation is sending is kept until it is known to have arrived. Without an
+   * account or a conversation there is nobody to keep it for: it lives in this mount and goes with it.
+   */
+  const [mountId] = useState(newId);
+  const place = useMemo<UnsentPlace>(
     () =>
       accountId && channelId
         ? { accountId, workspaceId: workspaceId ?? null, channelId }
-        : null,
-    [accountId, workspaceId, channelId],
+        : {
+            accountId: accountId ?? "",
+            channelId: `${channelId ?? ""}#${mountId}`,
+            pageOnly: true,
+          },
+    [accountId, workspaceId, channelId, mountId],
   );
-  const scopeRef = useRef<RecoveryScope | null>(scope);
-  scopeRef.current = scope;
-  const scopeKey = scope
-    ? `${scope.workspaceId ?? "default"}\0${scope.accountId}\0${scope.channelId}`
-    : "";
-  const mountedScopeKey = useRef(scopeKey);
-  const skipReleaseOnUnmount = useRef(false);
+  const placeRef = useRef(place);
 
   const [queued, setQueued] = useState<readonly QueuedMessage[]>(() =>
-    scope ? readUnsentQueue(scope) : [],
+    unsentAt(place),
   );
   const queuedRef = useRef<readonly QueuedMessage[]>(queued);
 
@@ -255,277 +297,269 @@ export function ConversationView({
   const [retryingId, setRetryingId] = useState<string | null>(null);
   const retryingRef = useRef(false);
   const inFlight = pending || running;
+  const inFlightRef = useRef(inFlight);
+  inFlightRef.current = inFlight;
+  const mounted = useRef(true);
+  /** Rows staged by the composer on this screen: what its per-message cap counts on the server. */
+  const stagedHere = useRef(new Set<string>());
 
-  const persistHeld = useCallback(
-    (messages: readonly QueuedMessage[], targetScope = scopeRef.current) => {
-      if (!targetScope) return;
-      saveUnsentQueue(targetScope, messages);
-    },
-    [],
-  );
-
-  const apply = useCallback(
-    (action: QueueAction, options?: { skipPersist?: boolean }) => {
-      const next = reduceQueue(queuedRef.current, action);
-      queuedRef.current = next.queue;
-      setQueued(next.queue);
-      if (
-        !options?.skipPersist &&
-        (action.type === "restore" ||
-          action.type === "hold" ||
-          action.type === "remove" ||
-          action.type === "hydrate" ||
-          action.type === "settle" ||
-          action.type === "submit")
-      ) {
-        persistHeld(next.queue);
+  const apply = useCallback((action: QueueAction) => {
+    const next = reduceQueue(queuedRef.current, action);
+    queuedRef.current = next.queue;
+    setQueued(next.queue);
+    if (next.droppedAttachments.length > 0) {
+      for (const attachment of next.droppedAttachments) {
+        releaseStagedAttachment(attachment);
       }
-      if (next.droppedAttachments.length > 0) {
-        for (const attachment of next.droppedAttachments) {
-          releaseStagedAttachment(attachment);
-        }
-        setDroppedAttachments({
-          attachments: next.droppedAttachments,
-          cause:
-            action.type === "remove"
-              ? "queued-message-removed"
-              : "merged-over-cap",
-        });
-      }
-      return next;
-    },
-    [persistHeld],
-  );
-
-  /*
-   * 账号、工作区或对话切换时重置内存里的队列，绝不把上一个账号的条目带到下一个账号，
-   * 也不在换号时用新账号的会话去 DELETE 上一个账号的附件行。
-   */
-  useEffect(() => {
-    if (mountedScopeKey.current === scopeKey) {
-      if (scope) {
-        const persisted = readUnsentQueue(scope);
-        if (persisted.length > 0) {
-          apply(
-            { type: "hydrate", messages: persisted },
-            { skipPersist: true },
-          );
-        }
-      }
-      return;
+      setDroppedAttachments({
+        attachments: next.droppedAttachments,
+        cause:
+          action.type === "remove"
+            ? "queued-message-removed"
+            : "merged-over-cap",
+      });
     }
-    mountedScopeKey.current = scopeKey;
-    skipReleaseOnUnmount.current = false;
-    retryingRef.current = false;
-    setRetryingId(null);
-    const restored = scope ? readUnsentQueue(scope) : [];
-    queuedRef.current = restored;
-    setQueued(restored);
-  }, [apply, scope, scopeKey]);
+    return next;
+  }, []);
 
-  /*
-   * 登录失效（lost）时把仍排着队的文字和附件转成「未发送」并落到按账号+工作区隔离的暂存里，
-   * 卸载时不删附件行；换号（switched）时跳过卸载删除，避免拿新账号身份操作旧账号附件。
-   */
-  useEffect(() => {
-    skipReleaseOnUnmount.current = false;
-    return onSessionEvent((event) => {
-      skipReleaseOnUnmount.current = true;
-      if (event === "lost") {
-        apply({
-          type: "hold",
-          status: "unsent",
-          reason: DISCONNECTED_UNSENT_REASON,
-          holdStandalone: true,
-        });
-      }
-    });
+  /** The queue as what is kept says it stands, this page's own changes and other windows' alike. */
+  const mirror = useCallback(() => {
+    const kept = unsentAt(placeRef.current);
+    const here = heldHere(placeRef.current);
+    const held = queuedRef.current.filter(isHeldMessage);
+    if (
+      JSON.stringify(kept) === JSON.stringify(held) &&
+      queuedRef.current.every(
+        (message) => isHeldMessage(message) || here.has(message.id),
+      )
+    )
+      return;
+    apply({ type: "mirror", kept, here });
   }, [apply]);
 
-  useEffect(
-    () => () => {
-      if (skipReleaseOnUnmount.current) return;
-      for (const message of queuedRef.current) {
-        // 已标成未发送/结果未知的可恢复条目不能在卸载时删掉附件，否则重连后无法恢复。
-        if (isHeldMessage(message)) continue;
-        for (const attachment of message.attachments) {
-          releaseStagedAttachment(attachment);
-        }
-      }
-    },
-    [],
-  );
+  const settledRef = useRef(onSettled);
+  settledRef.current = onSettled;
+  const tell = useCallback((settled: Settled) => {
+    if (mounted.current) settledRef.current?.(settled);
+  }, []);
 
-  const heldBack = useRef(false);
+  /* The account became known, or changed, under an open conversation. Before it is painted. */
+  useLayoutEffect(() => {
+    const before = placeRef.current;
+    if (before === place) return;
+    const queue = queuedRef.current;
+    const claimed = before.accountId === "" && !place.pageOnly;
+    // Nobody knew whose these were: they are this account's. Kept there before the queue looks there.
+    if (claimed)
+      for (const message of queue)
+        keepUnsent(place, newUnsent({ status: "queued", ...message }));
+    placeRef.current = place;
+    if (claimed) for (const message of queue) forgetUnsent(before, message.id);
+    else leaveBehind(before, queue);
+    mirror();
+  }, [mirror, place]);
 
-  const restoreFailedRun = useCallback(
-    (messages: readonly QueuedMessage[], error?: unknown) => {
-      if (messages.length === 0) {
-        return;
-      }
-      heldBack.current = true;
-      const failure = classifySendFailure(error);
-      apply({
-        messages,
-        type: "restore",
-        status: failure.outcome,
-        reason: failure.reason,
-        holdStandalone: failure.holdStandalone,
-      });
-    },
-    [apply],
-  );
+  useEffect(() => {
+    const off = watchUnsent(mirror);
+    mirror();
+    const stopAsking = keepAsking(place, tell);
+    return () => {
+      off();
+      stopAsking();
+    };
+  }, [mirror, place, tell]);
 
-  const start = async (draft: ComposerDraft) => {
-    setRunning(true);
-    try {
-      await onSubmit(draft);
-    } finally {
-      setRunning(false);
-    }
-  };
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+      leaveBehind(placeRef.current, queuedRef.current);
+    };
+  }, []);
+
+  /**
+   * What the last send left unsent or unheard of. What was typed behind it waits until it is gone from
+   * the queue: found to have arrived after all, or removed; or until another turn has gone out.
+   */
+  const heldBack = useRef<ReadonlySet<string>>(new Set());
+
   /** Read through a ref so an inline `onSubmit` from the route does not re-run the drain effect. */
-  const startRef = useRef(start);
-  startRef.current = start;
+  const submitRef = useRef(onSubmit);
+  submitRef.current = onSubmit;
+
+  /**
+   * One run, and the messages it is made of. They are kept until it is known to have arrived: a
+   * connection that goes before the answer leaves them on the queue, asked after and never sent again
+   * by themselves. `box` is the one the composer puts back itself when the send is refused.
+   */
+  const send = useCallback(
+    async (
+      draft: ComposerDraft,
+      parts: readonly QueuedMessage[],
+      box?: string,
+    ) => {
+      setRunning(true);
+      try {
+        await sendUnsent(
+          placeRef.current,
+          parts.map((part) => newUnsent({ ...part, status: "sending" })),
+          (sending) => submitRef.current(draft, sending),
+          {
+            box: () => (mounted.current ? box : undefined),
+            // The server starts nothing twice under one id where it is handed to another coworker.
+            sameId: draft.agentId !== null,
+            tell,
+          },
+        );
+      } finally {
+        heldBack.current = new Set(parts.map((part) => part.id));
+        setRunning(false);
+      }
+    },
+    [tell],
+  );
 
   const submit = useCallback(
     (draft: ComposerDraft, whileBusy: boolean) => {
-      const next = apply({
-        busy: whileBusy,
-        draft,
-        id: newId(),
-        type: "submit",
-      });
+      const id = newId();
+      // Another window may have sent or removed one of these since.
+      mirror();
+      if (whileBusy)
+        keepUnsent(placeRef.current, leavingBox(draft, id, "queued"));
+      for (const attachment of draft.attachments) {
+        const row = attachmentRow(attachment);
+        if (row) stagedHere.current.add(row);
+      }
+      const next = apply({ busy: whileBusy, draft, id, type: "submit" });
       if (!next.run) {
         return undefined;
       }
-      const started = startRef.current(next.run);
-      if (next.restoreIfRunFails.length > 0) {
-        const carried = next.restoreIfRunFails;
-        void started.catch((error: unknown) => {
-          restoreFailedRun(carried, error);
-        });
-      }
-      return started;
+      const { attachments } = next.run;
+      return send(
+        next.run,
+        [
+          ...next.restoreIfRunFails,
+          leavingBox(
+            {
+              ...draft,
+              attachments: draft.attachments.filter((attachment) =>
+                attachments.includes(attachment),
+              ),
+            },
+            id,
+            "sending",
+          ),
+        ],
+        id,
+      );
     },
-    [apply, restoreFailedRun],
+    [apply, mirror, send],
   );
-
-  const isMountedRef = useRef(true);
-  useEffect(() => {
-    isMountedRef.current = true;
-    return () => {
-      isMountedRef.current = false;
-    };
-  }, []);
 
   const retryQueued = useCallback(
     (id: string) => {
       // 同步锁防连点：同一条或当前已有请求在飞时绝不重复发出。
-      if (retryingRef.current || inFlight || disabled) return;
-      const target = queuedRef.current.find(
-        (message) => message.id === id && isHeldMessage(message),
-      );
-      if (!target) return;
+      if (retryingRef.current || inFlightRef.current || disabled) return;
       retryingRef.current = true;
       setRetryingId(id);
-      const retryScope = scopeRef.current;
-      // 从界面队列取出，但在请求确认成功前暂存里仍标为结果未知，防止重试途中刷新丢失。
-      const remaining = apply(
-        { id, type: "take" },
-        { skipPersist: true },
-      ).queue;
-      if (retryScope) {
-        saveUnsentQueue(retryScope, [
+      void (async () => {
+        // Asked once more first: what has arrived since is not sent again.
+        const target = await readyToResend(placeRef.current, id, tell);
+        if (!target) return;
+        if (!mounted.current || inFlightRef.current) {
+          leaveUnsent(placeRef.current, id);
+          return;
+        }
+        await send(
           {
-            ...target,
-            status: "unknown",
-            holdStandalone: true,
-            reason: "正在重试，结果尚未确认。",
+            text: target.text,
+            agentId: target.agentId ?? null,
+            crewTemplateId: target.crewTemplateId ?? null,
+            commandIds: [...target.commandIds],
+            isEmpty: target.text.trim().length === 0,
+            attachments: [...target.attachments],
           },
-          ...remaining,
-        ]);
-      }
-      const retryDraft: ComposerDraft = {
-        text: target.text,
-        agentId: null,
-        crewTemplateId: null,
-        commandIds: [...target.commandIds],
-        isEmpty: target.text.trim().length === 0,
-        attachments: [...target.attachments],
-      };
-      void startRef
-        .current(retryDraft)
-        .then(() => {
-          if (
-            retryScope &&
-            isMountedRef.current &&
-            mountedScopeKey.current === scopeKey
-          ) {
-            persistHeld(queuedRef.current, retryScope);
-          } else if (retryScope) {
-            const existing = readUnsentQueue(retryScope);
-            saveUnsentQueue(
-              retryScope,
-              existing.filter((item) => item.id !== id),
-            );
-          }
-        })
-        .catch((error: unknown) => {
-          const failure = classifySendFailure(error);
-          if (isMountedRef.current && mountedScopeKey.current === scopeKey) {
-            heldBack.current = true;
-            apply({
-              messages: [target],
-              type: "restore",
-              status: failure.outcome,
-              reason: failure.reason,
-              holdStandalone: true,
-            });
-          } else if (retryScope) {
-            const existing = readUnsentQueue(retryScope).filter(
-              (item) => item.id !== id,
-            );
-            saveUnsentQueue(retryScope, [
-              {
-                ...target,
-                status: failure.outcome,
-                reason: failure.reason,
-                holdStandalone: true,
-              },
-              ...existing,
-            ]);
-          }
-        })
+          [target],
+        );
+      })()
+        .catch(() => undefined)
         .finally(() => {
           retryingRef.current = false;
-          if (isMountedRef.current) setRetryingId(null);
+          if (mounted.current) setRetryingId(null);
         });
     },
-    [apply, disabled, inFlight, persistHeld, scopeKey],
+    [disabled, send, tell],
   );
 
   useEffect(() => {
     if (inFlight) {
-      heldBack.current = false;
+      heldBack.current = new Set();
       return;
     }
-    if (
-      disabled ||
-      heldBack.current ||
-      !queuedRef.current.some((message) => !isHeldMessage(message))
-    ) {
+    if (disabled || !queued.some((message) => !isHeldMessage(message))) return;
+    mirror();
+    if (queuedRef.current.some((message) => heldBack.current.has(message.id)))
       return;
-    }
     const next = apply({ type: "settle" });
     if (!next.run) {
       return;
     }
-    const carried = next.restoreIfRunFails;
-    void startRef.current(next.run).catch((error: unknown) => {
-      restoreFailedRun(carried, error);
-    });
-  }, [apply, disabled, inFlight, restoreFailedRun]);
+    void send(next.run, next.restoreIfRunFails).catch(() => undefined);
+  }, [apply, disabled, inFlight, mirror, queued, send]);
+
+  const drawn = useMemo(
+    () => new Set(messages.map((message) => message.id)),
+    [messages],
+  );
+  /*
+   * One being asked after that the transcript already shows is not drawn twice: where it stands is said
+   * under the transcript until the answer comes.
+   */
+  const waiting = queued.filter(
+    (message) =>
+      message.status !== "checking" ||
+      !(message as UnsentMessage).sentAs.some((id) => drawn.has(id)),
+  );
+
+  /*
+   * The conversation stands at a message the server kept and no coworker was given: 熊宝 was cut before
+   * its turn began. It can be sent from where it stands, words and files as they were. From the press on
+   * it is one that was not sent like any other: asked after first, and drawn with them if it fails.
+   */
+  const notStarted = useMemo(() => notStartedMessage(messages), [messages]);
+  const sendable =
+    notStarted !== null &&
+    !disabled &&
+    !inFlight &&
+    !restoring &&
+    !queued.some((message) => message.id === notStarted.id);
+  const placed = useMemo<readonly TranscriptNote[] | undefined>(() => {
+    if (!sendable) return notes;
+    return [
+      ...(notes ?? []),
+      {
+        key: "not-started",
+        anchor: null,
+        node: (
+          <ContinueLine
+            dataAttribute="data-not-started"
+            onContinue={() => {
+              takeUpUnsent(placeRef.current, {
+                ...notStarted,
+                at: Date.now(),
+              });
+              mirror();
+              retryQueued(notStarted.id);
+            }}
+            press="重新发送"
+            said={
+              notStarted.attachments.length > 0 ? "原文和附件都在" : "原文还在"
+            }
+          />
+        ),
+      },
+    ];
+  }, [mirror, notStarted, notes, retryQueued, sendable]);
 
   return (
     <div className="flex flex-col flex-1 min-h-0">
@@ -533,7 +567,7 @@ export function ConversationView({
         <ChatTranscript
           {...(acpApprovals ? { acpApprovals } : {})}
           compaction={compaction}
-          {...(notes ? { notes } : {})}
+          {...(placed ? { notes: placed } : {})}
           threadId={threadId}
           busy={busy}
           commandLabels={skillLabels(commands ?? [])}
@@ -543,10 +577,11 @@ export function ConversationView({
           messages={messages}
           onRemoveQueued={(id) => {
             apply({ id, type: "remove" });
+            forgetUnsent(place, id);
           }}
           onRetryQueued={retryQueued}
           retryDisabled={disabled || inFlight || retryingId !== null}
-          queued={queued}
+          queued={waiting}
           restoring={restoring}
           {...(stopped ? { stopped } : {})}
           {...(typist ? { typist } : {})}
@@ -615,6 +650,7 @@ export function ConversationView({
           {...(suggestion !== undefined ? { suggestion } : {})}
           {...(fillRef ? { fillRef } : {})}
           {...(onEmptyChange ? { onEmptyChange } : {})}
+          {...box}
           statusLine={statusLine}
           {...(routine ? { routine } : {})}
           agents={agents}
@@ -670,9 +706,17 @@ export function ConversationView({
            * `queued` and not `queuedRef`: this is a render, so the state is the value React is
            * drawing from, and the ref exists for the callbacks that cannot wait a render. They
            * agree here anyway — `apply` writes both on the same line.
+           *
+           * ONLY ROWS STAGED ON THIS SCREEN. One kept from an earlier visit was staged by a composer
+           * that is gone, so the server does not count its files against this one.
            */
           queuedAttachmentCount={queued.reduce(
-            (total, message) => total + message.attachments.length,
+            (total, message) =>
+              total +
+              message.attachments.filter((attachment) => {
+                const row = attachmentRow(attachment);
+                return row === undefined || stagedHere.current.has(row);
+              }).length,
             0,
           )}
           /*
@@ -686,6 +730,28 @@ export function ConversationView({
       </div>
     </div>
   );
+}
+
+/**
+ * LEAVING A CONVERSATION WITH MESSAGES PARKED IN IT. They will not run by themselves any more: each
+ * stays kept as one that was not sent, files and all. Where there was nobody to keep them for, they go
+ * with the mount and their files are given back.
+ */
+function leaveBehind(
+  place: UnsentPlace,
+  queue: readonly QueuedMessage[],
+): void {
+  for (const message of queue) {
+    if (!place.pageOnly) {
+      if (!isHeldMessage(message)) leaveUnsent(place, message.id);
+      continue;
+    }
+    forgetUnsent(place, message.id);
+    if (isHeldMessage(message)) continue;
+    for (const attachment of message.attachments) {
+      releaseStagedAttachment(attachment);
+    }
+  }
 }
 
 /**

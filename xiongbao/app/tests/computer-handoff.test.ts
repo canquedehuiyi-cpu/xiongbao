@@ -79,6 +79,8 @@ test("exact request completion takes a fresh snapshot before returning", async (
     "/api/computers/bot-1/control?requestId=request-1",
     "/api/computers/bot-1/snapshot",
   ]);
+  // Which request, so that the page is read on the computer the person handed back.
+  expect(requests[1]?.body).toEqual({ requestId: "request-1" });
 });
 
 test.each(["expired", "cancelled", "interrupted"] as const)(

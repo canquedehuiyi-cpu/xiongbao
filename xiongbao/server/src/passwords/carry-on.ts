@@ -12,7 +12,7 @@
  */
 import { runAsClaimedTenant, runAsTenant } from "../tenant/context";
 import { currentSignIn, type SignedInWith } from "../tenant/sign-in-frame";
-import { CALLED_OFF } from "../threads/called-off";
+import { offBeforeItsTurn } from "../threads/called-off";
 import {
   askAgainIn,
   backToWaiting,
@@ -89,7 +89,7 @@ function calledOff(item: WorkItem, now: WaitStanding): string | undefined {
   if (answered.cardId && !now.cardId)
     return now.handedOver ? HANDED_OVER_REASON : CARD_CANCELLED_REASON;
   if (now.takenBack)
-    return `还没轮到，${CALLED_OFF[now.takenBack]}。还要做的话，再发一条消息说一声就行。`;
+    return `还没轮到，${offBeforeItsTurn(now.takenBack)}。还要做的话，再发一条消息说一声就行。`;
 }
 
 export function createSignInTurns(deps: {

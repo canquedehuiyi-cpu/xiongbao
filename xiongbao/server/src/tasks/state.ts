@@ -560,7 +560,11 @@ export async function readTaskStates(
             endedAt: workItems.finishedAt,
             // One that says what became of its action was ended by the sweep that said so, just then.
             begun: sql<boolean>`${workItems.attempts} > 0 and ${notInArray(workItems.lastError, Object.values(VOIDED_ACTION_REASONS))}`,
-            why: sql<string>`${workItems.lastError}`,
+            // The work it was asked in may have done something before: its card says so.
+            why: sql<string>`coalesce((select card.last_error from ${tasks} card
+              where card.tenant_id = ${owner} and card.last_error in ${[...VOIDED_WORDS]} and card.run_ref in
+                (${payload("runId")}, ${workItems.payload}->'question'->>'cardRef', ${workItems.payload}->'question'->>'runId')
+              limit 1), ${workItems.lastError})`,
           })
           .from(workItems)
           .where(

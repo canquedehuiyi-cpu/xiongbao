@@ -1,6 +1,11 @@
 import { RUN_ENDED_EARLY, replyShown } from "@xiongbao/shared/run-stop";
 import { HeadlessToolSuspension } from "@xiongbao/toolkit/headless-tools";
+import {
+  askedForAToolBefore,
+  toolsAskedBefore,
+} from "@xiongbao/toolkit/run-turn";
 import { and, eq, inArray, isNull, ne, or, sql } from "drizzle-orm";
+import { askedPerson } from "../agents/ask-end";
 import { workVoided } from "../agents/lifecycle";
 import { arrangedBy } from "../approvals/arranged-by";
 import {
@@ -16,7 +21,12 @@ import {
 import { firingOfInitiator } from "../automations/initiator";
 import { exhausted } from "../automations/store";
 import { cardOf } from "../computer/account-cut";
-import { NOT_COMING_BACK, wentOnNote } from "../computer/nobody-came";
+import {
+  NOT_BEGUN_ASKED_IN_STEP,
+  NOT_BEGUN_IN_STEP,
+  NOT_COMING_BACK,
+  wentOnNote,
+} from "../computer/nobody-came";
 import type { Database } from "../db/client";
 import {
   automationFirings,
@@ -41,8 +51,9 @@ import {
   noteOnParkedStep,
   runCalledOff,
 } from "../pipeline/parked";
+import { rateLimited } from "../provider-error";
 import { endAnsweredRun } from "../responsibilities/account-cut";
-import { mayHaveActedBefore } from "../tasks/acted";
+import { gotTo } from "../tasks/acted";
 import type { TaskProjector } from "../tasks/projector";
 import { runAsTenant } from "../tenant/context";
 import {
@@ -52,6 +63,7 @@ import {
   stoppedInQueue,
   withWorkSignIn as withSignInOf,
 } from "../tenant/sign-in-frame";
+import { reasonsOfWork } from "../tenant/void-actions";
 import { dispatchWaitsNoMore } from "../tenant/void-records";
 import { workingFrom } from "../tenant/working-since";
 import {
@@ -77,6 +89,13 @@ import type { SignInRequestRecord } from "./types";
 /** Said of a turn that was carried on, did something, and then stopped without a word of how it went. */
 export const STOPPED_HALF_WAY =
   "员工接着往下做了，但没说做成没有就停了。有的动作可能已经做成，请先看看做到哪了，再决定要不要重新交代。";
+
+/**
+ * Said of one that surely had not begun: it only looked, took the work on, or asked its person something
+ * (`asked`), and then the model was too busy or the connection dropped.
+ */
+export const notBegun = (error: unknown, asked: boolean): string =>
+  `${rateLimited(error) ? "模型这会儿太忙，限流了" : "员工接着做的时候出错停了"}。还没开始做，什么都没有改动。${asked ? "它问了你一句话，还在等你答：答了它就接着做。" : "还要做的话，过一会儿重新交代一次就行。"}`;
 
 /**
  * What a turn that waited on a person's answer at the computer does once it comes (期九·三), whichever
@@ -107,6 +126,8 @@ export type WaitAnswer = {
   answeredAt?: string;
   /** The id of the message the result is written under; the same for a retry, so a retry adds nothing. */
   messageId: (snapshot: ApprovalContinuation) => string;
+  /** It is not tried again after this: a turn that breaks is told of in the conversation now or never. */
+  lastTry?: boolean;
 };
 
 export function createWaitResumer(deps: {
@@ -320,7 +341,9 @@ export function createWaitResumer(deps: {
     let cut: string | undefined;
     // Over and not done, with nobody left to hear of it: said in the conversation.
     let gaveUp: string | undefined;
-    let halfWay = false;
+    /** How far one that gave up had got; nothing for one that was not to go on at all. */
+    let gotAsFarAs: "half way" | "not begun" | undefined;
+    let asked = false;
     // After a takeover or a secret; a sign-in's turn was asked about before it got here (`carry-on.ts`).
     const takenBack =
       answer.key === "waitId" &&
@@ -350,11 +373,27 @@ export function createWaitResumer(deps: {
       else if (await workVoided(answer.ownerUserId)) throw error;
       else if (error instanceof AccountCutError) cut = error.message;
       else {
-        // What it did before it stopped stays done, so it is not carried on again from the same place. One
-        // that only looked is: a model that was busy for a moment must not cost its person the work.
-        halfWay = await mayHaveActedBefore(deps.database, error);
-        gaveUp = halfWay ? STOPPED_HALF_WAY : deps.failedUnheard?.(error);
-        if (!gaveUp) throw error;
+        // What it did before it stopped stays done, so it is not carried on again from the same place, nor
+        // is one that had asked its person something. One that only looked is: a model that was busy for a
+        // moment must not cost its person the work.
+        const tools = toolsAskedBefore(error);
+        const got = await gotTo(deps.database, tools);
+        const unheard = deps.failedUnheard?.(error);
+        // Nothing is on record for a turn that never ran, whose reason is told as it is.
+        const ran = askedForAToolBefore(error) !== undefined;
+        if (got === "unclear") gotAsFarAs = "half way";
+        else if (got === "not begun" || answer.lastTry || (ran && unheard))
+          gotAsFarAs = "not begun";
+        else if (!unheard) throw error;
+        asked = tools.some(({ name, result }) =>
+          askedPerson(name, result ?? ""),
+        );
+        gaveUp =
+          gotAsFarAs === "half way"
+            ? STOPPED_HALF_WAY
+            : gotAsFarAs === "not begun"
+              ? notBegun(error, asked)
+              : unheard;
         console.error(
           JSON.stringify({
             type: "wait-turn-gave-up",
@@ -420,9 +459,13 @@ export function createWaitResumer(deps: {
         runRef,
         reason: cut
           ? FLOW_WAIT_CUT_REASON
-          : halfWay
+          : gotAsFarAs === "half way"
             ? wentOnNote("")
-            : NOT_COMING_BACK,
+            : gotAsFarAs === undefined
+              ? NOT_COMING_BACK
+              : asked
+                ? NOT_BEGUN_ASKED_IN_STEP
+                : NOT_BEGUN_IN_STEP,
       });
     // The group kept its row for a turn that found its conversation in use and was to come again.
     if (neverStarted && (cut || takenBack))
@@ -495,10 +538,11 @@ export function createSignInResumer(
           });
         // Nothing of it is left for their return to say this of.
         const { runId } = (continuation ?? {}) as { runId?: string };
-        if (runId)
-          await runAsTenant("platform", () =>
-            dispatchWaitsNoMore(deps.database, [runId]),
-          );
+        if (!runId) return;
+        const did = await reasonsOfWork(deps.database, ownerUserId, [runId]);
+        await runAsTenant("platform", () =>
+          dispatchWaitsNoMore(deps.database, [runId], did),
+        );
       }
     });
     carriedOn(id);
@@ -561,8 +605,9 @@ export const createWaitStanding =
       cardId,
       handedOver:
         !cardId && (await cardIsAnothers(database, request, answered.cardId)),
-      // Stopped, the employee paused, resumed or not, or its heartbeat switched off. Not by what else had
-      // arranged it: a routine or an automation is asked about above, for switched off and on again its
+      // Stopped, the employee paused, resumed or not, its heartbeat switched off, or, for a crew's run, the
+      // automation that had begun it, or the run aborted. Not by what else had arranged it: a routine, or an
+      // automation that asked the employee itself, is asked about above, for switched off and on again its
       // person wants what they had seen to, and a goal ends its run itself.
       takenBack:
         threadId !== null && request.resolvedAt
@@ -573,7 +618,7 @@ export const createWaitStanding =
                 agentId: request.botId,
                 threadId,
                 runId: turn.cardRef ?? turn.runId,
-                by: by?.startsWith("heartbeat:") ? by : undefined,
+                by: /^(?:heartbeat|run):/.test(by ?? "") ? by : undefined,
               },
               request.resolvedAt,
               "answered",

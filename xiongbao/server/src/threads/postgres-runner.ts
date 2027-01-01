@@ -60,7 +60,8 @@ import { noteOnParkedStep, runAborted } from "../pipeline/parked";
 import { isProjectWikiThread } from "../project-wiki/turn-scope";
 import type { QuotaService } from "../quota/limits";
 import { HELD_EVENT_COUNT, RUN_STALE_MS } from "../recovery/interrupted-runs";
-import { mayHaveActed } from "../tasks/acted";
+import { gotTo, mayHaveActed } from "../tasks/acted";
+import { answersInFull, askOf, lastWordsOf } from "../tasks/answer-only";
 import {
   createDelivery,
   type Delivery,
@@ -71,12 +72,14 @@ import {
 import {
   endsOnQuestion,
   personCame,
+  toolsAsked,
   turnFailedByStream,
 } from "../tasks/delivery-stream";
 import { withReceiptAsked } from "../tasks/delivery-tools";
 import { deliverableFromEvents, type TaskProjector } from "../tasks/projector";
 import { beginTurn, endTurn } from "../tasks/turn-cards";
 import { accessLost } from "../tenant/access";
+import { keepSteps } from "../tenant/acted-steps";
 import {
   currentTenant,
   isPersonTenant,
@@ -117,6 +120,7 @@ import {
   saidNothing,
   stoppedBeforeItBegan,
   stoppingForLostAccess,
+  wasStopped,
   watchForStop,
 } from "./stopped-runs";
 import { watched } from "./thread-viewers";
@@ -752,6 +756,7 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
     private readonly deviceOf?: (
       agentId: string,
       taskRef?: string,
+      threadId?: string,
     ) => Promise<string | null>,
     coordination?: ReplicaRunCoordination,
     /**
@@ -1750,7 +1755,7 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
     // Stopped by now, it opens none of its own: no work is done, and the month is not charged for it.
     const card =
       this.board && !cardIsTaken && (adopted || !neverBegins(arriving))
-        ? Promise.resolve(this.deviceOf?.(agentId, cardRef))
+        ? Promise.resolve(this.deviceOf?.(agentId, cardRef, threadId))
             .catch(() => null)
             .then((deviceId) =>
               // biome-ignore lint/style/noNonNullAssertion: a board is set before any run is accepted here
@@ -1805,6 +1810,7 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
       failed: boolean,
       thrown?: unknown,
       tenantId = tenant,
+      notBegun = false,
     ) =>
       this.delivery.runEnded(tenantId, taskId, {
         runId,
@@ -1812,6 +1818,7 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
         workRef: entryCardRef ?? adopted ?? answers,
         ...(failed
           ? {
+              notBegun,
               error:
                 runErrorOf(events) ??
                 (thrown instanceof Error ? thrown.message : undefined) ??
@@ -1849,10 +1856,28 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
        */
       if (workGoesOn(runId)) return;
       const before = takeSoFar(tenant, cardRef, runId);
+      /*
+       * Carried on after its person was at the computer, it broke before it had begun, and they are told to
+       * hand the work out anew (`passwords/resume.ts`): what it had just taken on is not chased as well.
+       */
+      const brokeAtComputer =
+        failed && carried?.atComputer === true && !wasStopped(runId);
       const otherRounds = async (done?: string | null) => {
+        if (rounds.length === 0) return;
+        const notBegun =
+          brokeAtComputer &&
+          (await runAsTenant(tenant, () =>
+            gotTo(this.database, toolsAsked(events)),
+          )) === "not begun";
         for (const round of rounds)
           if (round.taskId !== done)
-            await roundEnded(round.taskId, failed, thrown, round.tenantId);
+            await roundEnded(
+              round.taskId,
+              failed,
+              thrown,
+              round.tenantId,
+              notBegun,
+            );
       };
       if (followed) {
         /*
@@ -1927,8 +1952,16 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
       const waiting = endedWaiting(events);
       const unanswered =
         !deliverableRef && carried?.undone === true && !personCame(events);
+      // An answer in words, where that is all it was asked for, is something to show.
+      const answered =
+        unanswered &&
+        !failed &&
+        !waiting &&
+        !endsOnQuestion(events, false) &&
+        answersInFull(askOf(request.input.messages), lastWordsOf(events));
       const nothingToShow =
-        unanswered || (!deliverableRef && saidNothing(events, earlier));
+        (unanswered && !answered) ||
+        (!deliverableRef && saidNothing(events, earlier));
       const atComputer = waiting !== undefined && waitsAtComputer(waiting);
       const crewRunId = carried?.crewRunId;
       // What a crew's step that stays parked says of who comes back to it, or of what was done without them.
@@ -2123,6 +2156,13 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
         void stopIfRevoked();
       }, FLUSH_EVERY_MS);
       heartbeat.unref?.();
+      const stored = keepSteps(runId, {
+        tenant,
+        threadId,
+        work: entryCardRef ?? cardRef,
+        startedAt,
+        events,
+      });
       let persisted = false;
       const persistOnce = () => {
         if (persisted) return;
@@ -2136,6 +2176,7 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
           startedAt,
           writer,
         );
+        void persisting.get(runId)?.finally(stored);
       };
       return started.pipe(
         // Stamp bare timing boundaries at live arrival (before batched persistence); replay via
@@ -2199,6 +2240,7 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
         finalize(() => {
           stopHeartbeat();
           if (writer.started) persistOnce();
+          if (!persisted) stored();
           endTurn(runId);
           watch.release();
         }),

@@ -21,6 +21,7 @@ import {
   threadRunEvents,
 } from "../db/schema";
 import { runAsTenant } from "../tenant/context";
+import { reasonsOfWork } from "../tenant/void-actions";
 import { cardSays } from "../tenant/void-records";
 import { VOIDED_REASON } from "../tenant/voided";
 import { workOf } from "../threads/stopped-runs";
@@ -71,6 +72,8 @@ export const RETURN_CLAIM_MS = 2 * 60_000;
 const PROGRESS_CHARS = 60;
 /** How long `last_error` may be: one sentence, not a stack trace. */
 const ERROR_CHARS = 200;
+/** On a card that a round took on and broke off before it had begun. */
+const NOT_BEGUN_ON_CARD = "员工接下以后出错停了，还没开始做，什么都没有改动。";
 /** Said when a round failed without a message of its own. */
 const UNNAMED_FAILURE = "这一轮出错了";
 
@@ -167,6 +170,12 @@ export type Delivery = {
       inTime?: boolean;
       /** The round's events, when the caller has them: the last of them may not be stored yet. */
       events?: readonly BaseEvent[];
+      /**
+       * It took this card on and broke before it had begun, and its person is told so and asked to hand
+       * the work out anew (`passwords/resume.ts`): a card of the coworker's own making is closed as not
+       * done and not followed any more, or the work would be chased on it as well.
+       */
+      notBegun?: boolean;
     },
   ): Promise<void>;
   /**
@@ -1027,8 +1036,12 @@ export function createDelivery(database: Database): Delivery {
               ),
             )
             .for("update");
+          if (cards.length === 0) return;
+          const why =
+            (await reasonsOfWork(transaction, tenantId, [runId])).get(runId) ??
+            VOIDED_REASON;
           for (const { id } of cards)
-            await holdUnseen(transaction, tenantId, id, runId, VOIDED_REASON);
+            await holdUnseen(transaction, tenantId, id, runId, why);
         }),
       ),
 
@@ -1047,7 +1060,7 @@ export function createDelivery(database: Database): Delivery {
            * most turns are.
            */
           const [open] = await transaction
-            .select({ id: tasks.id })
+            .select({ status: tasks.status })
             .from(tasks)
             .where(openTracked(tenantId, taskId))
             .for("update");
@@ -1070,7 +1083,7 @@ export function createDelivery(database: Database): Delivery {
                   taskId,
                   round.runId,
                 ))));
-          const error =
+          const broke =
             voided ??
             (!round.failed
               ? null
@@ -1080,12 +1093,23 @@ export function createDelivery(database: Database): Delivery {
                     0,
                     ERROR_CHARS,
                   ));
+          // One the person sent out to be followed stays followed, and so does one that waits on them.
+          const notBegun =
+            broke !== null &&
+            !cut &&
+            round.notBegun === true &&
+            open.status === "running" &&
+            !(await wasDispatched(transaction, tenantId, taskId));
+          const error = notBegun ? NOT_BEGUN_ON_CARD : broke;
           // The card is followed and open, and this run has not already been recorded on it.
           const [card] = await transaction
             .update(tasks)
             .set({
               // Handed in, or waiting on the person, it waits for them as any other does.
               lastError: held ?? (cut ? cutOnCardFace(null) : error),
+              ...(notBegun
+                ? { status: "failed" as const, tracked: false }
+                : {}),
               // The round is over; a later round of the card writes its own.
               activeRunRef: sql`case when ${tasks.activeRunRef} = ${round.runId} then null else ${tasks.activeRunRef} end`,
               updatedAt: new Date(),
@@ -1139,7 +1163,8 @@ export function createDelivery(database: Database): Delivery {
                       : { error }),
                   },
           });
-          if (error === null) return;
+          // Nothing of a round that never began is there to go on from.
+          if (error === null || notBegun) return;
           /*
            * What the next round is told about this one: the round's events, read without a model.
            * Optional, unlike the lines above: built and written in a savepoint of its own, so a hand-over
@@ -2157,6 +2182,26 @@ async function storedRunEvents(
       ? (JSON.parse(row.event) as BaseEvent)
       : (row.event as BaseEvent),
   );
+}
+
+/** Whether its person sent the card out to be followed, rather than a coworker taking it on. */
+async function wasDispatched(
+  database: Pick<Database, "select">,
+  tenantId: string,
+  taskId: string,
+): Promise<boolean> {
+  const [line] = await database
+    .select({ id: taskEvents.id })
+    .from(taskEvents)
+    .where(
+      and(
+        eq(taskEvents.tenantId, tenantId),
+        eq(taskEvents.taskId, taskId),
+        eq(taskEvents.kind, "dispatched"),
+      ),
+    )
+    .limit(1);
+  return line !== undefined;
 }
 
 /** The card's latest progress line (at or before `until`, when given): its words, or null. */

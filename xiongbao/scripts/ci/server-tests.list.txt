@@ -62,6 +62,7 @@ tests/agent-summon.integration.test.ts
 tests/agent-test-connection-headers.test.ts
 tests/agent-test-connection-managed.test.ts
 tests/agent-tool-call-input.test.ts
+tests/answer-only.test.ts
 tests/answer-taken-back.integration.test.ts
 tests/app-access-arcade.integration.test.ts
 tests/app-access-card-and-approve.integration.test.ts
@@ -531,6 +532,8 @@ tests/goal-words.integration.test.ts
 tests/google-drive-rest.test.ts
 tests/google-oauth-transport.test.ts
 tests/granted-tools-destructive.test.ts
+tests/group-answered-beside.integration.test.ts
+tests/group-answered-early.integration.test.ts
 tests/group-ask-person.integration.test.ts
 tests/group-auto-delivery.integration.test.ts
 tests/group-bots-change.integration.test.ts
@@ -1073,6 +1076,7 @@ tests/void-after-earlier-action.integration.test.ts
 tests/void-carried-on.integration.test.ts
 tests/void-colleague-notice.integration.test.ts
 tests/void-external-queued.integration.test.ts
+tests/void-failed-but-done.integration.test.ts
 tests/void-flow-fired.integration.test.ts
 tests/void-followed-parked.integration.test.ts
 tests/void-followed.integration.test.ts
@@ -1080,6 +1084,7 @@ tests/void-goal-after-action.integration.test.ts
 tests/void-group-asked-again.integration.test.ts
 tests/void-group-blocked.integration.test.ts
 tests/void-group-sign-in.integration.test.ts
+tests/void-group-tracked-wait.integration.test.ts
 tests/void-group-wait-handed-in.integration.test.ts
 tests/void-handed-in.integration.test.ts
 tests/void-handoff-answer.integration.test.ts
@@ -1094,6 +1099,9 @@ tests/void-said-all-queue.integration.test.ts
 tests/void-said-all.integration.test.ts
 tests/void-said-late.integration.test.ts
 tests/void-taken-on.integration.test.ts
+tests/void-unasked-action-edges.integration.test.ts
+tests/void-unasked-action-queue.integration.test.ts
+tests/void-unasked-action.integration.test.ts
 tests/void-unattended.integration.test.ts
 tests/void-waiting.integration.test.ts
 tests/void-while-out.integration.test.ts

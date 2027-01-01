@@ -51,6 +51,7 @@ import { placeDeliveryEvent } from "@/lib/tasks/delivery-chat";
 import { queryClient } from "@/query-client";
 import { Route as ApprovalsRoute } from "@/routes/_authed/_app/approvals";
 import { speakerOf } from "@/skins/xiongbao/message-list";
+import { networkOf } from "./network";
 import { editRoute } from "./route-sandbox";
 import { settleReactWork } from "./settle-react-work";
 
@@ -979,6 +980,18 @@ describe("群里的许可状态行", () => {
     const card = within(await view.findByRole("region", { name: "请求许可" }));
     expect(card.getByText("git push origin fix/login")).toBeTruthy();
     const user = userEvent.setup({ document });
+    // 没有网时按的当场就说没连上，网回来也不补发：要他再按一次。
+    const network = networkOf(globalThis.fetch);
+    globalThis.fetch = network.fetch;
+    try {
+      await network.goes();
+      await user.click(card.getByRole("button", { name: "批准" }));
+      await card.findByText(/没有连上服务器，什么都没有改/);
+      await network.isBack();
+      expect(network.posts).toEqual([]);
+    } finally {
+      await network.restore();
+    }
     await user.click(card.getByRole("button", { name: "批准" }));
     await waitFor(() =>
       expect(sent.find((request) => request.method === "POST")).toMatchObject({

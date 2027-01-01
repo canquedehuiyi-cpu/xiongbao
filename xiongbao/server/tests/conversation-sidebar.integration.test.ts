@@ -670,6 +670,40 @@ describe("conversation sidebar", () => {
     expect(offlineEnv).not.toHaveProperty("unpaired");
   });
 
+  test("the computer shown is the one this conversation goes on with", async () => {
+    const viewer = await person();
+    const agentId = await employee(viewer, "随从");
+    const { threadId } = await directChat(viewer, agentId);
+    const other = await directChat(viewer, agentId);
+    await runAsTenant(viewer, () =>
+      database.insert(registeredDevices).values(
+        ["first", "second"].map((deviceId) => ({
+          deviceId,
+          name: deviceId,
+          tokenHash: sha256Hex(randomUUID()),
+          lastSeenAt: new Date(),
+        })),
+      ),
+    );
+    const routes = routesFor(viewer, {
+      runtime: "device",
+      machinesOf: async (ids, asked) =>
+        new Map(
+          ids.map((id) => [
+            id,
+            {
+              tenantId: viewer,
+              deviceId: asked === threadId ? "second" : "first",
+            },
+          ]),
+        ),
+    });
+    const shown = async (thread: string) =>
+      (await routes.thread(thread)).body.environment;
+    expect(await shown(threadId)).toMatchObject({ deviceName: "second" });
+    expect(await shown(other.threadId)).toMatchObject({ deviceName: "first" });
+  });
+
   test("a platform pool model the run cannot use is shown as the deployment's model", async () => {
     const viewer = await person();
     const KEY = "XIONGBAO_POOL_SIDEBAR_TEST";

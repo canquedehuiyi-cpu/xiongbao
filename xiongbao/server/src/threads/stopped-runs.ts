@@ -202,6 +202,10 @@ export function stoppedOnItsOwn(runId: string): void {
   if (run && !reachedEnd(run)) run.stopped ??= { accessLost: false };
 }
 
+/** 这一轮没说完就被停下了，不是自己出的错。这一轮过去以前问。 */
+export const wasStopped = (runId: string): boolean =>
+  running.get(runId)?.stopped !== undefined;
+
 /** 流里的这个错误只是这一轮被停下时带出来的，不是它真出了错。 */
 export const onlyStopped = (
   runId: string,

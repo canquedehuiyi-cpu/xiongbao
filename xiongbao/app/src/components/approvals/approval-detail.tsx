@@ -1,6 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
-import { isVoided, VOIDED_REASON } from "@xiongbao/shared/voided-work";
+import { isVoided, VOIDED_STEP } from "@xiongbao/shared/voided-work";
 import { useState } from "react";
 import {
   ACP_CHOICES,
@@ -21,6 +21,7 @@ import {
   decideApproval,
   decidedElsewhereWords,
 } from "@/lib/approvals";
+import { atOnce } from "@/lib/at-once";
 import { currentUserQueryOptions } from "@/lib/auth/queries";
 import { cn } from "@/lib/utils";
 import { ApprovalContent } from "./approval-content";
@@ -62,7 +63,7 @@ function OneApproval({ id }: { id: string }) {
   const me = useQuery(currentUserQueryOptions());
   const [answered, setAnswered] = useState<AcpChoice | null>(null);
   const decision = useMutation({
-    mutationFn: (choice: AcpChoice) => decideApproval(id, choice),
+    ...atOnce((choice: AcpChoice) => decideApproval(id, choice)),
     onSuccess: (_, choice) => {
       setAnswered(choice);
       return cache.invalidateQueries({ queryKey: ["approvals"] });
@@ -143,7 +144,7 @@ function OneApproval({ id }: { id: string }) {
             data-slot="approval-voided"
             role="status"
           >
-            {VOIDED_REASON}
+            {VOIDED_STEP}
           </p>
         </div>
       ) : !card && elsewhere ? (
@@ -278,7 +279,7 @@ function OneApproval({ id }: { id: string }) {
             ) : (
               <p className="m-0 py-2 text-center" role="status">
                 {voided
-                  ? VOIDED_REASON
+                  ? VOIDED_STEP
                   : answered
                     ? DONE_WORDS[answered]
                     : elsewhere

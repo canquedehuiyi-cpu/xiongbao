@@ -1,4 +1,5 @@
 import { mutationOptions, type QueryClient } from "@tanstack/react-query";
+import { ALLOWING, atOnce } from "@/lib/at-once";
 import { client } from "@/lib/client";
 import {
   type ComposioApp,
@@ -641,12 +642,20 @@ export function connectAccountMutationOptions(
   returnTo: "settings" | "admin" = "settings",
 ) {
   return mutationOptions({
-    mutationFn: (
-      variables: string | { serverId: string; account?: string },
-    ): Promise<ConnectStart> =>
-      typeof variables === "string"
-        ? startConnect(variables, returnTo, false)
-        : startConnect(variables.serverId, returnTo, false, variables.account),
+    mutationKey: ALLOWING,
+    ...atOnce(
+      (
+        variables: string | { serverId: string; account?: string },
+      ): Promise<ConnectStart> =>
+        typeof variables === "string"
+          ? startConnect(variables, returnTo, false)
+          : startConnect(
+              variables.serverId,
+              returnTo,
+              false,
+              variables.account,
+            ),
+    ),
   });
 }
 

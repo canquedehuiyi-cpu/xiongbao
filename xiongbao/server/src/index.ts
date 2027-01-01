@@ -49,6 +49,7 @@ import {
   externalHirerOf,
   isExternalEmployee,
 } from "./agents/acp/external";
+import { createLeftWork, endOnCard } from "./agents/acp/left-work";
 import {
   type AcpPermissionBridge,
   type AcpPermissionBridgeDeps,
@@ -314,6 +315,7 @@ import {
   createComputerWaitStore,
   createComputerWaitSweep,
   HANDOFF_WAIT_MS,
+  MAX_RESUME_ATTEMPTS,
   WAIT_POLL_MS,
   WAIT_SWEEP_MS,
 } from "./computer/waits";
@@ -419,7 +421,7 @@ import {
 import { wecomEnabled } from "./delivery/wecom/config";
 import { createWeComInbound } from "./delivery/wecom/inbound";
 import { createWeComTransport } from "./delivery/wecom/transport";
-import { createCallDevices } from "./devices/call-device";
+import { conversationUnderWay, createCallDevices } from "./devices/call-device";
 import { createDeviceChannel, type DispatchTarget } from "./devices/channel";
 import { connectComputerTools } from "./devices/connect-offer-tool";
 import {
@@ -787,6 +789,7 @@ import {
   runAsTenant,
 } from "./tenant/context";
 import { stoppedInQueue, withWorkSignIn } from "./tenant/sign-in-frame";
+import { reasonOfRun } from "./tenant/void-actions";
 import { cardOfTurn, voidPutBack } from "./tenant/void-records";
 import { GROUP_WAITING_ENDED } from "./tenant/voided";
 import {
@@ -795,7 +798,7 @@ import {
   loadTenantPackage,
   synchronizeTenantPackage,
 } from "./tenant-package";
-import { lastMove } from "./threads/called-off";
+import { chosenFor, chosenWith, toldIn } from "./threads/called-off";
 import { createChatServerTools } from "./threads/chat-server-tools";
 import {
   advisoryThreadLock,
@@ -1006,6 +1009,10 @@ await startupLifecycle.run(async (startup) => {
   configureBotLifecycle({
     database,
     accessRevokedOf: (userId, since) => accessLost(database, userId, since),
+    voidedReasonOf: (userId, runRef) =>
+      runAsTenant(userId, () =>
+        reasonOfRun(database, userId, runRef, undefined),
+      ),
   });
   await startup.step(() => initializeDevActorUser(database, config.singleUser));
   // After the user row: its admin role in `user_roles`, which RLS and the admin capability read.
@@ -1035,13 +1042,10 @@ await startupLifecycle.run(async (startup) => {
     onRemoved: async (target) => {
       const gone = deviceChannel.letGo(target);
       tellGivenUp([target]);
+      deviceTakeovers.removed(target);
       await gone;
     },
     onGivenUp: (computers) => tellGivenUp(computers),
-    // 设备模式里员工记着上一件活用的那台：他在卡片上改用另一台，接着做的就要去新的那台。
-    onMoved: (agentIds, target) => {
-      for (const agentId of agentIds) deviceSelector.use(agentId, target);
-    },
   });
 
   /*
@@ -1131,6 +1135,8 @@ await startupLifecycle.run(async (startup) => {
   let startAcpTurn: AcpTurnStarter | undefined;
   // The permission bridge, built further down once the approval service exists.
   let acpPermissionBridge: AcpPermissionBridge | undefined;
+  /** What a computer was at when it was taken away, or had lost when it came back, with no run following it. */
+  let closeLeftWork: ReturnType<typeof createLeftWork> | undefined;
   /** The group service's `acpPermission`, once it is built (below). */
   let acpGroupLine: AcpPermissionBridgeDeps["groupLine"];
   const acpRelay = createAcpRelay({
@@ -1170,6 +1176,7 @@ await startupLifecycle.run(async (startup) => {
           failed: turn.status !== "done",
           onlyUnsettled: true,
         });
+      if (!followed) await closeLeftWork?.(turn);
     },
   });
   /*
@@ -1897,6 +1904,12 @@ await startupLifecycle.run(async (startup) => {
    * container — a person who said "run on my machine" and got a browser on somebody else's server is not
    * a degraded mode but a wrong answer.
    */
+  /** The machine a person had this conversation go on with, by its own id or its thread's (`chosenFor`). */
+  const chosenIn = (tenantId: string, place: string) =>
+    runAsTenant(tenantId, async () => {
+      const choice = await chosenFor(database, tenantId, place);
+      return choice?.removed ? undefined : choice?.deviceId;
+    });
   const deviceSelection = {
     // The Bot's OWNER (G01-E): a team Bot is stamped `team`, which has no machines, so the stamp is
     // not the answer for it; its profile's owner is. Read as a narrow identity lookup in bot-owner.ts.
@@ -1904,8 +1917,7 @@ await startupLifecycle.run(async (startup) => {
     // In the owner's own frame (device store), whoever's turn asked.
     devicesOf: (tenantId: string) => deviceStore.list(tenantId),
     isReachable: (target: DispatchTarget) => deviceChannel.isReachable(target),
-    movedTo: (tenantId: string, botId: string) =>
-      runAsTenant(tenantId, () => lastMove(database, tenantId, botId)),
+    movedTo: (tenantId: string, place: string) => chosenIn(tenantId, place),
   };
   const deviceSelector = createDeviceSelector(deviceSelection);
   // Cloud mode: the one machine of a person that all their coworkers see (desktop and local apps).
@@ -1965,17 +1977,18 @@ await startupLifecycle.run(async (startup) => {
   /**
    * The same answer in the one form the task board takes: a machine id, or nothing.
    *
-   * Asked once when a task opens, with that task's own ref, so the card names the machine the task
-   * picked and the task's actions follow it there. Cloud mode records no machine and neither does a
+   * Asked once when a task opens, with that task's own ref and the conversation it is for, so the card
+   * names the machine the task picked, or its person said there, and the task's actions follow it there. Cloud mode records no machine and neither does a
    * tenant with none paired — a conversation that happened without a device still happened, so the
    * board says nothing rather than guessing (tickets 017 and 020).
    */
   async function deviceIdForBot(
     agentId: string,
     taskRef?: string,
+    conversation?: string,
   ): Promise<string | null> {
     if (config.tenantRuntime !== "device") return null;
-    return await callDevices.forWork(agentId, taskRef).then(
+    return await callDevices.forWork(agentId, taskRef, conversation).then(
       (target) => target.deviceId,
       () => null,
     );
@@ -3649,12 +3662,27 @@ await startupLifecycle.run(async (startup) => {
       botId,
       actorId,
       ownerOf: deviceSelection.ownerOf,
-      // 只看员工用的那一台：它不在、或者几台里还没选过，别的连着也不自己换过去，要问他。
-      devicesOf: async (tenantId) => {
+      // 只看员工用的那一台：它不在、或者几台里还没选过，别的连着也不自己换过去，要问他。设备模式里他在这段对话
+      // 选过一台的，也只看那一台：这段对话里的活去的就是它。
+      devicesOf: async (tenantId, here) => {
         const machines = await deviceStore.list(tenantId);
         return computerMachine === "device"
-          ? machines
+          ? await deviceSelector.couldGoTo(tenantId, here, machines)
           : machines.filter((each) => each.inUse);
+      },
+      here: conversationUnderWay,
+      // 备工具时还不知道是哪段对话：这位员工有哪段对话选的那台关着，就先备上，用的时候再按那段对话看一遍。
+      awaySomewhere: async (tenantId) => {
+        if (computerMachine !== "device") return false;
+        const chosen = await runAsTenant(tenantId, () =>
+          chosenWith(database, tenantId, botId),
+        );
+        return (
+          chosen.length > 0 &&
+          (await deviceStore.list(tenantId)).some(
+            (each) => !each.online && chosen.includes(each.deviceId),
+          )
+        );
       },
     })),
     ...offeredHostAccessTools({
@@ -4108,6 +4136,10 @@ await startupLifecycle.run(async (startup) => {
   queuedResults = createQueuedResultNotices({
     queue: deviceQueue,
     post: postThreadResult,
+    toldIn: (tenantId, threadId) =>
+      runAsTenant(tenantId, () => toldIn(database, tenantId, threadId)),
+    sayInGroup: ({ tenantId, ...line }) =>
+      runAsTenant(tenantId, () => groupConversations.sayFixed(line)),
   });
   /** One line of a Bot in its own conversation, no model asked. False: the conversation is mid-run. */
   const sayAsBot = async (input: {
@@ -4152,6 +4184,15 @@ await startupLifecycle.run(async (startup) => {
         id: `acp-dropped-${turnId}`,
         text,
       }),
+    endOnCard: (turn, error) =>
+      endOnCard({ database, delivery: deliveryLoop }, turn, error, {
+        begun: false,
+      }),
+  });
+  closeLeftWork = createLeftWork({
+    database,
+    delivery: deliveryLoop,
+    say: sayWhereAsked,
   });
 
   /*
@@ -4785,6 +4826,7 @@ await startupLifecycle.run(async (startup) => {
           answeredAt,
           messageId: (snapshot) =>
             `computer-wait-result:${wait.id}:${snapshot.toolCallId}`,
+          lastTry: wait.attempts + 1 >= MAX_RESUME_ATTEMPTS,
         }),
     });
     startup.acquireSync(
@@ -5316,6 +5358,7 @@ await startupLifecycle.run(async (startup) => {
         createApprovalResumeTick({
           approvalQueue,
           approvalOwner,
+          machine: computerMachine,
           approvalService,
           executeApprovedAction,
           database,
@@ -7939,7 +7982,10 @@ await startupLifecycle.run(async (startup) => {
       // computer gateway: no coworker holds a computer tool then, the owner's machine included.
       ...(computerGateway
         ? {
-            machinesOf: async (agentIds: readonly string[]) => {
+            machinesOf: async (
+              agentIds: readonly string[],
+              threadId?: string,
+            ) => {
               const owners = await ownerTenantsOfBots(database, [...agentIds]);
               const machinesByOwner = new Map<
                 string,
@@ -7959,7 +8005,12 @@ await startupLifecycle.run(async (startup) => {
                 const used = machines.find((each) => each.inUse);
                 const target =
                   computerMachine === "device"
-                    ? deviceSelector.peek(agentId, owner, machines)
+                    ? deviceSelector.peek(
+                        agentId,
+                        owner,
+                        machines,
+                        threadId && (await chosenIn(owner, threadId)),
+                      )
                     : used && { tenantId: owner, deviceId: used.deviceId };
                 if (target) result.set(agentId, target);
               }

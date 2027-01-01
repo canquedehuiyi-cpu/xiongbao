@@ -45,7 +45,11 @@ import {
   ENDED_OTHERWISE,
   LEFT_ALONE,
 } from "../src/tenant/void-waiting";
-import { VOIDED_IN_GROUP, VOIDED_REASON } from "../src/tenant/voided";
+import {
+  VOIDED_IN_GROUP,
+  VOIDED_REASON,
+  VOIDED_STEP,
+} from "../src/tenant/voided";
 import { createWorkQueue, type WorkItem } from "../src/work/queue";
 import { TEST_POOL, testDatabaseUrl } from "./support/database";
 import {
@@ -469,7 +473,7 @@ describe("停用一下马上恢复", () => {
     );
     expect(more).toEqual([]);
     expect(notice && queuedResultText(notice)).toBe(
-      `之前排队的操作（files.write）没有执行：${VOIDED_REASON}`,
+      `之前排队的操作（files.write）没有执行：${VOIDED_STEP}`,
     );
 
     const answered = runAsTenant(out, () =>
@@ -479,7 +483,7 @@ describe("停用一下马上恢复", () => {
         "发给客户",
       ),
     );
-    await expect(answered).rejects.toThrow(VOIDED_REASON);
+    await expect(answered).rejects.toThrow(VOIDED_STEP);
   });
 
   test("没开始的不占这个月的次数，开始过的照算", () => {

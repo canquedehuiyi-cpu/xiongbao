@@ -3,6 +3,7 @@ import {
   type QueryClient,
   queryOptions,
 } from "@tanstack/react-query";
+import { atOnce } from "@/lib/at-once";
 import { client } from "@/lib/client";
 
 export type SharedAudience = "owner" | "people" | "team";
@@ -75,17 +76,13 @@ export function botSharedAppsQueryOptions(botId: string) {
 
 export function decideSharedUseMutationOptions(queryClient: QueryClient) {
   return mutationOptions({
-    mutationFn: async ({
-      id,
-      decision,
-    }: {
-      id: string;
-      decision: "approve" | "decline";
-    }) =>
-      client(`/api/plugins/shared-use/${encodeURIComponent(id)}/${decision}`, {
-        method: "POST",
-        fallback: "这个决定没能保存。",
-      }),
+    ...atOnce(
+      ({ id, decision }: { id: string; decision: "approve" | "decline" }) =>
+        client(
+          `/api/plugins/shared-use/${encodeURIComponent(id)}/${decision}`,
+          { method: "POST", fallback: "这个决定没能保存。" },
+        ),
+    ),
     onSettled: () => queryClient.invalidateQueries({ queryKey: ["approvals"] }),
   });
 }

@@ -37,7 +37,7 @@ import { RUN_ENDED_EARLY } from "@xiongbao/shared/run-stop";
 import { and, eq, inArray } from "drizzle-orm";
 import { Hono, type MiddlewareHandler } from "hono";
 import { z } from "zod";
-import { voidedAt, workVoided } from "../agents/lifecycle";
+import { voidedAt, voidedWhy, workVoided } from "../agents/lifecycle";
 import type { AgentActor } from "../agents/profile-types";
 import { PERSON_INITIATOR } from "../audit";
 import type { AppVariables } from "../auth/guards";
@@ -54,7 +54,11 @@ import type { TaskProjector } from "../tasks/projector";
 import { DISPATCH_LEDGER_KIND } from "../tasks/reclaim";
 import { runAsTenant, runWaitingAsTenant } from "../tenant/context";
 import { stoppedInQueue, withQueuedSignIn } from "../tenant/sign-in-frame";
-import { VOIDED_IN_GROUP, VOIDED_REASON } from "../tenant/voided";
+import {
+  GROUP_WAITING_ENDED,
+  VOIDED_IN_GROUP,
+  VOIDED_REASON,
+} from "../tenant/voided";
 import { workGoesOn } from "../threads/making-way";
 import {
   backToWaiting,
@@ -235,7 +239,11 @@ export type ChannelDispatchDeps = {
    */
   workspaceFilesOf?: AutoDeliveryReader["workspaceFilesOf"];
   eventsPersisted?: AutoDeliveryReader["eventsPersisted"];
-  deviceIdOf?(agentId: string): Promise<string | null>;
+  deviceIdOf?(
+    agentId: string,
+    taskRef: undefined,
+    channelId: string,
+  ): Promise<string | null>;
   /**
    * F03：被派活的员工有没有模型可调（`models/run-credential.ts` 的 `modelNotConnected`）。返回错误就是没有：
    * 在排队、开卡（开卡即扣本月任务）之前拒绝，把它的中文原话作为 400 回给发消息的人。省略即不检查。
@@ -367,7 +375,10 @@ export function createChannelDispatch(deps: ChannelDispatchDeps) {
         channelId: channel.id,
         agentId: bot.id,
         text: payload.text,
-        deviceId: (await deps.deviceIdOf?.(bot.id).catch(() => null)) ?? null,
+        deviceId:
+          (await deps
+            .deviceIdOf?.(bot.id, undefined, channel.id)
+            .catch(() => null)) ?? null,
       });
       carded = true;
     } catch (error) {
@@ -482,17 +493,16 @@ export function createChannelDispatch(deps: ChannelDispatchDeps) {
         deps.hold && !taken.held && payload.waitingSince !== undefined;
       if (!voided && (conversationBusy(error) || unasked))
         return (await waitedTooLong()) ? undefined : BUSY;
-      if (carded)
-        await closeCard(
-          tenantId,
-          runId,
-          true,
-          voided
-            ? deps.hold && !taken.held
-              ? "not begun"
-              : voidedAt(error)
-            : undefined,
-        );
+      const asVoid = !voided
+        ? undefined
+        : deps.hold && !taken.held
+          ? "not begun"
+          : voidedAt(error);
+      const why =
+        asVoid === "begun"
+          ? await voidedWhy(payload.ownerUserId, runId)
+          : VOIDED_REASON;
+      if (carded) await closeCard(tenantId, runId, true, asVoid);
       // Why is on the card, which is the person's own: this line may be read by others in the conversation.
       await say(
         actor,
@@ -500,9 +510,15 @@ export function createChannelDispatch(deps: ChannelDispatchDeps) {
         runId,
         !voided && (await stoppedInQueue(tenantId))
           ? `${bot.name}：${QUEUED_CUT_REASON}`
-          : `${bot.name} 没有完成这次任务：${voided ? VOIDED_IN_GROUP : reasonOf(error)}`,
+          : `${bot.name} 没有完成这次任务：${
+              !voided
+                ? reasonOf(error)
+                : why === VOIDED_REASON
+                  ? VOIDED_IN_GROUP
+                  : GROUP_WAITING_ENDED
+            }`,
       );
-      if (voided) return VOIDED_REASON;
+      if (voided) return why;
     } finally {
       await taken.held?.release();
       if (signalled)
@@ -551,7 +567,10 @@ export function createChannelDispatch(deps: ChannelDispatchDeps) {
         channelId: channel.id,
         agentId: bot.id,
         text: body.text,
-        deviceId: (await deps.deviceIdOf?.(bot.id).catch(() => null)) ?? null,
+        deviceId:
+          (await deps
+            .deviceIdOf?.(bot.id, undefined, channel.id)
+            .catch(() => null)) ?? null,
       });
       return { taskId, runId, queued: offered === "queued" };
     },

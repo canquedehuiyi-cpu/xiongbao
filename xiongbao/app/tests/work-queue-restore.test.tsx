@@ -21,11 +21,8 @@ import {
 import userEvent from "@testing-library/user-event";
 import { ChannelChat } from "@/components/channels/channel-chat";
 import type { ComposerDraft } from "@/components/channels/composer/draft";
-import {
-  readUnsentQueue,
-  recoveryStorageKey,
-} from "@/components/channels/composer/queue-recovery";
 import { ConversationView } from "@/components/channels/conversation-view";
+import { forgetPerson } from "@/lib/auth/mutations";
 import { authKeys } from "@/lib/auth/queries";
 import { checkSession, SessionWatch } from "@/lib/auth/session-watch";
 import { attachmentUrl } from "@/lib/channels/attachments";
@@ -35,6 +32,7 @@ import {
   type ChannelSummary,
   channelKeys,
 } from "@/lib/channels/queries";
+import { unsentAt } from "@/lib/channels/unsent";
 import { queryClient } from "@/query-client";
 import { settleReactWork } from "./settle-react-work";
 
@@ -63,8 +61,17 @@ const opening = {
   content: "Stored opening",
 } satisfies Message;
 
+/** 服务器上这段对话里的消息。 */
+let history: Message[] = [opening];
 let runs: RunAgentInput[] = [];
 let deletes: string[] = [];
+/** 服务器答「收到没有」。默认：没收到，也没有在跑的。 */
+let taken: (ids: string[]) => {
+  running?: boolean;
+  taken?: string[];
+  unclear?: boolean;
+  gone?: string[];
+};
 let runAnswers: ((input: RunAgentInput) => Promise<Response>)[] = [];
 let meAnswer: () => Response = () =>
   NativeResponse.json({
@@ -158,7 +165,7 @@ beforeAll(() => {
       if (url.pathname.endsWith("/connect"))
         return sse([
           { type: "RUN_STARTED", threadId: channel.threadId, runId: "join" },
-          { type: "MESSAGES_SNAPSHOT", messages: [opening] },
+          { type: "MESSAGES_SNAPSHOT", messages: history },
           { type: "RUN_FINISHED", threadId: channel.threadId, runId: "join" },
         ]);
       if (url.pathname.endsWith("/run")) {
@@ -181,10 +188,20 @@ beforeAll(() => {
           { status: 201 },
         );
       }
+      if (/\/api\/channels\/[^/]+\/taken$/.test(url.pathname)) {
+        const { ids } = JSON.parse(String(init?.body)) as { ids: string[] };
+        return NativeResponse.json({
+          running: false,
+          taken: [],
+          unclear: false,
+          gone: [],
+          ...taken(ids),
+        });
+      }
       if (/\/api\/channels\/[^/]+\/(activity|busy)$/.test(url.pathname))
         return new NativeResponse(null, { status: 204 });
       if (/\/threads\/[^/]+\/messages$/.test(url.pathname))
-        return NativeResponse.json({ messages: [opening] });
+        return NativeResponse.json({ messages: history });
       throw new Error(`Unexpected fixture request: ${url.pathname}`);
     },
     {
@@ -196,10 +213,13 @@ beforeAll(() => {
 });
 
 beforeEach(() => {
+  history = [opening];
   runs = [];
   deletes = [];
   runAnswers = [];
+  taken = () => ({});
   sessionStorage.clear();
+  localStorage.clear();
   meAnswer = () =>
     NativeResponse.json({
       user: {
@@ -295,6 +315,8 @@ async function queueTextAndFile(
 
 test("对话忙时追加文字和附件，出队恰好遇账号断开：提示未确认/结果未知、保留原文和附件、卸载不删、换号不泄露且不自动重发", async () => {
   const firstRun = deferred<Response>();
+  // 断开那一刻的那一轮没留下记录：服务器也说不准。
+  taken = () => ({ unclear: true });
   runAnswers = [
     () => firstRun.promise,
     async () =>
@@ -330,7 +352,7 @@ test("对话忙时追加文字和附件，出队恰好遇账号断开：提示�
   expect(parked?.textContent).toContain("quote.txt");
   expect(deletes).toEqual([]);
 
-  const savedA = readUnsentQueue({
+  const savedA = unsentAt({
     accountId: "user-a",
     channelId: channel.id,
   });
@@ -434,12 +456,10 @@ test("出队请求返回 HTTP 401（账号失效）：标为未发送、触发�
   await waitFor(() =>
     expect(view.queryByRole("button", { name: /重试发送/ })).toBeNull(),
   );
-  expect(
-    readUnsentQueue({ accountId: "user-a", channelId: channel.id }),
-  ).toEqual([]);
+  expect(unsentAt({ accountId: "user-a", channelId: channel.id })).toEqual([]);
 });
 
-test("服务端已发出 RUN_STARTED 后中断/断网：按结果未知保留，另一轮跑完也不自动重发", async () => {
+test("还没交给员工就断开：对话里已经有这句话，不再列成没发出去，也不自动重发", async () => {
   const firstRun = deferred<Response>();
   runAnswers = [
     () => firstRun.promise,
@@ -462,15 +482,19 @@ test("服务端已发出 RUN_STARTED 后中断/断网：按结果未知保留，
   await waitFor(() => expect(runs).toHaveLength(1));
 
   await queueTextAndFile(view, "付款说明", "pay.txt");
+  // 这句话和「什么都没有做」都记在对话里。
+  taken = (ids) => ({ taken: ids });
 
   firstRun.resolve(finished(runs[0] as RunAgentInput));
   await waitFor(() => expect(runs).toHaveLength(2));
-  await waitFor(() => {
-    expect(view.getByRole("button", { name: /确认重发/ })).toBeTruthy();
-  });
-  expect(
-    readUnsentQueue({ accountId: "user-a", channelId: channel.id })[0]?.status,
-  ).toBe("unknown");
+  await waitFor(() =>
+    expect(view.queryByLabelText(/^移除排队消息/)).toBeNull(),
+  );
+  await settleReactWork();
+  expect(view.queryByRole("button", { name: /确认重发|重试发送/ })).toBeNull();
+  expect(view.getAllByText("付款说明")).toHaveLength(1);
+  expect(unsentAt({ accountId: "user-a", channelId: channel.id })).toEqual([]);
+  expect(deletes).toEqual([]);
 
   // 另跑一轮也不自动补发。
   await user.type(view.getByRole("textbox", { name: "消息" }), "查询状态");
@@ -479,7 +503,6 @@ test("服务端已发出 RUN_STARTED 后中断/断网：按结果未知保留，
   expect(runs[2]?.messages.at(-1)?.content).toBe("查询状态");
   await settleReactWork();
   expect(runs).toHaveLength(3);
-  expect(view.getByRole("button", { name: /确认重发/ })).toBeTruthy();
 });
 
 test("排队尚未出队时会话断开（SessionWatch lost）：转未发送并落盘、卸载不删附件、重连恢复；换号 switched 不删旧账号附件", async () => {
@@ -510,14 +533,8 @@ test("排队尚未出队时会话断开（SessionWatch lost）：转未发送并
   await settleReactWork();
   expect(deletes).toEqual([]);
   expect(
-    sessionStorage.getItem(
-      recoveryStorageKey({
-        accountId: "user-a",
-        workspaceId: "ws-1",
-        channelId: "ch-1",
-      }),
-    ),
-  ).not.toBeNull();
+    unsentAt({ accountId: "user-a", workspaceId: "ws-1", channelId: "ch-1" }),
+  ).toMatchObject([{ text: "排队中断测试", status: "unsent" }]);
 
   // 不同工作区 / 不同账号 / 不同对话均不可见。
   for (const isolated of [
@@ -633,7 +650,7 @@ test("手动重试失败时保留条目和最新原因；同账号重试不会�
   );
   await queueTextAndFile(view, "重试文本", "retry.txt");
 
-  // 结束忙状态 -> 首次出队失败 -> 进入结果未知状态。
+  // 结束忙状态 -> 首次出队失败 -> 问过服务器，确实没收到。
   view.rerender(
     <ConversationView
       accountId="user-a"
@@ -646,7 +663,7 @@ test("手动重试失败时保留条目和最新原因；同账号重试不会�
   );
   await waitFor(() => expect(attempts).toHaveLength(1));
   await waitFor(() => {
-    expect(view.getByRole("button", { name: /确认重发/ })).toBeTruthy();
+    expect(view.getByRole("button", { name: /重试发送/ })).toBeTruthy();
   });
 
   // 切换 pending true -> false 不得自动重发。
@@ -675,10 +692,10 @@ test("手动重试失败时保留条目和最新原因；同账号重试不会�
   expect(attempts).toHaveLength(1);
 
   // 手动重试再次失败，仍保留原文和附件。
-  fireEvent.click(view.getByRole("button", { name: /确认重发/ }));
+  fireEvent.click(view.getByRole("button", { name: /重试发送/ }));
   await waitFor(() => expect(attempts).toHaveLength(2));
   await waitFor(() => {
-    expect(view.getByRole("button", { name: /确认重发/ })).toBeTruthy();
+    expect(view.getByRole("button", { name: /重试发送/ })).toBeTruthy();
   });
   expect(view.getByText("重试文本")).toBeTruthy();
   expect(view.getByText("retry.txt")).toBeTruthy();
@@ -686,7 +703,7 @@ test("手动重试失败时保留条目和最新原因；同账号重试不会�
   // 手动重试成功且连点两次只发出一次。
   shouldFail = false;
   pendingRetry = deferred<void>();
-  const button = view.getByRole("button", { name: /确认重发/ });
+  const button = view.getByRole("button", { name: /重试发送/ });
   fireEvent.click(button);
   fireEvent.click(button);
   await waitFor(() => expect(attempts).toHaveLength(3));
@@ -699,13 +716,109 @@ test("手动重试失败时保留条目和最新原因；同账号重试不会�
 
   pendingRetry.resolve();
   await waitFor(() =>
-    expect(view.queryByRole("button", { name: /确认重发/ })).toBeNull(),
+    expect(view.queryByRole("button", { name: /重试发送/ })).toBeNull(),
   );
   expect(
-    readUnsentQueue({
+    unsentAt({
       accountId: "user-a",
       workspaceId: "ws-1",
       channelId: "ch-retry",
     }),
   ).toEqual([]);
+});
+
+/** 写了一半没发：有字、有传好的附件。 */
+async function halfWritten(view: RenderResult, text: string, file: string) {
+  const user = userEvent.setup({ document: view.container.ownerDocument });
+  const form = view.container.querySelector("form") as HTMLFormElement;
+  drop(form, [new File([text], file, { type: "text/plain" })]);
+  await uploaded(view, [file]);
+  await user.type(view.getByRole("textbox", { name: "消息" }), text);
+}
+
+test.each([
+  ["在这一页退出登录", () => forgetPerson(queryClient)],
+  ["别的标签页退出了登录，这一页才发现", () => checkSession(() => {})],
+  [
+    "这一页发现已经换了人登录",
+    () => {
+      meAnswer = () =>
+        NativeResponse.json({
+          user: {
+            id: "user-b",
+            email: "b@example.test",
+            role: "user",
+            onboarding: null,
+          },
+        });
+      return checkSession(() => {});
+    },
+  ],
+])(
+  "写了一半没发，%s：字和附件留给本人，不删附件，别人登录看不到",
+  async (_how, leaves) => {
+    const view = await mountChannel();
+    await halfWritten(view, "halfdraft", "half.txt");
+    meAnswer = () => new NativeResponse("no", { status: 401 });
+    await leaves();
+    view.unmount();
+    await settleReactWork();
+    expect(deletes).toEqual([]);
+
+    const signsIn = (id: string) => {
+      queryClient.clear();
+      meAnswer = () =>
+        NativeResponse.json({
+          user: { id, email: "x@example.test", role: "user", onboarding: null },
+        });
+      return mountChannel(id);
+    };
+    const other = await signsIn("user-b");
+    expect(other.container.textContent).not.toContain("halfdraft");
+    expect(other.queryByLabelText("移除 half.txt")).toBeNull();
+    other.unmount();
+
+    const back = await signsIn("user-a");
+    expect(back.container.textContent).toContain("halfdraft");
+    expect(back.queryByLabelText("移除 half.txt")).not.toBeNull();
+    expect(deletes).toEqual([]);
+  },
+);
+
+test("断开时还没交给员工的那句：本人回来按「重新发送」，原话和附件照原样交给员工，只做一遍", async () => {
+  const content = [
+    { type: "text" as const, text: "把三月的账对一遍" },
+    {
+      type: "document" as const,
+      source: { type: "url" as const, value: attachmentUrl("row-1") },
+      metadata: { attachmentId: "row-1", filename: "三月.txt" },
+    },
+  ];
+  history = [
+    opening,
+    { id: "said-1", role: "user", content },
+    {
+      id: "not-started-run-7",
+      role: "assistant",
+      content: NOT_STARTED_CUT_REASON,
+    },
+  ];
+  const view = await mountChannel();
+  const press = await view.findByRole("button", { name: "重新发送" });
+  await settleReactWork();
+  expect(runs).toEqual([]);
+
+  fireEvent.click(press);
+  await waitFor(() => expect(runs).toHaveLength(1));
+  await settleReactWork();
+  expect(runs).toHaveLength(1);
+  expect(runs[0]?.messages.at(-1)).toMatchObject({
+    id: "not-started-run-7-again",
+    role: "user",
+    content,
+  });
+  await waitFor(() =>
+    expect(view.queryByRole("button", { name: "重新发送" })).toBeNull(),
+  );
+  expect(deletes).toEqual([]);
 });

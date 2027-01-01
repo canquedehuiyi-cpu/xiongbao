@@ -54,7 +54,7 @@ import { DEFAULT_TIME_ZONE, DELIVERY_EVENTS } from "../../tasks/delivery-tools";
 import { clockOf, dueRefusalText } from "../../tasks/due-time";
 import type { NudgeRuns } from "../../tasks/nudge-run";
 import { returnTaskWithReason } from "../../tasks/return-task";
-import { isVoided, VOIDED_REASON } from "../../tenant/voided";
+import { isVoided, VOIDED_STEP } from "../../tenant/voided";
 import type { DeliveryStore } from "../store";
 import type { WechatPromptContext, WechatPromptHandler } from "./inbound";
 import type { WechatStore } from "./store";
@@ -437,7 +437,7 @@ export function createWechatDecisions(deps: WechatDecisionDeps) {
    * 中文名在 `shared/approval-via.ts`）；没记渠道的旧审批、交付卡和逾期卡（看板上处理的）说「网页」。
    */
   async function handledText(userId: string, record?: Settled | null) {
-    if (record && isVoided(record)) return VOIDED_REASON;
+    if (record && isVoided(record)) return VOIDED_STEP;
     const via = record?.decidedVia;
     return `这条已由 ${await personName(userId)} 在 ${approvalViaName(via)} 处理`;
   }

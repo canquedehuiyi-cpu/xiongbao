@@ -304,7 +304,7 @@ export async function readHandoff(
   if (current.status === "waiting" || current.status === "taken")
     return { open: true };
   if (current.status === "completed") {
-    const snapshot = await gateway.snapshot(seat, signal);
+    const snapshot = await gateway.snapshot(seat, signal, request.id);
     return {
       open: false,
       result: {
@@ -493,10 +493,16 @@ export function createComputerWaitSweep(deps: {
           const saved = continuationObject(wait.continuation)?.overSince;
           const known = typeof saved === "string" ? saved : undefined;
           const overSince = known ?? handedBackAt ?? new Date().toISOString();
+          // Reading the computer takes a while, and so does making the Bot ready: the wait may have been
+          // ended in the meantime, and its person told that it does not go on. So it is asked again then.
+          let before: boolean | undefined;
+          const ended = async () => before ?? !(await deps.store.held(wait.id));
+          // Closed from here it has not been ended: what the turn still writes down after that, its card
+          // above all, is told how it was before.
+          const closing = async () => {
+            before = await ended().catch(() => false);
+          };
           try {
-            // Reading the computer takes a while, and so does making the Bot ready: the wait may have been
-            // ended in the meantime, and its person told that it does not go on. So it is asked again then.
-            const ended = async () => !(await deps.store.held(wait.id));
             if (await ended()) return;
             if (!known) await deps.store.foundOver(wait, overSince);
             await withWorkSignIn(
@@ -511,9 +517,11 @@ export function createComputerWaitSweep(deps: {
                 ),
               ended,
             );
+            await closing();
             await deps.store.finish(wait.id);
             carriedOn(wait.id);
           } catch (error) {
+            await closing();
             // Not a try: their account is disabled now. It ends with its card as they come back
             // (tenant/void-waiting.ts); one still here after that is given up like any other. Nor is one
             // that found another turn in the conversation: nothing of it ran.

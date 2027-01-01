@@ -6,6 +6,7 @@ export {
   saysVoided,
   VOIDED_ACTION_REASONS,
   VOIDED_REASON,
+  VOIDED_STEP,
   VOIDED_WORDS,
   withoutWhoseAccount,
 } from "@xiongbao/shared/voided-work";

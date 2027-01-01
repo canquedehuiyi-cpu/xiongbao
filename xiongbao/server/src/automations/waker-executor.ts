@@ -28,6 +28,7 @@ import type { WakerFlowPlan } from "../../../shared/wakerflows";
 import {
   isBotPaused as defaultIsBotPaused,
   voidedAt,
+  voidedWhy,
 } from "../agents/lifecycle";
 import type { AgentActor } from "../agents/profile-types";
 import type { AgentChannel, ChannelStore } from "../channels/routes";
@@ -148,7 +149,11 @@ export type WakerAutomationExecutorDeps = {
   /** 这件活凭哪种登录安排的，是不是因为熊宝账号断开了不能跑（`xiongbao-account/sign-in.ts`）。 */
   signInOf?: SignInOfWork;
   isBotPaused?: (ownerUserId: string, agentId: string) => Promise<boolean>;
-  deviceIdOf?: (agentId: string) => Promise<string | null>;
+  deviceIdOf?: (
+    agentId: string,
+    taskRef?: undefined,
+    channelId?: string,
+  ) => Promise<string | null>;
   /**
    * How often a firing waiting for its thread says it is still alive (`startFiring` restarts its
    * clock), so the abandoned-firing reaper never takes a queued firing for a dead one. Default a
@@ -344,7 +349,9 @@ export function createWakerAutomationExecutor(
         triggerSource: `automation:${firing.triggerKind}`,
         ...(channel ? { channelRef: channel.id } : {}),
         runRef,
-        deviceId: agentId ? ((await deps.deviceIdOf?.(agentId)) ?? null) : null,
+        deviceId: agentId
+          ? ((await deps.deviceIdOf?.(agentId, undefined, channel?.id)) ?? null)
+          : null,
       });
       carded = true;
       taken.card = "now";
@@ -667,7 +674,13 @@ export function createWakerAutomationExecutor(
       }
       // Void, whatever it had stopped for, and nothing for the breaker to count.
       if (voided) {
-        await store.finishFiring(firing.id, "skipped", VOIDED_REASON);
+        await store.finishFiring(
+          firing.id,
+          "skipped",
+          voidedAt(error) === "begun"
+            ? await voidedWhy(ownerUserId, runRef)
+            : VOIDED_REASON,
+        );
         await closeCard({ failed: true, voided: voidedAt(error) });
         return;
       }

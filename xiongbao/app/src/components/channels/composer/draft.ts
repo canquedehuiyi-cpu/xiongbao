@@ -1,5 +1,6 @@
 import type { Attachment } from "@copilotkit/react-core/v2";
 import {
+  chip,
   getChipsByTrigger,
   isSegmentsEmpty,
   mergeAdjacentTextSegments,
@@ -115,6 +116,26 @@ export function toDraft(
     attachments,
     ...(files.length > 0 ? { files: [...files] } : {}),
   };
+}
+
+/**
+ * Words that left the box and are going back into it, with the `@` they were addressed with as a chip
+ * again. A draft's text has the chip flattened to `@Agent`, and put back as text it no longer
+ * addresses anybody: sent again, the message could go to somebody else.
+ */
+export function readdressed(
+  words: string,
+  to: { id: string; name: string } | undefined,
+): string | Segment[] {
+  const at = to ? words.lastIndexOf(`@${to.name}`) : -1;
+  if (!to || at < 0) return words;
+  const before = words.slice(0, at);
+  const after = words.slice(at + 1 + to.name.length);
+  return [
+    ...(before ? [text(before)] : []),
+    chip({ trigger: AGENT_TRIGGER, value: to.id, displayText: to.name }),
+    ...(after ? [text(after)] : []),
+  ];
 }
 
 /**

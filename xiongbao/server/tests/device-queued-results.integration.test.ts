@@ -14,6 +14,8 @@ import { createRunnerTransport } from "../src/computer/runner-transport";
 import { createDatabase } from "../src/db/client";
 import {
   agents,
+  channels,
+  groupBotThreads,
   tasks,
   threadRuns,
   threads,
@@ -42,6 +44,7 @@ import { configureConsentGate } from "../src/legal/gate";
 import { createDelivery } from "../src/tasks/delivery";
 import { runAsTenant } from "../src/tenant/context";
 import { withWorkSignIn } from "../src/tenant/sign-in-frame";
+import { toldIn } from "../src/threads/called-off";
 import {
   PostgresAgentRunner,
   whenRunPersisted,
@@ -359,6 +362,79 @@ test("a command queued before new terms stays queued until its person agrees, th
   } finally {
     configureConsentGate(undefined);
   }
+});
+
+test("what was asked for in a group and is given up is said there in one line, which names nothing; what was carried out is not", async () => {
+  const asked = await conversation("group");
+  const target = { tenantId: asked.tenant, deviceId: "laptop" };
+  const group = `qres-group-${suite}`;
+  await runAsTenant(asked.tenant, async () => {
+    await database
+      .insert(users)
+      .values({ id: asked.tenant, email: `${asked.tenant}@example.test` });
+    await database
+      .insert(channels)
+      .values({ id: group, name: "大家的群", description: "" });
+    await database.insert(groupBotThreads).values({
+      ownerUserId: asked.tenant,
+      channelId: group,
+      agentId: asked.botId,
+      threadId: asked.threadId,
+    });
+  });
+  const lines: Parameters<
+    NonNullable<Parameters<typeof createQueuedResultNotices>[0]["sayInGroup"]>
+  >[0][] = [];
+  const results = createQueuedResultNotices({
+    queue,
+    post: createThreadResultPoster({ database, runner }),
+    toldIn: (tenantId, threadId) =>
+      runAsTenant(tenantId, () => toldIn(database, tenantId, threadId)),
+    sayInGroup: async (line) => lines.push(line),
+  });
+  const channel = createDeviceChannel({
+    queue,
+    afterFlush: (computer) => results.announce(computer),
+  });
+  const gateway = gatewayFor(channel, target);
+  const inGroup = () => new Map(lines.map((line) => [line.id, line]));
+  const stop = () =>
+    runAsTenant(asked.tenant, () =>
+      database.transaction((transaction) =>
+        giveUpWaiting(transaction, asked.tenant, { threadId: asked.threadId }),
+      ),
+    );
+  // Each step asked for in a turn of its own, so that stopping one leaves the next alone.
+  await runCommand(gateway, asked, "cat /home/feng/secret.txt");
+  await runCommand(gateway, asked, "echo second");
+  expect(await stop()).toEqual([target]);
+  await results.announce(target);
+  expect([...inGroup().values()]).toEqual([
+    {
+      tenantId: asked.tenant,
+      threadId: asked.threadId,
+      agentId: asked.botId,
+      id: expect.any(String),
+      text: "刚才说要等电脑连上再做的事已经作废，没有执行。还需要的话，请在这里再说一次。",
+    },
+  ]);
+  await settle(5);
+  await runCommand(gateway, asked, "echo third");
+  expect(await stop()).toEqual([target]);
+  await results.announce(target);
+  // Another press is another line.
+  expect(inGroup().size).toBe(2);
+  await settle(5);
+  await runCommand(gateway, asked, "echo done");
+  machine(channel, target, {
+    ok: true,
+    output: { exitCode: 0, stdout: "only for its owner", stderr: "" },
+  }).attach();
+  await poll(
+    async () =>
+      notices(await messagesOf(asked.tenant, asked.threadId)).length === 4,
+  );
+  expect(inGroup().size).toBe(2);
 });
 
 test("two replicas told at once post the result once", async () => {

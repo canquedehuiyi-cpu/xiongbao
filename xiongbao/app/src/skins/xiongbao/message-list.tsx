@@ -19,6 +19,7 @@ import {
 } from "@/components/app-sidebar/roster";
 import { waitingBotIds } from "@/components/approvals/waiting";
 import { ChannelAvatar, TypingBadge } from "@/components/channels/avatar";
+import { UnsentNotice } from "@/components/channels/unsent-notice";
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -212,6 +213,7 @@ export function MessageList() {
       {offline.map((computer) => (
         <OfflineBanner computer={computer} key={computer.deviceId} />
       ))}
+      <UnsentNotice className="mx-3.5 mb-2.5" />
       <div className="mx-3.5 mb-2 flex items-center gap-2 rounded-[9px] border border-(--wb-line) bg-(--wb-card) px-2.5 py-1.5 text-(--wb-muted) text-[13px] transition-colors focus-within:border-(--wb-line2)">
         <IconSearch aria-hidden="true" className="size-3.5 shrink-0" />
         <input

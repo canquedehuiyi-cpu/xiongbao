@@ -12,7 +12,7 @@ import type { Database } from "../db/client";
 import { threadRuns, threads } from "../db/schema";
 import { scrubCommand } from "../telemetry/scrub";
 import { runAsTenant } from "../tenant/context";
-import { VOIDED_REASON } from "../tenant/voided";
+import { VOIDED_STEP } from "../tenant/voided";
 import { CALLED_OFF } from "../threads/called-off";
 import { markModelFree } from "../threads/model-free";
 import { conversationBusy } from "../threads/one-at-a-time";
@@ -107,7 +107,7 @@ export function queuedResultText(
       : notice.calledOff;
   if (calledOff)
     return `${what}还没发给电脑，${CALLED_OFF[calledOff]}，已经作废，没有执行。需要的话可以让我重新发起。`;
-  if (notice.voided) return `${what}没有执行：${VOIDED_REASON}`;
+  if (notice.voided) return `${what}没有执行：${VOIDED_STEP}`;
   if (notice.accountCut)
     return `${what}还没发给电脑，熊宝账号就停用或注销了，已经作废，没有执行。需要的话可以让我重新发起。`;
   // A read changes nothing, so a lost answer is a failure too, and never pauses the device.
@@ -146,12 +146,80 @@ export function queuedResultRunId(target: DispatchTarget, key: string): string {
   return `device-result-${digest}`;
 }
 
+/**
+ * Said in a group, where others read it too: not what it was, whose computer, nor how it was taken back.
+ */
+export const GAVE_UP_IN_GROUP =
+  "刚才说要等电脑连上再做的事已经作废，没有执行。还需要的话，请在这里再说一次。";
+
 export function createQueuedResultNotices(options: {
   queue: DeviceQueue;
   post: QueuedResultPost;
+  /**
+   * Where the person reads of work done in this thread, where that is not the thread itself (`toldIn` in
+   * `threads/called-off.ts`): a colleague's work, done where nobody looks, and a group.
+   */
+  toldIn?: (
+    tenantId: string,
+    threadId: string,
+  ) => Promise<
+    { threadId: string; agentId: string; group: boolean } | undefined
+  >;
+  /** One line in a group, once under its id. */
+  sayInGroup?: (line: {
+    tenantId: string;
+    threadId: string;
+    agentId: string;
+    id: string;
+    text: string;
+  }) => Promise<unknown>;
   retryMs?: number;
 }) {
   const { queue, post } = options;
+  /**
+   * What was never sent is told where it was asked for as well, or they would wait for it for ever. What was
+   * carried out is not: in a group its output would be read by everybody.
+   */
+  const tellWhereAsked = async (
+    target: DispatchTarget,
+    notice: QueuedNotice,
+  ): Promise<"posted" | "busy" | "gone"> => {
+    const { origin } = notice;
+    if (
+      !(
+        notice.voided ||
+        notice.accountCut ||
+        notice.calledOff ||
+        notice.removed
+      )
+    )
+      return "gone";
+    const tenantId = origin.actorId;
+    const there = await options.toldIn?.(tenantId, origin.threadId);
+    if (!there) return "gone";
+    const { threadId, agentId } = there;
+    if (there.group) {
+      // One line for one press, however many steps waited and on however many computers.
+      const id = createHash("sha256")
+        .update(`${threadId}\n${notice.endedAt ?? notice.key}`)
+        .digest("hex")
+        .slice(0, 32);
+      await options.sayInGroup?.({
+        tenantId,
+        threadId,
+        agentId,
+        id: `device-given-up-${id}`,
+        text: GAVE_UP_IN_GROUP,
+      });
+      return "posted";
+    }
+    return post({
+      tenantId,
+      origin: { ...origin, botId: agentId, threadId },
+      runId: `${queuedResultRunId(target, notice.key)}-asked`,
+      text: `交给同事做的那件事里，${queuedResultText(notice)}`,
+    });
+  };
   const retryMs = options.retryMs ?? RETRY_MS;
   const retries = new Map<string, number>();
   const timers = new Map<string, ReturnType<typeof setTimeout>>();
@@ -184,6 +252,12 @@ export function createQueuedResultNotices(options: {
             notice.origin.actorId !== target.tenantId,
           ),
         });
+        // In the thread it was done in first: whoever goes on there reads it in the history.
+        if (
+          outcome !== "busy" &&
+          (await tellWhereAsked(target, notice)) === "busy"
+        )
+          outcome = "busy";
       } catch (error) {
         console.warn(
           "[devices] a queued action's result could not be posted yet:",

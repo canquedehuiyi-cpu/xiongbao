@@ -1,14 +1,48 @@
 import { afterEach, expect, test } from "bun:test";
-import { MutationObserver, QueryClient } from "@tanstack/react-query";
+import {
+  MutationObserver,
+  onlineManager,
+  QueryClient,
+} from "@tanstack/react-query";
 import {
   approveAppAccessRequestMutationOptions,
   approveBotAppMutationOptions,
   cancelAppAccessRequestMutationOptions,
   dismissAppAccessRequestMutationOptions,
+  giveBotAppMutationOptions,
   requestAppAccessMutationOptions,
+  takeBackBotAppMutationOptions,
 } from "../src/lib/app-access/mutations";
 import { appAccessKeys } from "../src/lib/app-access/queries";
+import {
+  answerPersonQuestionMutationOptions,
+  approvalPreferencesMutationOptions,
+  createApprovalRuleMutationOptions,
+  createTeamApprovalRuleMutationOptions,
+  decideApprovalMutationOptions,
+  dismissPersonQuestionMutationOptions,
+  revokeApprovalRuleMutationOptions,
+  revokeConversationGrantMutationOptions,
+  revokeTeamApprovalRuleMutationOptions,
+  teamApprovalSettingsMutationOptions,
+  updateApprovalRuleMutationOptions,
+  updateTeamApprovalRuleMutationOptions,
+} from "../src/lib/approvals";
+import {
+  chooseDeviceMutationOptions,
+  mintPairCodeMutationOptions,
+  removeDeviceMutationOptions,
+  setDeviceAppTrustMutationOptions,
+} from "../src/lib/devices/mutations";
+import { connectAccountMutationOptions } from "../src/lib/plugins/mutations";
 import { pluginKeys } from "../src/lib/plugins/queries";
+import { decideSharedUseMutationOptions } from "../src/lib/plugins/shared-use";
+import {
+  clearTeamBotConsentsMutationOptions,
+  revokeAppConsentsMutationOptions,
+  revokeTeamBotConsentMutationOptions,
+  teamBotConsentMutationOptions,
+} from "../src/lib/team-bots";
 
 /**
  * The access-request writes, as the browser makes them: what each sends, and that each refreshes
@@ -136,5 +170,112 @@ test("a refused write still refreshes every plugin screen", async () => {
       "That request has already been answered.",
     );
     expect(asked).toEqual([{ queryKey: pluginKeys.all }]);
+  }
+});
+
+test("whatever gives, takes back or settles something is sent now or not at all: with no network it fails, and is not kept for later", async () => {
+  const presses: Record<string, [(client: QueryClient) => unknown, unknown]> = {
+    "ask an administrator": [
+      requestAppAccessMutationOptions,
+      { agentId: "bot", app: "gmail" },
+    ],
+    "withdraw it": [cancelAppAccessRequestMutationOptions, "req-1"],
+    "approve a request": [
+      approveAppAccessRequestMutationOptions,
+      { id: "req-1" },
+    ],
+    "dismiss a request": [dismissAppAccessRequestMutationOptions, "req-1"],
+    "switch an app on": [
+      approveBotAppMutationOptions,
+      { agentId: "bot", app: "gmail" },
+    ],
+    "give an app": [
+      giveBotAppMutationOptions,
+      { agentId: "bot", app: "gmail" },
+    ],
+    "take an app back": [
+      takeBackBotAppMutationOptions,
+      { agentId: "bot", app: "gmail" },
+    ],
+    "connect an account": [() => connectAccountMutationOptions(), "gmail"],
+    "answer a shared employee": [
+      () => teamBotConsentMutationOptions(),
+      { botId: "bot", serverId: "gmail", decision: "allow_once" },
+    ],
+    "take one answer back": [
+      revokeTeamBotConsentMutationOptions,
+      { serverId: "gmail" },
+    ],
+    "take an app's answers back": [revokeAppConsentsMutationOptions, ["gmail"]],
+    "take every answer back": [clearTeamBotConsentsMutationOptions, undefined],
+    "decide an approval": [
+      decideApprovalMutationOptions,
+      { id: "approval", choice: "allow_once" },
+    ],
+    "take a conversation's answer back": [
+      revokeConversationGrantMutationOptions,
+      "grant",
+    ],
+    "take a rule back": [revokeApprovalRuleMutationOptions, "rule"],
+    "make a rule": [createApprovalRuleMutationOptions, {}],
+    "change a rule": [
+      updateApprovalRuleMutationOptions,
+      { id: "rule", behaviour: "allow" },
+    ],
+    "choose what is asked": [approvalPreferencesMutationOptions, {}],
+    "choose what is asked in the team": [
+      teamApprovalSettingsMutationOptions,
+      {},
+    ],
+    "make a team rule": [createTeamApprovalRuleMutationOptions, {}],
+    "change a team rule": [
+      updateTeamApprovalRuleMutationOptions,
+      { id: "rule", behaviour: "allow" },
+    ],
+    "take a team rule back": [revokeTeamApprovalRuleMutationOptions, "rule"],
+    "decide on a team account": [
+      decideSharedUseMutationOptions,
+      { id: "request", decision: "approve" },
+    ],
+    "answer a question": [
+      answerPersonQuestionMutationOptions,
+      { id: "question", response: "Chicago" },
+    ],
+    "put a question down": [
+      dismissPersonQuestionMutationOptions,
+      { id: "question" },
+    ],
+    "mint a pair code": [() => mintPairCodeMutationOptions(), undefined],
+    "choose a computer": [chooseDeviceMutationOptions, "computer"],
+    "remove a computer": [removeDeviceMutationOptions, "computer"],
+    "believe a local app": [
+      (client) => setDeviceAppTrustMutationOptions(client, "computer"),
+      { ref: "app", trusted: true },
+    ],
+  };
+  globalThis.fetch = (async () => {
+    throw new TypeError("Failed to fetch");
+  }) as unknown as typeof fetch;
+  const was = Object.getOwnPropertyDescriptor(navigator, "onLine");
+  Object.defineProperty(navigator, "onLine", {
+    configurable: true,
+    value: false,
+  });
+  onlineManager.setOnline(false);
+  try {
+    for (const [name, [build, variables]] of Object.entries(presses)) {
+      const { result } = await run(build, variables);
+      expect([name, (result as Error).message]).toEqual([
+        name,
+        // A code is minted for who is signed in, which is looked up first, and says so itself.
+        name === "mint a pair code"
+          ? "没有连上服务器或无法确认登录，未生成配对码。请检查网络后手动重试。"
+          : "没有连上服务器，什么都没有改。请看一下网络，再试一次。",
+      ]);
+    }
+  } finally {
+    onlineManager.setOnline(true);
+    if (was) Object.defineProperty(navigator, "onLine", was);
+    else Reflect.deleteProperty(navigator, "onLine");
   }
 });

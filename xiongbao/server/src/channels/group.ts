@@ -31,6 +31,7 @@ import {
   gt,
   inArray,
   isNull,
+  lt,
   lte,
   min,
   not,
@@ -72,6 +73,7 @@ import {
   channelMemberGroupAccessSql,
 } from "../auth/org-groups";
 import type { Database } from "../db/client";
+import { computerWaits } from "../db/schema/computer-waits";
 import {
   channelAgents,
   channelMemberships,
@@ -136,6 +138,8 @@ import {
 } from "./group-transcript";
 
 export const GROUP_TURN_KIND = "group.turn";
+/** Once to do it, and once more to end what a process that died with it left. */
+const GROUP_TURN_HAND_OUTS = 2;
 
 export type GroupMessage = typeof groupMessages.$inferSelect;
 /**
@@ -240,6 +244,16 @@ class GroupTurnVoidError extends Error {
   constructor(readonly unbegun?: string) {
     super("This group turn is void.");
     this.name = "GroupTurnVoidError";
+  }
+}
+/**
+ * The group's own turn that asked has not written its row yet: nothing of what follows ran, and it is
+ * asked again a little later. Named as `conversationBusy` recognises it (`threads/one-at-a-time.ts`).
+ */
+class GroupRowUnfinishedError extends Error {
+  override readonly name = "ThreadBusyError";
+  constructor() {
+    super("The group turn that asked is still writing its row.");
   }
 }
 /** A request that can never succeed as sent. */
@@ -350,6 +364,15 @@ export type GroupStore = {
   waitingFor(approvalId: string): Promise<GroupMessage | null>;
   /** Whether a thread belongs to a group (`group_bot_threads` or `group_messages`) in the caller's frame. */
   isGroupThread?(threadId: string): Promise<boolean>;
+  /**
+   * Whether the group's own row that the turn `runRef` answers on `threadId` is still being written:
+   * only then may it yet come to wait on something it does not name. Null when it answers none: a round
+   * the server starts on a group's thread (a card's nudge) writes no row.
+   */
+  rowOfRun?(
+    threadId: string,
+    runRef: string,
+  ): Promise<"unfinished" | "over" | null>;
   /** Whether the owner still has a private waiting row for this wait id (visible even after leaving a shared group). */
   hasPrivateWait?(approvalId: string, ownerUserId: string): Promise<boolean>;
   /** Whether a channel still exists and has not been soft-deleted in the caller's frame. */
@@ -1522,6 +1545,83 @@ export function createGroupStore(
         .where(eq(groupMessages.threadId, threadId))
         .limit(1);
       return message !== undefined;
+    },
+    async rowOfRun(threadId, runRef) {
+      // A row's run id is derived from its own id (`runIdFor`), so the rows of the thread are asked.
+      const rows = await database
+        .select({ id: groupMessages.id, status: groupMessages.status })
+        .from(groupMessages)
+        .where(
+          and(
+            eq(groupMessages.threadId, threadId),
+            eq(groupMessages.ownerUserId, currentTenant()),
+          ),
+        )
+        .orderBy(desc(groupMessages.createdAt));
+      const row = rows.find(({ id }) => runIdFor(id) === runRef);
+      if (!row) return null;
+      const { id, status } = row;
+      if (status !== "running" && status !== "waiting") return "over";
+      /*
+       * Only a row somebody is still writing will come to name another wait. One that waits for its
+       * person's word on something else does not (a Bot asks for two things in one step, and its row
+       * waits on the first): kept for it, this answer would stand before that one in the line of their
+       * conversation (`approvals/lines.ts`), and neither would ever be done.
+       */
+      const held = sql`${workItems.leaseUntil} > now()`;
+      if (status === "running") {
+        const [turn] = await database
+          .select({ key: workItems.key })
+          .from(workItems)
+          .where(
+            and(
+              eq(workItems.kind, GROUP_TURN_KIND),
+              eq(workItems.key, id.slice(0, id.lastIndexOf(":"))),
+              isNull(workItems.finishedAt),
+              // Cut off, it is handed out once more, which ends the row (`start`); not after that.
+              or(held, lt(workItems.attempts, GROUP_TURN_HAND_OUTS)),
+            ),
+          )
+          .limit(1);
+        return turn ? "unfinished" : "over";
+      }
+      const [wait] = await database
+        .select({ details: groupMessagePrivate.details })
+        .from(groupMessagePrivate)
+        .where(eq(groupMessagePrivate.messageId, id))
+        .limit(1);
+      const on = (wait?.details ?? {}) as Record<string, unknown>;
+      if (typeof on.waitId === "string") {
+        const [carried] = await database
+          .select({ id: computerWaits.id })
+          .from(computerWaits)
+          .where(
+            and(
+              eq(computerWaits.id, on.waitId),
+              eq(computerWaits.status, "resuming"),
+              sql`${computerWaits.leaseUntil} > now()`,
+            ),
+          )
+          .limit(1);
+        return carried ? "unfinished" : "over";
+      }
+      const [kind, key] =
+        typeof on.signInRequestId === "string"
+          ? ["sign-in.turn", on.signInRequestId]
+          : ["approval.resume", String(on.approvalId ?? "")];
+      const [carried] = await database
+        .select({ key: workItems.key })
+        .from(workItems)
+        .where(
+          and(
+            eq(workItems.kind, kind),
+            eq(workItems.key, key),
+            isNull(workItems.finishedAt),
+            held,
+          ),
+        )
+        .limit(1);
+      return carried ? "unfinished" : "over";
     },
     async hasPrivateWait(approvalId, ownerUserId) {
       if (!ownerUserId || ownerUserId === "platform") return false;
@@ -3529,10 +3629,31 @@ export function createGroupConversations(deps: {
       const row = await deps.store.waitingFor(approvalId);
       if (!row?.agentId) {
         const ownerUserId = currentTenant();
+        const own =
+          options?.threadId && options.runRef
+            ? ((await deps.store.rowOfRun?.(
+                options.threadId,
+                options.runRef,
+              )) ?? null)
+            : null;
+        // Answered before the turn that asked was over (its files are still being listed): its row says
+        // in a moment that it waits on this, and it is carried on from there. Asked once more: it may have
+        // come to wait on this between the two reads.
         if (
-          (options?.threadId &&
-            (await deps.store.isGroupThread?.(options.threadId))) ||
-          (await deps.store.hasPrivateWait?.(approvalId, ownerUserId))
+          own === "unfinished" ||
+          (own === "over" && (await deps.store.waitingFor(approvalId)))
+        )
+          throw new GroupRowUnfinishedError();
+        // A round that answers no row of the group goes on by itself, while its Bot is still in it.
+        const outOfGroup = async (threadId: string) => {
+          if (!(await deps.store.isGroupThread?.(threadId))) return false;
+          const home = await deps.store.threadRow(threadId);
+          return !home || !(await stillInGroup(home.channelId, home.agentId));
+        };
+        if (
+          own !== null ||
+          (await deps.store.hasPrivateWait?.(approvalId, ownerUserId)) ||
+          (options?.threadId && (await outOfGroup(options.threadId)))
         ) {
           // Never detach into `run()` when the group row is closed, removed, or hidden by RLS.
           // Approval refusals in `resume-sweep.ts` close unseen waiting rows via `endGroupWaiting`;
@@ -4235,7 +4356,7 @@ export function createGroupConversations(deps: {
         owner: deps.owner,
         leaseMs,
         limit: 1,
-        maxAttempts: 2,
+        maxAttempts: GROUP_TURN_HAND_OUTS,
         // A group answers one message after another; different groups may be answered at once.
         oneAtATimeBy: "channelId",
         // Sent before the terms changed, and asked for once.

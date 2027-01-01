@@ -1,5 +1,6 @@
 import type { BaseEvent } from "@ag-ui/client";
-import { toolsAskedBefore } from "@xiongbao/toolkit/run-turn";
+import { resultText } from "@xiongbao/shared/tool-result";
+import type { AskedTool } from "@xiongbao/toolkit/run-turn";
 import { inArray } from "drizzle-orm";
 import {
   COMPUTER_APPROVAL_TOOLS,
@@ -9,8 +10,8 @@ import type { Database } from "../db/client";
 import { mcpTools } from "../db/schema/plugins";
 import { catalogueEntry, classifyTool } from "../plugins/catalogue";
 import { refFromToolName, toolNameFor } from "../plugins/store-helpers";
-import { REFUSAL_MARKER } from "../plugins/tools";
-import { PROACTIVE_OWN_READS, TRIAL_OWN_READS } from "../proactive/restriction";
+import { REFUSAL_MARKER } from "../plugins/refusal";
+import { PROACTIVE_OWN_READS, TRIAL_OWN_READS } from "../proactive/own-reads";
 import { toolsDone } from "./delivery-stream";
 
 /**
@@ -106,21 +107,38 @@ export const mayHaveActed = (
 ): Promise<boolean> => anyMayAct(database, toolsDone(events), changesNothing);
 
 /**
- * 出错停下的那一轮，从头再做一遍会不会把什么做两次。比 {@link mayHaveActed} 严：问过本人、接了活也算。工具答的是没做成，
- * 也算可能做过：子代理发完邮件才出错，云端电脑点了没等到答复，答的都是没做成。只有开头写明被拒的，才一定没有做。查不到的，
- * 按做过算。
+ * 出错停下的那一轮，停下以前走到哪了：
+ * - `same again`：什么都没做，从头再来一遍也不会多出什么，可以自己再试；
+ * - `not begun`：活还没开始做，但再来一遍会多问本人一次、多接一件活，不自己再试；
+ * - `unclear`：可能动过手了。
  */
-export async function mayHaveActedBefore(
+export type GotTo = "same again" | "not begun" | "unclear";
+
+/**
+ * 停下以前叫过这些工具的，走到哪了。比 {@link mayHaveActed} 严：工具答的是没做成，也算可能做过：子代理发完邮件才出错，
+ * 云端电脑点了没等到答复，答的都是没做成。只有开头写明被拒的，才一定没有做。查不到的，按做过算。
+ */
+export async function gotTo(
   database: Pick<Database, "select">,
-  error: unknown,
-): Promise<boolean> {
-  const tools = toolsAskedBefore(error)
-    .filter(({ result }) => !result?.trimStart().startsWith(REFUSAL_MARKER))
-    .map(({ name }) => name);
+  tools: readonly AskedTool[],
+): Promise<GotTo> {
+  const asked = new Set(
+    tools
+      .filter(
+        ({ result }) =>
+          !resultText(result ?? "")
+            .trimStart()
+            .startsWith(REFUSAL_MARKER),
+      )
+      .map(({ name }) => name),
+  );
   try {
-    return await anyMayAct(database, new Set(tools), sameAgain);
+    if (!(await anyMayAct(database, asked, sameAgain))) return "same again";
+    return (await anyMayAct(database, asked, changesNothing))
+      ? "unclear"
+      : "not begun";
   } catch {
-    return true;
+    return "unclear";
   }
 }
 

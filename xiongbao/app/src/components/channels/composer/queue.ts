@@ -1,6 +1,7 @@
 import type { Attachment } from "@copilotkit/react-core/v2";
 import { MAX_ATTACHMENTS_PER_MESSAGE } from "@/lib/channels/attachments";
 import type { ComposerDraft } from "./draft";
+import { isHeldMessage } from "./queue-recovery";
 
 /**
  * What happens to a message typed while the Bot already has the turn.
@@ -20,17 +21,12 @@ import type { ComposerDraft } from "./draft";
  * correction, press Stop, and the correction is what runs next. Nothing here special-cases the stop
  * button, and that is the point — a path with its own branch is a path that can be forgotten.
  *
- * THE QUEUE IS MEMORY IN ONE MOUNT AND NOTHING HERE PRETENDS OTHERWISE. The turn is driven from the
- * browser, so the browser is the only place that knows one is in flight, and this state lives and
- * dies with the component holding it. A reload loses the intent to run these words later, and so
- * does walking to another channel: the channel view is keyed on the channel, so switching unmounts
- * the conversation and takes anything parked in it with it, after the person has watched their
- * words land on screen. Neither is worth a persistence layer for words that only mean anything
- * inside a turn that is already over by the time you come back, but both are worth saying out loud.
- * The words are the person's own and sit on screen for as long as they wait, so nothing is being
- * kept from anybody; but a queue is not an outbox and must not be read as one. It is drawn only
- * while a turn is in flight, so a reload finds no queue and shows none, which is better than a list
- * of messages quietly promising to run and never running.
+ * THE INTENT TO RUN THEM IS THE MOUNT'S, THE WORDS ARE NOT. The turn is driven from the browser, so
+ * the browser is the only place that knows one is in flight, and nothing parked here runs by itself
+ * once the component is gone: a reload, a walk to another channel, a lost session. What was parked is
+ * kept all the same (`lib/channels/unsent.ts`) and comes back on this list as a message that was not
+ * sent, for the person to send again or remove. It used to go with the mount, after they had watched
+ * their words land on screen.
  *
  * A DRAIN THAT DOES NOT LAND PUTS EVERYTHING BACK. Settling is keyed on the turn ending, not on the
  * turn succeeding, and the same is true one level down: the send the drain starts can fail, and for
@@ -43,16 +39,22 @@ import type { ComposerDraft } from "./draft";
  * `conversation-view.tsx` — because a queue that re-sent itself would spin against a server that is
  * refusing every request.
  *
- * THE FILES UNDER THOSE WORDS ARE NOT COVERED BY THAT PARAGRAPH, and reading them into it was a
- * leak. Words a person watched land on screen can be retyped; a staged attachment is a row on the
- * server that the parked entry holds the only reference to, and letting it die with the mount left
- * it sitting with `attachedAt IS NULL` until the next day's sweep. So the mount going away releases
- * them — see `conversation-view.tsx`'s teardown, which walks the queue on the way out for exactly
- * this. A tab CLOSING is still the sweeper's, and honestly so: nothing in a page that is going can
- * be relied on to finish a request.
+ * THE FILES UNDER THOSE WORDS STAY WITH THEM. A staged attachment is a row on the server that the
+ * parked entry holds the only reference to. Where the words are kept the row is too, until the
+ * message is sent, removed, or swept. Where nobody knows whose conversation it is there is nothing to
+ * keep them under, and the mount going away releases the rows: see `conversation-view.tsx`'s teardown.
  */
 
-export type QueuedStatus = "queued" | "unsent" | "unknown";
+/**
+ * `sending` is only ever seen in what is kept (`lib/channels/unsent.ts`): a message on its way is drawn
+ * in the transcript, not on this list. `checking` is one nobody has heard back about, being asked after.
+ */
+export type QueuedStatus =
+  | "queued"
+  | "sending"
+  | "checking"
+  | "unsent"
+  | "unknown";
 
 /** One message waiting for the Bot to finish, in the words the person typed. */
 export type QueuedMessage = {
@@ -76,8 +78,12 @@ export type QueuedMessage = {
   status?: QueuedStatus;
   /** Why sending failed or the outcome is uncertain. */
   reason?: string;
-  /** When true, never auto-drain or merge into an unrelated new send; only manual retry sends it. */
-  holdStandalone?: boolean;
+  /** The coworker an `@` handed it to, for a message sent from the box and not known to have arrived. */
+  agentId?: string | null;
+  /** The crew flow it was to start, likewise. */
+  crewTemplateId?: string | null;
+  /** Files it had that are not on the server any more: sent again, it goes without them. */
+  lostFiles?: readonly string[];
 };
 
 export type QueueAction =
@@ -94,35 +100,16 @@ export type QueueAction =
   /** The turn is over, however it ended: finished, failed, or stopped. */
   | { type: "settle" }
   /**
-   * A RUN THIS QUEUE EMPTIED ITSELF TO BUILD NEVER BECAME A MESSAGE. Put its messages back.
-   *
-   * The caller supplies `restoreIfRunFails` from the transition that emptied the queue — see the
-   * field for why that list, and not `run.attachments`, is the honest one. They go back at the
-   * FRONT: they were typed before anything that has parked since, and the whole reason this queue
-   * exists is that a correction must not be read after the sentence correcting it.
-   *
-   * It produces no run of its own. A failed send that immediately re-sent itself would spin against
-   * a server that is down, so restoring is where this stops and the next turn is what carries them;
-   * `conversation-view.tsx` holds the drain back until one starts.
+   * What is kept of this conversation's messages that did not arrive, as it stands now
+   * (`lib/channels/unsent.ts`). Replaces every held entry here. A parked one stays only while this page
+   * still holds it (`here`): let go of, it is among the kept and will not run by itself any more; taken
+   * over by another window while this one slept, it is that window's to send.
    */
   | {
-      type: "restore";
-      messages: readonly QueuedMessage[];
-      status?: "unsent" | "unknown";
-      reason?: string;
-      holdStandalone?: boolean;
+      type: "mirror";
+      kept: readonly QueuedMessage[];
+      here: ReadonlySet<string>;
     }
-  /** Mark all active queued entries as unsent/unknown (e.g. account disconnected while parked). */
-  | {
-      type: "hold";
-      status: "unsent" | "unknown";
-      reason: string;
-      holdStandalone: boolean;
-    }
-  /** Merge persisted unsent/unknown entries back into this queue without duplicating ids. */
-  | { type: "hydrate"; messages: readonly QueuedMessage[] }
-  /** Take one entry out for manual retry without releasing its staged attachments. */
-  | { type: "take"; id: string }
   /** Second thoughts, before it has run. */
   | { type: "remove"; id: string };
 
@@ -194,14 +181,6 @@ export type QueueTransition = {
   restoreIfRunFails: readonly QueuedMessage[];
 };
 
-function isHeld(message: QueuedMessage): boolean {
-  return message.status === "unsent" || message.status === "unknown";
-}
-
-function isStandalone(message: QueuedMessage): boolean {
-  return message.status === "unknown" || message.holdStandalone === true;
-}
-
 /**
  * The whole rule, as one pure function, so the interesting cases can be checked without a browser
  * and a live model between the test and the behaviour.
@@ -213,8 +192,8 @@ export function reduceQueue(
   switch (action.type) {
     case "submit": {
       if (!action.busy) {
-        const standalone = queue.filter(isStandalone);
-        const joinable = queue.filter((message) => !isStandalone(message));
+        const standalone = queue.filter(isHeldMessage);
+        const joinable = queue.filter((message) => !isHeldMessage(message));
         if (joinable.length === 0) {
           // Nothing joinable: the run IS the draft in the box, while standalone unsent/unknown
           // entries stay parked untouched until the person explicitly retries or removes them.
@@ -260,82 +239,14 @@ export function reduceQueue(
       };
     }
 
-    case "restore": {
-      if (action.messages.length === 0) {
-        return {
-          queue,
-          run: null,
-          droppedAttachments: [],
-          restoreIfRunFails: [],
-        };
-      }
-      const restored = action.status
-        ? action.messages.map((message) => ({
-            ...message,
-            status: action.status,
-            ...(action.reason !== undefined ? { reason: action.reason } : {}),
-            ...(action.holdStandalone !== undefined
-              ? { holdStandalone: action.holdStandalone }
-              : {}),
-          }))
-        : action.messages;
+    case "mirror": {
       return {
-        // At the front: these were typed before anything that has parked while the failed run was
-        // out, and the order somebody typed in is the order the Bot has to read.
-        queue: [...restored, ...queue],
-        run: null,
-        droppedAttachments: [],
-        restoreIfRunFails: [],
-      };
-    }
-
-    case "hold": {
-      if (!queue.some((message) => !isHeld(message))) {
-        return {
-          queue,
-          run: null,
-          droppedAttachments: [],
-          restoreIfRunFails: [],
-        };
-      }
-      return {
-        queue: queue.map((message) =>
-          isHeld(message)
-            ? message
-            : {
-                ...message,
-                status: action.status,
-                reason: action.reason,
-                holdStandalone: action.holdStandalone,
-              },
-        ),
-        run: null,
-        droppedAttachments: [],
-        restoreIfRunFails: [],
-      };
-    }
-
-    case "hydrate": {
-      if (action.messages.length === 0) {
-        return {
-          queue,
-          run: null,
-          droppedAttachments: [],
-          restoreIfRunFails: [],
-        };
-      }
-      const seen = new Set(queue.map((message) => message.id));
-      const added = action.messages.filter((message) => !seen.has(message.id));
-      if (added.length === 0) {
-        return {
-          queue,
-          run: null,
-          droppedAttachments: [],
-          restoreIfRunFails: [],
-        };
-      }
-      return {
-        queue: [...added, ...queue],
+        queue: [
+          ...action.kept,
+          ...queue.filter(
+            (message) => !isHeldMessage(message) && action.here.has(message.id),
+          ),
+        ],
         run: null,
         droppedAttachments: [],
         restoreIfRunFails: [],
@@ -343,7 +254,7 @@ export function reduceQueue(
     }
 
     case "settle": {
-      const ready = queue.filter((message) => !isHeld(message));
+      const ready = queue.filter((message) => !isHeldMessage(message));
       if (ready.length === 0) {
         return {
           queue,
@@ -352,30 +263,13 @@ export function reduceQueue(
           restoreIfRunFails: [],
         };
       }
-      const kept = queue.filter(isHeld);
+      const kept = queue.filter(isHeldMessage);
       const joined = joinQueued(ready, null);
       return {
         queue: kept,
         run: joined.draft,
         droppedAttachments: joined.dropped,
         restoreIfRunFails: carrying(ready, joined.draft.attachments),
-      };
-    }
-
-    case "take": {
-      if (!queue.some((message) => message.id === action.id)) {
-        return {
-          queue,
-          run: null,
-          droppedAttachments: [],
-          restoreIfRunFails: [],
-        };
-      }
-      return {
-        queue: queue.filter((message) => message.id !== action.id),
-        run: null,
-        droppedAttachments: [],
-        restoreIfRunFails: [],
       };
     }
 

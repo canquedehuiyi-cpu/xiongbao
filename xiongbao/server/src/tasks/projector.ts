@@ -9,6 +9,7 @@ import { taskArchives } from "../db/schema/task-archives";
 import { stepCalledOff, stepParked } from "../pipeline/parked";
 import type { QuotaService } from "../quota/limits";
 import { actedNearCard } from "../tenant/acted-nearby";
+import { cardsActedNear } from "../tenant/acted-steps";
 import { runAsTenant } from "../tenant/context";
 import { cardSays, giveBackQuota, onCard } from "../tenant/void-records";
 import {
@@ -676,6 +677,21 @@ export function createTaskProjector(
           crewStep && input.crewStep?.undone && !input.stopped
             ? sql`when ${stepParked(crewStep)} then ${tasks.status}`
             : sql``;
+        // What nobody was asked about is only known by the steps. One that nobody can look up may be done.
+        const acted =
+          input.voided === "begun" &&
+          !input.voidedReason &&
+          (await cardsActedNear(
+            database,
+            input.tenantId,
+            and(runOf(input.runRef), eq(tasks.tracked, false)),
+          ).then(
+            (cards) => cards.length > 0,
+            (error: unknown) => {
+              console.error("steps of an ended turn unreadable", error);
+              return true;
+            },
+          ));
         await database
           .update(tasks)
           .set({
@@ -689,7 +705,7 @@ export function createTaskProjector(
                     ? onCard(input.voidedReason)
                     : sql`case when ${cardSays(Object.values(VOIDED_ACTION_REASONS))}
                       then ${tasks.lastError}
-                      ${input.voided === "begun" ? sql`when ${actedNearCard} then ${onCard(VOIDED_ACTION_REASONS.maybe)}` : sql``}
+                      ${input.voided === "begun" ? sql`when ${acted ? sql`true` : actedNearCard} then ${onCard(VOIDED_ACTION_REASONS.maybe)}` : sql``}
                       else ${onCard(VOIDED_REASON)} end`,
                 }
               : input.failed || input.stopped

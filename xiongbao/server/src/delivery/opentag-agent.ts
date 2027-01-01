@@ -37,7 +37,7 @@ import {
   runAsTenant,
   TenantContextError,
 } from "../tenant/context";
-import { isVoided, VOIDED_REASON } from "../tenant/voided";
+import { isVoided, VOIDED_STEP } from "../tenant/voided";
 import { forEveryone } from "../xiongbao-account/sign-in";
 import {
   agUiStream,
@@ -729,7 +729,7 @@ async function decideAsBinding(
   if (record.status !== "pending")
     return {
       text: isVoided(record)
-        ? VOIDED_REASON
+        ? VOIDED_STEP
         : `这个审批已经决定过了。可以在${shortName()}里查看结果。`,
     };
   // An older card may still offer "Always allow" on a check-in task's approval: that is once.

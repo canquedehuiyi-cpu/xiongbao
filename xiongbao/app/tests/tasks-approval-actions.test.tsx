@@ -18,8 +18,9 @@ import {
 } from "@/components/tasks/approval-actions";
 import { agentKeys } from "@/lib/agents/queries";
 import { Route as TasksRoute } from "@/routes/_authed/_app/tasks";
-import { settleReactWork } from "./settle-react-work";
+import { networkOf } from "./network";
 import { editRoute } from "./route-sandbox";
+import { settleReactWork } from "./settle-react-work";
 
 /**
  * Spec A8: approving or rejecting inside the board moves the task without a reload -- 批准 → 进行中,
@@ -500,6 +501,27 @@ test("a refused decision puts every card back, says why, and still refreshes the
   // The buttons are back, because the question is still open on the server.
   expect(buttonIn(view, "parent", "批准")).toBeDefined();
   view.unmount();
+});
+
+test("批准 with no network puts the card back at once and says so, and nothing is sent once there is one", async () => {
+  const server = installServer();
+  const network = networkOf(globalThis.fetch);
+  globalThis.fetch = network.fetch;
+  try {
+    const view = draw();
+    await ready(view, server.requests);
+    await network.goes();
+    fireEvent.click(buttonIn(view, "parent", "批准") as HTMLElement);
+    await view.findAllByText(/审批或回答结果未确认，请刷新任务后核对/);
+    expect(badge(view, "parent")?.getAttribute("data-status")).toBe(
+      "needs_action",
+    );
+    await network.isBack();
+    expect(network.posts).toEqual([]);
+    view.unmount();
+  } finally {
+    await network.restore();
+  }
 });
 
 test("a refusal puts back only its own cards, not another approval's decision still in flight", async () => {
