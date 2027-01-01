@@ -430,20 +430,7 @@ export function createHandoffRunner(options: {
     queue.offer({
       kind: HANDOFF_KIND,
       key: relayKey(key),
-      payload: {
-        fromBotId: work.toBotId,
-        toBotId: work.fromBotId,
-        actorId: work.actorId,
-        threadId: work.threadId,
-        runId: work.runId,
-        depth: work.depth,
-        ...(work.initiator ? { initiator: work.initiator } : {}),
-        ...(work.toName ? { fromName: work.toName } : {}),
-        ...(work.fromName ? { toName: work.fromName } : {}),
-        answerIn: work.threadId,
-        answer: clip(answer),
-        task: `You asked ${work.toName ?? work.toBotId} to help with this: ${work.task}\n\nIt answered:\n\n${clip(answer)}\n\nGive the person the outcome. Keep what matters, drop the pleasantries, and say it came from ${work.toName ?? work.toBotId}.`,
-      } as unknown as Record<string, unknown>,
+      payload: answerGoingHome(work, answer),
     });
 
   /*
@@ -1001,6 +988,25 @@ function clip(answer: string): string {
   if (answer.length <= RELAY_ANSWER_LIMIT) return answer;
   return `${cutAtCodeUnits(answer, RELAY_ANSWER_LIMIT)}\n\n[…the answer was cut here for length]`;
 }
+
+/** What is queued to carry a hop's answer back to where it was asked. */
+export const answerGoingHome = (
+  work: HandoffWork,
+  answer: string,
+): Record<string, unknown> => ({
+  fromBotId: work.toBotId,
+  toBotId: work.fromBotId,
+  actorId: work.actorId,
+  threadId: work.threadId,
+  runId: work.runId,
+  depth: work.depth,
+  ...(work.initiator ? { initiator: work.initiator } : {}),
+  ...(work.toName ? { fromName: work.toName } : {}),
+  ...(work.fromName ? { toName: work.fromName } : {}),
+  answerIn: work.threadId,
+  answer: clip(answer),
+  task: `You asked ${work.toName ?? work.toBotId} to help with this: ${work.task}\n\nIt answered:\n\n${clip(answer)}\n\nGive the person the outcome. Keep what matters, drop the pleasantries, and say it came from ${work.toName ?? work.toBotId}.`,
+});
 
 /**
  * The same failure, in words that can be said out loud.

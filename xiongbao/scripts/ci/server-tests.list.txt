@@ -277,6 +277,7 @@ tests/check-in-offer.test.ts
 tests/closure-voids-work.integration.test.ts
 tests/codex-parity-prompt.test.ts
 tests/coding-tools.test.ts
+tests/colleague-approved-step.integration.test.ts
 tests/combo-address-race.integration.test.ts
 tests/combo-approvals.integration.test.ts
 tests/combo-closure-voids.integration.test.ts
