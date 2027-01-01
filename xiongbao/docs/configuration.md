@@ -146,7 +146,8 @@ and still open wherever they are pasted. They keep working until you finish the 
 | `AGENT_TOOL_TOKEN`   | unset; `start.sh` generates one    | The secret a framework Bot presents when it calls a granted tool back through this server. |
 | `APP_DIST_DIR`       | unset                              | Where the built app is, when this process serves it. Set inside the container image; unset in development, where Vite serves the app. |
 | `AUDIT_RETENTION_DAYS` | unset                            | Whole number of days to keep audit rows; older ones are removed. Unset keeps the trail forever. |
-| `WORKER_SHARED_SECRET` | unset; `start.sh` uses a fixed local default; the Helm chart generates one | The secret the routines worker presents to fire a due routine. Without it the server refuses every handoff, whether or not a worker exists to send one. |
+| `XIONGBAO_ROUTINE_SWEEP` | `on`; the Helm chart sets `off`    | Whether the server looks for due routines itself, every thirty seconds. `off` only where something else fires them, as the chart's CronJob does; any other value stops the server starting. See [routines.md](routines.md#what-fires-them). |
+| `WORKER_SHARED_SECRET` | unset; `start.sh` uses a fixed local default; the Helm chart generates one | The secret presented by something outside the server that fires a due routine. Without it the server refuses every handoff; the routines it fires itself need none. |
 | `XIONGBAO_GENERATIVE_UI` | unset (capability on)               | Set `false` or `0` to stop Bots from answering with generated interfaces. |
 | `XIONGBAO_SELF_HOST_BANNER` | unset (banner off)              | Set `true` to show the support bar. It also needs the tenant `support_url` in brand.yaml, and each person can close it for themselves. |
 | `XIONGBAO_ACCESSIBILITY_DISABLED` | unset | `true` or `1` stops naming XiongBao Work on the analytics the runtime already sends. |
@@ -205,8 +206,9 @@ Bot containers on a run that mints one.
 **`WORKER_SHARED_SECRET`** is the same shape of secret for a different pair: it is what the routines
 worker presents to `/internal/routines/run` to prove a routine's dispatch actually came from it. The
 API server refuses a handoff without one configured, and the worker refuses to start without one at
-all. See [routines.md](routines.md) for what a deployment with no worker at all looks like — the
-Routines page says so when nothing has swept.
+all. Only a deployment where something outside the server fires routines needs it, the chart's CronJob
+above all: a server left to fire its own hands itself nothing. See
+[routines.md](routines.md#what-fires-them).
 
 Unlike `AGENT_TOOL_TOKEN`, `start.sh` does not generate and persist this one. It supplies a fixed
 local default, `xiongbao-dev-worker-secret`, the same value every clone of this repository gets. That
@@ -217,9 +219,9 @@ re-reads the routine, the owner and the channel from its own tables rather than 
 else the caller says, so a well-known value from a public repository gates nothing sensitive here.
 `AGENT_TOOL_TOKEN` is generated fresh and written to `.env` precisely because it is not that: it is
 copied into every Bot container, and a framework Bot holding it may be running on a machine of its
-own, so a fixed default there would be no boundary at all. Production deployments must set a real
-`WORKER_SHARED_SECRET`; the Helm chart generates one and gives it to both the server and its routines
-CronJob, unless one is supplied (see
+own, so a fixed default there would be no boundary at all. A production deployment that sets
+`WORKER_SHARED_SECRET` must set a real one; the Helm chart generates one and gives it to both the
+server and its routines CronJob, unless one is supplied (see
 [the chart's routines sweep](../charts/xiongbao/README.md#the-routines-sweep)).
 
 **`SERVER_INTERNAL_URL`** is read by the worker, not by the API server, so it is not in the table

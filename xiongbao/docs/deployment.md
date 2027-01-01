@@ -27,6 +27,12 @@ those digests rather than a moving tag is what [releasing.md](releasing.md) reco
 the container and is deliberately not published: it holds real logins and its only caller is the
 process beside it.
 
+**What fires routines.** The API looks for due routines every thirty seconds and runs them, with the
+database inside the container or outside it. There is no second service to start, no cron to set up and
+no secret to share, for one container or for several on one database: however many of them notice a
+firing, it runs once. Nothing looks while no container is running, so a platform that stops an idle one
+stops its routines with it. See [routines.md](routines.md#what-fires-them).
+
 **PostgreSQL, if you ask for it.** `EMBEDDED_POSTGRES=on` starts one inside the container, creates
 the database the first time, and runs the migrations on every start. It
 listens on loopback only and is never published, so there is no password to manage.
@@ -55,31 +61,15 @@ Bots still keep their own browser profile and folder there, but a shared compute
 shared session between Bots, which is fine for a deployment where one team trusts its own Bots and
 is not fine as a boundary between tenants.
 
-**The routines schedule.** Nothing in this image is scheduled to fire a routine — there is no
-worker service beside the API, and `worker/` (the looping local variant) is not in the image. The
-sweep itself is: `bun scripts/fire-routines.ts` from `/app/server`, one pass then exit, which is what
-the Helm chart's CronJob runs from this same image. So a one-container deployment needs something
-outside the container to run it on a schedule — an external cron, a platform scheduled job, or a
-second container of this image started with `--entrypoint sh` (without it the command arrives as a
-`CMD`, and this image's entrypoint boots a whole second server before it runs one; see
-[Migrations](#migrations)) — with `SERVER_INTERNAL_URL` and
-`WORKER_SHARED_SECRET` set **on top of this server's whole environment**, not instead of it. That
-sweep builds the same configuration the API server does before it looks for a due routine, so it
-refuses to start without the encryption key and an identity provider,
-exactly as the server does: give it the same env file and add those two. Until something does, a
-routine is stored, its next run time is computed, the Routines page shows it, and it never fires.
-See [routines.md](routines.md).
-
-**The staged-attachment sweep.** Same shape as the routines schedule, with a consequence worth
+**The staged-attachment sweep.** Nothing in this image is scheduled to run it, with a consequence worth
 stating on its own: a file dropped into the composer is stored before it is sent, and nothing in
 this image reclaims the ones that never were. The sweep is `bun scripts/cull-staged-attachments.ts`
 from `/app/server`, one pass then exit, which the Helm chart runs hourly and which deletes unsent
 attachments older than 24 hours — the window is the script's one positional argument, so
 `bun scripts/cull-staged-attachments.ts 72` keeps them for three days, and a fraction is a fraction
 of an hour. It needs only `DATABASE_URL` — no encryption key, no identity provider, nothing else
-this image is configured with — so unlike the routines sweep above, an external cron can run it
-with one variable set. A second container of this image still needs `--entrypoint sh`, for the
-reason under [Migrations](#migrations).
+this image is configured with — so an external cron can run it with one variable set. A second
+container of this image still needs `--entrypoint sh`, for the reason under [Migrations](#migrations).
 
 Until something does, abandoned uploads accumulate in `attachments` up to a ceiling that is one
 person's: **32 unsent files each**, counted across every channel and every composer session at once

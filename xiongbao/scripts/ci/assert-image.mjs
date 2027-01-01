@@ -46,6 +46,7 @@ for (const path of [
 for (const path of ["/api", "/api/missing-delivery-route"]) {
   check((await fetch(`${origin}${path}`)).status === 404, `${path} stays 404`);
 }
+const routine = await scheduleRoutine();
 const response = await fetch(origin);
 check(response.status === 200, "HTML 200");
 const html = await response.text();
@@ -69,4 +70,78 @@ if (entry) {
     "main JS excludes the old self-host banner (C owns visible strings)",
   );
 }
+if (routine) await firesByItself(routine);
 process.exitCode = failures ? 1 : 0;
+
+async function call(path, method = "GET", body) {
+  const answer = await fetch(`${origin}${path}`, {
+    method,
+    headers: { origin, "content-type": "application/json" },
+    ...(body ? { body: JSON.stringify(body) } : {}),
+  });
+  const text = await answer.text();
+  let json = null;
+  try {
+    json = JSON.parse(text);
+  } catch {}
+  return { status: answer.status, json, text: text.slice(0, 200) };
+}
+
+/** A routine due at the next whole minute, set the way the page sets one. */
+async function scheduleRoutine() {
+  const agentId = "general-assistant";
+  const channel = await call("/api/channels", "POST", {
+    agentIds: [agentId],
+    title: "image check",
+  });
+  // Five seconds clear of the minute, so the minute named here is still ahead when the server reads it.
+  const due = new Date(Math.ceil((Date.now() + 5_000) / 60_000) * 60_000);
+  const made = await call("/api/routines", "POST", {
+    agentId,
+    channelId: channel.json?.channel?.id,
+    instruction: "image check",
+    cron: `${due.getUTCMinutes()} ${due.getUTCHours()} * * *`,
+    timezone: "UTC",
+  });
+  const ok = made.status === 201;
+  check(
+    ok,
+    ok
+      ? "a routine is scheduled"
+      : `a routine is scheduled (channel ${channel.status}: ${channel.text}; routine ${made.status}: ${made.text})`,
+  );
+  return ok ? made.json.routine : null;
+}
+
+/**
+ * The image runs it when it is due, with nothing outside the container to start it. No model is connected
+ * here, so the run is usually recorded as skipped for that reason: what counts is that it was begun, on
+ * schedule and once. `account-rehearsal.ts` runs them to the end against a fake model.
+ */
+async function firesByItself({ id, nextRunAt }) {
+  // It looks every half minute; the rest is for the run itself.
+  const deadline = Date.parse(nextRunAt) + 90_000;
+  let runs = [];
+  while (Date.now() < deadline) {
+    runs = (await call(`/api/routines/${id}/runs`)).json?.runs ?? [];
+    if (runs.length && runs[0].status !== "running") break;
+    await new Promise((resolve) => setTimeout(resolve, 1_000));
+  }
+  const { json } = await call("/api/routines");
+  const ok = runs.length === 1 && runs[0].source === "schedule";
+  const said = runs.map(({ source, status, error }) => ({
+    source,
+    status,
+    error,
+  }));
+  check(
+    ok,
+    `the image ran the routine due at ${nextRunAt} by itself, once (${JSON.stringify(said)})`,
+  );
+  check(
+    json?.sweep?.working === true,
+    `the page is told routines are being run (${JSON.stringify(json?.sweep)})`,
+  );
+  // A person's own install keeps nothing of this check's schedule.
+  await call(`/api/routines/${id}`, "DELETE");
+}
