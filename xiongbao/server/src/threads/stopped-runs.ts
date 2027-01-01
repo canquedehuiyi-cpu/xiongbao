@@ -350,20 +350,40 @@ export const carryOnsInTime = (held?: Held): string[] =>
   [...carrying.keys()].filter((waitId) => carryOnInTime(waitId, held));
 
 /** 领活的那一处记结果的时候，它的那一轮：流已经关了，{@link endingInTime} 还要认得它。 */
-type Recording = { forget?: () => void; over?: true };
+type Recording = { forget?: () => void; over?: true; left: number };
 const beingRecorded = new AsyncLocalStorage<Recording>();
+
+/** 还有一处没记好。答的那个函数叫一次：最后一处也记好了，才忘掉那一轮。 */
+function oneMore(held: Recording): () => void {
+  held.left += 1;
+  let called = false;
+  return () => {
+    if (called) return;
+    called = true;
+    held.left -= 1;
+    if (held.left > 0) return;
+    held.over = true;
+    held.forget?.();
+  };
+}
 
 /** 领来的一件活，从起那一轮到结果都记好（包括领来的那一行收掉）为止：`during` 里起那一轮，都记好了叫 `recorded`。 */
 export function recording() {
-  const held: Recording = {};
+  const held: Recording = { left: 0 };
   return {
     during: <T>(work: () => Promise<T>): Promise<T> =>
       beingRecorded.run(held, work),
-    recorded: () => {
-      held.over = true;
-      held.forget?.();
-    },
+    recorded: oneMore(held),
   };
+}
+
+/**
+ * 领来的那一行先收掉，活还在做：外部员工做得比转交等得久（`agents/handoff-delivery.ts`）。那一轮要一直认得，不然后来
+ * 停它、到时了都记不上，没做完的会当成做完。结果也带回去了，叫答的那个函数。不在领来的活里的，什么也不用等。
+ */
+export function recordsLater(): () => void {
+  const held = beingRecorded.getStore();
+  return held && !held.over ? oneMore(held) : () => {};
 }
 
 /** 同上，`work` 从起那一轮做到都记好。 */

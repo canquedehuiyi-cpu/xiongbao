@@ -1192,8 +1192,13 @@ export async function startHandoffDelivery(deps: {
             threadId: input.threadId,
             actorId: input.actorId,
             agentId: input.answeredBy ?? input.agentId,
-            // Every member reads it there: whose account it stopped with is not theirs to learn.
-            text: forEveryone(input.text),
+            // Every member reads it there: whose account it stopped with is not theirs to learn. Only where
+            // these are this server's own words (`fixed`), or may hold some (`handoff-home.ts`): what an
+            // employee answered itself stays as it is.
+            text:
+              input.fixed || input.answerId
+                ? forEveryone(input.text)
+                : input.text,
             answerId: input.answerId,
             ...(input.fixed ? { fixed: input.fixed } : {}),
           });

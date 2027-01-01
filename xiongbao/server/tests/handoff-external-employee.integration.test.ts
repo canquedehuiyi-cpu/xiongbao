@@ -2716,10 +2716,11 @@ for (const how of ["there", "away", "restarted"] as const)
     expect(await here.reads()).toEqual([STILL]);
     await letsBackIn(here.id);
     if (how !== "there") await here.computer.isBack("running");
-    await settle(300);
+    await until(async () => (await here.reads()).length > 1);
+    // Nobody who looks for what is still owed says it again.
     await here.wasAWhileAgo();
     await bringsOwed();
-    await until(async () => (await here.reads()).length > 1);
+    await settle(300);
     await allSaid(here);
     expect(await here.reads()).toEqual([STILL, VOID]);
     expect(await here.cards()).toEqual(["failed"]);

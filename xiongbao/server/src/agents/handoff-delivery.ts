@@ -29,7 +29,12 @@ import type { QuotaService } from "../quota/limits";
 import type { TaskProjector } from "../tasks/projector";
 import { workGoesOn } from "../threads/making-way";
 import { markModelFree } from "../threads/model-free";
-import { doneBeforeStop, onlyStopped, saidAll } from "../threads/stopped-runs";
+import {
+  doneBeforeStop,
+  onlyStopped,
+  recordsLater,
+  saidAll,
+} from "../threads/stopped-runs";
 import { suppressRunnerCard } from "../threads/unattended-card";
 import { couldNotFinish } from "./acp/left-work";
 import { RUN_ASSERTION_PROP } from "./callback-token";
@@ -802,6 +807,8 @@ export function createHandoffDelivery(options: {
         ? null
         : ((await externalEmployee?.(work.toBotId)) ?? null);
       const hop: HopTurn = { deadlineMs: name ? null : deadlineMs };
+      // The hop's row is over before such work is, and what becomes of the work is written down after that.
+      const broughtHome = name ? recordsLater() : undefined;
       const ended = inFull.deliver(input, hop);
       if (!name) return ended;
       /** What to say of work that went wrong: as far as it got, and why. */
@@ -821,6 +828,7 @@ export function createHandoffDelivery(options: {
         }),
       ]).finally(() => clearTimeout(waited));
       if (inTime) {
+        broughtHome?.();
         if ("error" in inTime) return { ...inTime, external: true };
         if (hop.queued) return { ...inTime, external: true, waiting: true };
         if (workGoesOn(hop.runId ?? "")) return atIt(name);
@@ -848,7 +856,8 @@ export function createHandoffDelivery(options: {
             "Could not bring home the answer of work that outlasted its hop.",
             error,
           ),
-        );
+        )
+        .finally(broughtHome);
       return atIt(name);
     },
   };

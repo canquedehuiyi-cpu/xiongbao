@@ -624,14 +624,14 @@ describe("没人在场的几种：停用时写作废，暂停时还写暂停", (
   type Item = ReturnType<typeof item>;
   /** 只有这一件的队列，记下它怎么了结的。 */
   const holding = (only: Item) => {
-    const finished: (string | undefined)[] = [];
+    const finished: (string | null | undefined)[] = [];
     return {
       finished,
       queue: {
         ...queue,
         claim: async () => (finished.length ? [] : [only]),
         renew: async () => true,
-        finish: async ({ reason }: { reason?: string }) => {
+        finish: async ({ reason }: { reason?: string | null }) => {
           finished.push(reason);
           return true;
         },
