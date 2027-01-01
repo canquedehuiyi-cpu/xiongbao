@@ -94,6 +94,7 @@ import {
   type DeliverableRef,
 } from "../src/tasks/projector";
 import { asPlatform, runAsTenant } from "../src/tenant/context";
+import { createLocalThreadPlatform } from "../src/threads/local-platform";
 import { NeverBeganError, oneAtATime } from "../src/threads/one-at-a-time";
 import {
   PostgresAgentRunner,
@@ -448,8 +449,11 @@ async function start(
       }),
       getThreadMessages: async (of: { threadId: string }) => {
         if (!talks) return { messages: [] };
-        await runner.hydrate();
-        return { messages: runner.getThreadMessages(of.threadId) };
+        // As the server reads them: a turn that goes on is told of the steps by name.
+        return createLocalThreadPlatform(runner).getThreadMessages({
+          ...of,
+          userId: id,
+        });
       },
       ɵacquireThreadLock: async (lock: object) => ({ ...lock, joinToken: "t" }),
       ɵrenewThreadLock: async () => ({ ttlSeconds: 20 }),
