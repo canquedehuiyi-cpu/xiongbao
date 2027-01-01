@@ -17,10 +17,10 @@ import {
   defer,
   finalize,
   from,
-  fromEvent,
   map,
   type Observable,
   of,
+  Subject,
   switchMap,
   takeUntil,
 } from "rxjs";
@@ -667,7 +667,12 @@ export class RunBuiltAgent extends AbstractAgent {
    * Stop must reach the pending build as well as the eventual model. Keep both in one per-run
    * record so a late build or teardown cannot replace the next run's cancellation target.
    */
-  private active?: { controller: AbortController; inner?: AbstractAgent };
+  private active?: {
+    controller: AbortController;
+    inner?: AbstractAgent;
+    /** Ends the stream, once the agent inside it has been stopped. */
+    cut: Subject<void>;
+  };
   /** The same Bot with nothing narrowed, kept to answer questions that are not about one run. */
   private whole: AbstractAgent;
   private build: (
@@ -692,6 +697,7 @@ export class RunBuiltAgent extends AbstractAgent {
     return defer(() => {
       const active: NonNullable<RunBuiltAgent["active"]> = {
         controller: new AbortController(),
+        cut: new Subject(),
       };
       this.active = active;
       const { signal } = active.controller;
@@ -702,7 +708,7 @@ export class RunBuiltAgent extends AbstractAgent {
           return agent.run(input);
         }),
         // Settle Stop even if a collaborator ignores the signal or rejects after cancellation.
-        takeUntil(fromEvent(signal, "abort")),
+        takeUntil(active.cut),
         finalize(() => {
           if (this.active === active) this.active = undefined;
           active.controller.abort(PLAN_RUN_COMPLETED);
@@ -742,8 +748,14 @@ export class RunBuiltAgent extends AbstractAgent {
 
   abortRun(): void {
     const active = this.active;
+    // 先记上是被停下的，不是做完的（`PLAN_RUN_COMPLETED`）。
     active?.controller.abort();
-    active?.inner?.abortRun();
+    try {
+      // 流还开着时叫里面停：等本人时做完的几步由它这一刻说出来（`native-approval.ts` 的 `abort`）。
+      active?.inner?.abortRun();
+    } finally {
+      active?.cut.next();
+    }
     super.abortRun();
   }
 }

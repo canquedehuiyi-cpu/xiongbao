@@ -15,6 +15,7 @@ import {
   SEGMENT_LIMIT_MESSAGE,
 } from "@xiongbao/toolkit/headless-tools";
 import { TURN_LIMITS } from "@xiongbao/toolkit/limits";
+import { stoppedWith } from "@xiongbao/toolkit/native-approval";
 import { Observable, type Subscription } from "rxjs";
 import {
   COMPUTER_TOOLS_PROP,
@@ -251,13 +252,14 @@ export function createChatServerTools(options: {
         if (ended) return;
         // It ends like one that answered; whoever records the work is not to take it for done.
         stoppedOnItsOwn(input.runId);
-        inner?.unsubscribe();
+        // 一步在等本人、旁边还在做时到了时间：旁边做完的照样算数。
+        const known = stoppedWith(() => inner?.unsubscribe());
         const run = { threadId: input.threadId, runId: input.runId };
         if (!seen.started)
           emit({ type: EventType.RUN_STARTED, ...run } as BaseEvent);
         for (const event of why === "time"
-          ? seen.closing(CUT_OFF_BY_TIME, CUT_OFF_BEFORE_START)
-          : seen.closing(NOT_RUN_SEGMENTS))
+          ? seen.closing(CUT_OFF_BY_TIME, CUT_OFF_BEFORE_START, known)
+          : seen.closing(NOT_RUN_SEGMENTS, NOT_RUN_SEGMENTS, known))
           emit(event);
         const messageId = crypto.randomUUID();
         for (const event of [
@@ -284,20 +286,23 @@ export function createChatServerTools(options: {
       /**
        * A Stop: what runs is torn down, its calls answered, and the runner closes the run as stopped. The
        * agent is stopped while its stream is still held: one let go of first takes the stop for nobody's
-       * (an external employee's turn went on on its computer). What it says to that is not the turn's.
+       * (an external employee's turn went on on its computer). What it says to that is not the turn's, but
+       * for what it says of the steps done while the turn waited for the person (`stoppedWith`).
        */
       const stop = (abort: () => void) => {
         if (ended) return abort();
         ended = true;
         if (clock) clearTimeout(clock);
         stops.delete(input.runId);
+        let known: ReadonlyMap<string, string> | undefined;
         try {
-          abort();
+          known = stoppedWith(abort);
         } finally {
           inner?.unsubscribe();
           for (const event of seen.closing(
             CUT_OFF_BY_STOP,
             CUT_OFF_BEFORE_START,
+            known,
           ))
             emit(event);
           subscriber.complete();

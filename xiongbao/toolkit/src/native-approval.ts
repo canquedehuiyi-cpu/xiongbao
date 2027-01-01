@@ -9,7 +9,10 @@ import {
   type RunAgentInput,
   structuredClone_,
 } from "@ag-ui/client";
-import { OUTCOME_UNKNOWN } from "@xiongbao/shared/approval-outcomes";
+import {
+  NO_ANSWER_YET,
+  OUTCOME_UNKNOWN,
+} from "@xiongbao/shared/approval-outcomes";
 import { Observable, Subject, type Subscription, tap } from "rxjs";
 import { withApprovalContext } from "./continuation";
 import {
@@ -33,6 +36,8 @@ type NativeRun = {
    * 以后流就断了，由 `suspend` 放进对话；等的时候被停止，由 `abort` 放。
    */
   results: Map<string, () => string>;
+  /** 正等着本人决定的那几步。 */
+  asking: Set<string>;
   abort(): void;
   /**
    * Settles once this middleware has reached the call's TOOL_CALL_END, with the conversation as of
@@ -42,6 +47,26 @@ type NativeRun = {
   suspend(error: HeadlessToolSuspension): Promise<void>;
 };
 const nativeRuns = new AsyncLocalStorage<NativeRun>();
+
+/** 正在叫停的那一方要的一份。见 {@link stoppedWith}。 */
+let copy: Map<string, string> | undefined;
+
+/**
+ * 叫员工停（或者直接断开它的流），当场拿回它替各步说的话（工具调用 id → 内容）：做完的是它的结果，还在做的是「结果
+ * 不明」，等本人决定的是「还没有结果」。只有停在等本人那一刻才有，别的时候结果都已经在流里。停下的那一方马上就要收尾，
+ * 等不到事件流：流外面的几层中间件要晚一拍才转过来，断开以后更不会再来。
+ */
+export function stoppedWith(stop: () => void): ReadonlyMap<string, string> {
+  const outer = copy;
+  const said = new Map<string, string>();
+  copy = said;
+  try {
+    stop();
+  } finally {
+    copy = outer;
+  }
+  return said;
+}
 
 /**
  * The run a built-in Bot's tools belong to, held by the agent that runs them.
@@ -149,8 +174,10 @@ export async function executeNativeApprovalTool<T>(
         return output;
       },
       (error) => {
-        if (error instanceof HeadlessToolSuspension)
+        if (error instanceof HeadlessToolSuspension) {
           run.results.delete(toolCallId);
+          run.asking.add(toolCallId);
+        }
         // 停下时流一断，旁边还在做的步骤也收到停止信号。之后才报的错可能就是被它打断的，做没做成说不准。
         else if (run.waiting) halfWay();
         else {
@@ -278,20 +305,25 @@ class NativeApprovalMiddleware extends Middleware {
        * 一遍」，同一封邮件会发两次。
        */
       const sayResults = () => {
-        for (const [toolCallId, text] of run.results)
+        for (const id of run.asking) copy?.set(id, NO_ANSWER_YET);
+        for (const [toolCallId, text] of run.results) {
+          const content = text();
+          copy?.set(toolCallId, content);
           subscriber.next({
             type: EventType.TOOL_CALL_RESULT,
             messageId: crypto.randomUUID(),
             toolCallId,
             role: "tool",
-            content: text(),
+            content,
           } as BaseEvent);
+        }
         run.results.clear();
       };
       const run: NativeRun = {
         input,
         pending: new Set(),
         results: new Map(),
+        asking: new Set(),
         abort: () => {
           if (run.waiting && !subscriber.closed) sayResults();
           subscriber.complete();
@@ -489,6 +521,8 @@ class NativeApprovalMiddleware extends Middleware {
         }),
       );
       return () => {
+        // 流被直接断开的（到了时间）：流里说不出去了，只给叫停的那一方。
+        if (run.waiting && copy) sayResults();
         subscription?.unsubscribe();
         reduction?.unsubscribe();
         for (const waiter of awaiting.values())
