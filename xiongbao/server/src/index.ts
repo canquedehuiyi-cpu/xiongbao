@@ -1166,6 +1166,7 @@ await startupLifecycle.run(async (startup) => {
   const deviceTakeovers = createDeviceTakeovers({
     stillWatching: (target, botId, userId) =>
       deviceScreens.watching(target, botId, userId),
+    isReachable: (target) => deviceChannel.isReachable(target),
     // In the device's own tenant: the handback happened on the owner's machine, to the owner's Bot.
     onReleasedOnDisconnect: ({ target, botId, userId }) =>
       void recordPersonAuditEvent(bootAuditStore, target.tenantId, {
