@@ -44,7 +44,7 @@ beforeAll(() => {
     async () => Response.json({ error: "not served" }, { status: 404 }),
     { preconnect: originalFetch.preconnect },
   );
-  // Undecided, so the notifications offer is on screen too, as it is on a first conversation.
+  // Leave permission undecided so the offer can return once the drawer closes.
   (globalThis as { Notification?: unknown }).Notification = {
     permission: "default",
     requestPermission: async () => "default",
@@ -120,15 +120,28 @@ test("while the Bot waits on an answer, nothing is drawn between its question an
   expect(drawer?.nextElementSibling).toBe(composer(view));
   // The starter tasks step aside while the question is out.
   expect(view.queryByRole("region", { name: "Starter tasks" })).toBeNull();
-  // The notifications offer is still made, above the question rather than over its edge.
+  // Never compete with a question that requires the user's answer.
+  expect(column(view).querySelector("[data-notify-prompt]")).toBeNull();
+  expect(view.getByRole("button", { name: "Send answer" })).toBeTruthy();
+
+  view.rerender(
+    <ConversationView
+      channelId="c-1"
+      messages={MESSAGES}
+      onSubmit={() => {}}
+      starterSuggestions={STARTER_TASKS}
+    />,
+  );
   const offer = column(view).querySelector("[data-notify-prompt]");
+  const starters = view.getByRole("region", { name: "Starter tasks" });
   expect(offer).not.toBeNull();
   expect(
-    offer && drawer
-      ? offer.compareDocumentPosition(drawer) & Node.DOCUMENT_POSITION_FOLLOWING
+    offer
+      ? offer.compareDocumentPosition(starters) &
+          Node.DOCUMENT_POSITION_FOLLOWING
       : 0,
   ).toBeTruthy();
-  expect(view.getByRole("button", { name: "Send answer" })).toBeTruthy();
+  expect(starters.nextElementSibling).toBe(composer(view));
 });
 
 /*

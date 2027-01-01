@@ -447,9 +447,9 @@ test("stopped, and answered something else since: the later answer goes on", asy
 test("a goal's question answered, and then stopped, or the goal paused: its run that waits is ended, not left asking for ever", async () => {
   for (const [way, why] of [
     ["stop", "你就按了停止"],
-    ["goalOff", "这个长期目标就暂停或删除了"],
-    ["goalOffAndOn", "这个长期目标就暂停或删除了"],
-    ["goalDone", "这个长期目标已经停下或结束了"],
+    ["goalOff", "这个长期目标就暂停或结束了"],
+    ["goalOffAndOn", "这个长期目标就暂停或结束了"],
+    ["goalDone", "这个长期目标就暂停或结束了"],
   ] as const) {
     said = [];
     const here = await world(`goal-${way.toLowerCase()}`);

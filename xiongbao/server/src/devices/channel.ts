@@ -86,14 +86,13 @@ export type DeviceChannel = {
   letGo: (target: DispatchTarget) => Promise<void>;
   /**
    * Closes a connection that may not be used any more. `allowed` false: what the machine is doing is
-   * stopped first, unless it was only paired again (`leaving`); undefined: it could not be asked. Answers
-   * whether it closed it: not when another connection took its place. Never throws.
+   * stopped first, unless it was only paired again (`leaving`); undefined: it could not be asked. Never throws.
    */
   turnAway: (
     target: DispatchTarget,
     connectionId: string | undefined,
     allowed: false | undefined,
-  ) => Promise<boolean>;
+  ) => Promise<void>;
   validateConnections: () => Promise<void>;
   flush: (target: DispatchTarget) => Promise<number>;
   /**
@@ -253,9 +252,7 @@ export function createDeviceChannel(options?: {
       connectionId !== undefined &&
       byDevice.get(keyOf(target)) === connectionId;
     if (allowed === false && live()) await stopWork(target, connectionId);
-    if (!live()) return false;
-    self.revoke(target);
-    return true;
+    if (live()) self.revoke(target);
   };
 
   /**
@@ -489,7 +486,7 @@ export function createDeviceChannel(options?: {
 
     async validateConnections() {
       if (!options?.authorize) return;
-      const leaving: Promise<boolean>[] = [];
+      const leaving: Promise<void>[] = [];
       for (const [id, { target, credentialVersion }] of [...identities]) {
         const allowed = await authorized(target, credentialVersion);
         // Not waited for here: one that is slow to go does not keep the others in.

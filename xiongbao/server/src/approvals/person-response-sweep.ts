@@ -83,13 +83,6 @@ export function createPersonResponseTick(deps: {
     input: { id: string; text: string; kind: "reply" },
   ) => Promise<void>;
   board?: Pick<TaskProjector, "finished">;
-  /** Whether this person's account is disabled now (`accessLost`, tenant/access.ts). */
-  accessLost?: (ownerUserId: string) => Promise<boolean>;
-  /** The crew's run that asked was called off by its person since: their answer carries nothing on. */
-  calledOff?: (
-    tenantId: string,
-    initiator: AuditInitiator | undefined,
-  ) => Promise<boolean>;
   /** One line of a Bot in its own conversation. False: the conversation is mid-run, and it is said later. */
   say?: (line: {
     tenantId: string;
@@ -98,6 +91,13 @@ export function createPersonResponseTick(deps: {
     id: string;
     text: string;
   }) => Promise<unknown>;
+  /** Whether this person's account is disabled now (`accessLost`, tenant/access.ts). */
+  accessLost?: (ownerUserId: string) => Promise<boolean>;
+  /** The crew's run that asked was called off by its person since: their answer carries nothing on. */
+  calledOff?: (
+    tenantId: string,
+    initiator: AuditInitiator | undefined,
+  ) => Promise<boolean>;
   /** An answer its person's 熊宝 account was cut on goes back to them (`reopenStoppedAnswer`). */
   reopen?: (item: {
     key: string;
@@ -322,7 +322,8 @@ export function createPersonResponseTick(deps: {
             };
             if (await deps.calledOff?.(tenantId, payload.question.initiator)) {
               await leftUndone(tenantId, item, undefined);
-              return await finish();
+              await finish();
+              return;
             }
             const answerId = questionAnswerId(item.key, payload.question);
             if (await takenBack(tenantId, payload, answerId))

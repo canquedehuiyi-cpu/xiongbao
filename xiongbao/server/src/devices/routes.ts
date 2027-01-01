@@ -1,6 +1,7 @@
 import type { MiddlewareHandler } from "hono";
 import { Hono } from "hono";
 import { type AuditStore, recordAuditEvent } from "../audit";
+import { checkExpectedUser, EXPECTED_USER_HEADER } from "../auth/expected-user";
 import type { AppVariables } from "../auth/guards";
 import type { QuotaService } from "../quota/limits";
 import { QuotaExceeded } from "../quota/limits";
@@ -9,7 +10,7 @@ import type { DispatchTarget } from "./channel";
 import { DeviceOfflineError } from "./channel";
 import type { DeviceQueue } from "./queue";
 import { QUEUE_ATTENTION_THRESHOLD } from "./queue";
-import { AnotherAccount, type DeviceStore } from "./store";
+import { AnotherAccount, type DeviceStore, normalizePairCode } from "./store";
 
 type Ctx = { Variables: AppVariables };
 
@@ -99,13 +100,143 @@ export function createDeviceRoutes(
     return context.json({ devices: withBacklog });
   });
 
-  routes.post("/pair", requireUser, async (context) => {
-    const code = await store.mintPairCode(
-      context.var.actor.id,
-      context.var.actor.id,
+  /**
+   * Pairing endpoints check both the repository's canonical header (`x-xiongbao-expected-user-id`)
+   * and `x-expected-user-id`, failing closed against the authenticated session actor.
+   */
+  const pairExpectedUserHeaders = [
+    EXPECTED_USER_HEADER,
+    "x-expected-user-id",
+  ] as const;
+
+  const noStore: MiddlewareHandler<Ctx> = async (context, next) => {
+    context.header("Cache-Control", "no-store");
+    await next();
+  };
+
+  const guardPairExpectedUser: MiddlewareHandler<Ctx> = async (
+    context,
+    next,
+  ) => {
+    const refused = checkExpectedUser(context, pairExpectedUserHeaders);
+    if (refused) return refused;
+    await next();
+  };
+
+  routes.post(
+    "/pair",
+    noStore,
+    requireUser,
+    guardPairExpectedUser,
+    async (context) => {
+      const code = await store.mintPairCode(
+        context.var.actor.id,
+        context.var.actor.id,
+      );
+      return context.json({ code: code.code, expiresAt: code.expiresAt }, 201);
+    },
+  );
+
+  const parsePairCodeBody = async (context: {
+    req: { json: () => Promise<unknown> };
+  }): Promise<string | null> => {
+    const body: unknown = await context.req.json().catch(() => null);
+    if (
+      !body ||
+      typeof body !== "object" ||
+      Array.isArray(body) ||
+      !Object.hasOwn(body, "code")
+    )
+      return null;
+    return normalizePairCode((body as { code: unknown }).code);
+  };
+
+  routes.post(
+    "/pair/cancel",
+    noStore,
+    requireUser,
+    guardPairExpectedUser,
+    async (context) => {
+      const code = await parsePairCodeBody(context);
+      if (!code) return context.json({ error: "配对码格式不正确。" }, 400);
+      await store.cancelPairCode(
+        context.var.actor.id,
+        context.var.actor.id,
+        code,
+      );
+      return context.body(null, 204);
+    },
+  );
+
+  routes.post(
+    "/pair/status",
+    noStore,
+    requireUser,
+    guardPairExpectedUser,
+    async (context) => {
+      const code = await parsePairCodeBody(context);
+      if (!code) return context.json({ error: "配对码格式不正确。" }, 400);
+      const status = await store.pairCodeStatus(
+        context.var.actor.id,
+        context.var.actor.id,
+        code,
+      );
+      return context.json(status, 200);
+    },
+  );
+
+  routes.get(
+    "/pair/pending",
+    noStore,
+    requireUser,
+    guardPairExpectedUser,
+    async (context) => {
+      const pending = await store.pendingPairCodes(
+        context.var.actor.id,
+        context.var.actor.id,
+      );
+      return context.json(
+        {
+          count: pending.count,
+          latestExpiresAt: pending.latestExpiresAt
+            ? pending.latestExpiresAt.toISOString()
+            : null,
+        },
+        200,
+      );
+    },
+  );
+
+  const parseConfirmCancelAllBody = async (context: {
+    req: { json: () => Promise<unknown> };
+  }): Promise<boolean> => {
+    const body: unknown = await context.req.json().catch(() => null);
+    if (!body || typeof body !== "object" || Array.isArray(body)) return false;
+    const record = body as Record<string, unknown>;
+    const keys = Object.keys(record);
+    return (
+      keys.length === 1 &&
+      keys[0] === "confirmAll" &&
+      record.confirmAll === true
     );
-    return context.json({ code: code.code, expiresAt: code.expiresAt }, 201);
-  });
+  };
+
+  routes.post(
+    "/pair/cancel-pending",
+    noStore,
+    requireUser,
+    guardPairExpectedUser,
+    async (context) => {
+      if (!(await parseConfirmCancelAllBody(context))) {
+        return context.json({ error: "请确认取消全部未使用的待配对码。" }, 400);
+      }
+      const result = await store.cancelPendingPairCodes(
+        context.var.actor.id,
+        context.var.actor.id,
+      );
+      return context.json({ cancelled: result.cancelled }, 200);
+    },
+  );
 
   /* What the person pressed on a card that asks for a computer, for their other windows (`sayOnCard`). */
   routes.post("/cards", requireUser, async (context) => {

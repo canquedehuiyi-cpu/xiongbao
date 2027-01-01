@@ -220,6 +220,7 @@ tests/avatar-local-folder.test.ts
 tests/avatar-notebook-connector.integration.test.ts
 tests/avatar-sources.test.ts
 tests/baidu-netdisk-rest.test.ts
+tests/ban-closes-connections.integration.test.ts
 tests/ban-freezes-execution.test.ts
 tests/ban-sources.integration.test.ts
 tests/batch-grants-shared-use.integration.test.ts
@@ -533,9 +534,11 @@ tests/granted-tools-destructive.test.ts
 tests/group-ask-person.integration.test.ts
 tests/group-auto-delivery.integration.test.ts
 tests/group-bots-change.integration.test.ts
+tests/group-continue-waiting-retry.integration.test.ts
 tests/group-conversations.integration.test.ts
 tests/group-conversations.test.ts
 tests/group-delegation-freed.integration.test.ts
+tests/group-private-share-removal.integration.test.ts
 tests/guards.test.ts
 tests/ha-turn-snapshot-order.integration.test.ts
 tests/handoff-availability-prompt.test.ts
@@ -621,6 +624,7 @@ tests/memory-store.integration.test.ts
 tests/memory-unconfirmed.test.ts
 tests/memory.test.ts
 tests/merge-deliverables.test.ts
+tests/message-taken.integration.test.ts
 tests/migrate-teardown.test.ts
 tests/migration-baseline.test.ts
 tests/migration-journal.test.ts
@@ -967,6 +971,7 @@ tests/subscriptions-unique.integration.test.ts
 tests/support/database.test.ts
 tests/support/load-order.test.ts
 tests/support/source-scan.test.ts
+tests/taken-routes.test.ts
 tests/task-card-reclaim.test.ts
 tests/task-card-run-error.test.ts
 tests/task-deliverable.test.ts

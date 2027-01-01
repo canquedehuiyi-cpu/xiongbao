@@ -144,12 +144,84 @@ const rowClassName =
  * Settings' own column (description (7) of the parity brief): ~240px on the list surface, between
  * the rail/sidebar and the settings page. 「← 返回」 on top, then the seven topics.
  */
-export function SettingsNav() {
+export function SettingsNav({
+  compact = false,
+  backLink = false,
+}: {
+  compact?: boolean;
+  backLink?: boolean;
+} = {}) {
   const audience = useSettingsAudience();
   const toFix = useSetupToFix();
   const pathname = useRouterState({ select: (s) => s.location.pathname });
   const topics = settingsTopics(audience);
   const active = activeTopic(topics, pathname);
+  const links = topics.map((topic) => {
+    const isActive = active === topic.id;
+    return (
+      <Link
+        {...topic.linkOptions}
+        activeOptions={{ exact: true }}
+        activeProps={{}}
+        aria-current={isActive ? "page" : undefined}
+        className={rowClassName}
+        data-status={isActive ? "active" : undefined}
+        inactiveProps={{}}
+        key={topic.id}
+      >
+        <topic.icon />
+        {topic.title}
+        {topic.setupBadge && toFix > 0 ? (
+          <>
+            <span className="sr-only">，{toFix} 项待设置</span>
+            <span
+              aria-hidden="true"
+              className="ml-auto rounded-full bg-foreground/10 px-1.5 text-[11px] tabular-nums"
+            >
+              {toFix}
+            </span>
+          </>
+        ) : null}
+      </Link>
+    );
+  });
+  // The workbench phone header already has a back link. Classic skin opts in via `backLink`.
+  if (compact) {
+    return (
+      <nav
+        aria-label="设置导航"
+        className="max-h-[42svh] shrink-0 overflow-y-auto border-border border-b bg-card"
+      >
+        <div className="flex items-start justify-between gap-2">
+          <details className="min-w-0 flex-1" key={pathname}>
+            <summary className="cursor-pointer px-4 py-3 text-sm">
+              切换设置
+              <span className="ml-3 text-muted-foreground">
+                {topics.find((topic) => topic.id === active)?.title}
+              </span>
+              {toFix > 0 ? (
+                <span className="ml-2 text-xs">{toFix} 项待设置</span>
+              ) : null}
+            </summary>
+            <div className="grid grid-cols-1 gap-1 px-2 pb-2 min-[360px]:grid-cols-2">
+              {links}
+            </div>
+          </details>
+          {backLink ? (
+            <Link
+              activeOptions={{ exact: true }}
+              activeProps={{}}
+              className="mr-3 mt-2.5 flex shrink-0 items-center gap-1 rounded-md px-2 py-1 text-muted-foreground text-sm hover:text-foreground"
+              to="/"
+            >
+              <IconArrowLeft className="size-4" />
+              返回
+            </Link>
+          ) : null}
+        </div>
+      </nav>
+    );
+  }
   return (
     <nav
       aria-label="设置导航"
@@ -164,35 +236,7 @@ export function SettingsNav() {
         <IconArrowLeft />
         返回
       </Link>
-      {topics.map((topic) => {
-        const isActive = active === topic.id;
-        return (
-          <Link
-            {...topic.linkOptions}
-            activeOptions={{ exact: true }}
-            activeProps={{}}
-            aria-current={isActive ? "page" : undefined}
-            className={rowClassName}
-            data-status={isActive ? "active" : undefined}
-            inactiveProps={{}}
-            key={topic.id}
-          >
-            <topic.icon />
-            {topic.title}
-            {topic.setupBadge && toFix > 0 ? (
-              <>
-                <span className="sr-only">，{toFix} 项待设置</span>
-                <span
-                  aria-hidden="true"
-                  className="ml-auto rounded-full bg-foreground/10 px-1.5 text-[11px] tabular-nums"
-                >
-                  {toFix}
-                </span>
-              </>
-            ) : null}
-          </Link>
-        );
-      })}
+      {links}
     </nav>
   );
 }

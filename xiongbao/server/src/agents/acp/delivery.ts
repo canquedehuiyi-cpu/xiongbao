@@ -439,6 +439,7 @@ export function createAcpDelivery(options: {
           agentId: turn.agentId,
           actor: actor(turn),
           deliverable: verdict.ref,
+          behindItsRun: true,
         });
         if (merged)
           said(turn.runId, DELIVERY_EVENTS.delivered, {

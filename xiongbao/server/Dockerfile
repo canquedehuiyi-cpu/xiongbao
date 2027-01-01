@@ -10,6 +10,12 @@
 # image runs either process; the command decides which.
 #
 # Multi-stage so the build's dependencies do not ship. Non-root because nothing here needs to be.
+#
+# Distinct from the repository-root `Dockerfile`: that root image is the main GHCR all-in-one release
+# artifact (built by `.github/workflows/release.yml`), bundling `server/dist/*.js` with s6-overlay,
+# Chromium, the docs toolchain, and optional embedded PostgreSQL 16. This `server/Dockerfile` is the
+# source-run API + SPA + worker image for Compose (`docker-compose.yml`) and Helm deployments with an
+# external PostgreSQL instance and no embedded Chromium, s6, or database.
 
 FROM oven/bun:1.4.3 AS deps
 
@@ -67,14 +73,15 @@ COPY --from=deps /app/bun.lock bun.lock
 
 COPY server server
 COPY shared shared
-# The egress rules and their matcher. `server/src/computer/policy-network.ts` imports them from the
-# computer's source rather than keeping a copy, so the server checks a navigation against the same
-# rules the computer's filter enforces. It needs Node built-ins and `shared/`, nothing installed, so
-# the one file is enough. Without it the server exits on its first import. `egress.ts` imports its
-# header names from `wire-headers.ts` (since 0.2.11), so that sibling ships with it;
-# `tests/server-dockerfile-agent-computer.test.ts` holds every copied file's siblings to this.
+# The egress rules and their matcher (`server/src/computer/policy-network.ts`), plus the screen input
+# validator (`server/src/devices/screen.ts`), imported directly from `agent-computer/src` rather than
+# copied into `server/`. `egress.ts` imports its header names from `wire-headers.ts` (since 0.2.11),
+# while `request-validation.ts` has only a type-only import from `screencast-session.ts`.
+# `server/tests/server-dockerfile-agent-computer.test.ts` scans all runtime imports across `server/src`,
+# `server/scripts`, `worker/src`, `toolkit/src`, `shared`, and the copied `agent-computer/src` files.
 COPY agent-computer/src/egress.ts agent-computer/src/egress.ts
 COPY agent-computer/src/wire-headers.ts agent-computer/src/wire-headers.ts
+COPY agent-computer/src/request-validation.ts agent-computer/src/request-validation.ts
 COPY toolkit toolkit
 COPY examples examples
 # Its source and manifest, not its tests. Run it with `bun ../worker/src/index.ts` from the working

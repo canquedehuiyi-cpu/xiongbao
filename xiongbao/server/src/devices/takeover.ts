@@ -42,6 +42,8 @@ const KEPT_REQUESTS = 32;
 const MAX_ENTRIES = 10_000;
 
 type Entry = {
+  target: DispatchTarget;
+  botId: string;
   holder: "bot" | "human";
   since: string;
   /** The person holding the wheel, when a person is. */
@@ -109,6 +111,12 @@ export type DeviceTakeovers = {
     target: DispatchTarget,
     botId: string,
   ) => HandoffRequest | undefined;
+  /** The machine holding this request for this person's Bot, or null when none does. */
+  targetFor: (
+    tenantId: string,
+    botId: string,
+    requestId: string,
+  ) => DispatchTarget | null;
   /** A person's last screen for this Bot on this device closed. */
   viewerGone: (watch: {
     target: DispatchTarget;
@@ -140,7 +148,13 @@ export function createDeviceTakeovers(
       entries.set(key, entry);
       return entry;
     }
-    entry = { holder: "bot", since: iso(), requests: [] };
+    entry = {
+      target: { ...target },
+      botId,
+      holder: "bot",
+      since: iso(),
+      requests: [],
+    };
     entries.set(key, entry);
     for (const [old, held] of entries) {
       if (entries.size <= MAX_ENTRIES) break;
@@ -305,6 +319,17 @@ export function createDeviceTakeovers(
       const entry = entries.get(keyOf(target, botId));
       const request = entry ? current(entry) : undefined;
       return request ? { ...request } : undefined;
+    },
+
+    targetFor(tenantId, botId, requestId) {
+      for (const entry of entries.values()) {
+        if (entry.target.tenantId !== tenantId || entry.botId !== botId)
+          continue;
+        if (entry.requests.some((request) => request.id === requestId)) {
+          return { ...entry.target };
+        }
+      }
+      return null;
     },
 
     viewerGone({ target, botId, userId }) {

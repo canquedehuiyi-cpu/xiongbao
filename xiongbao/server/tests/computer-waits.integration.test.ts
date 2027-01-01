@@ -1,7 +1,7 @@
 import { afterAll, describe, expect, test } from "bun:test";
 import { randomUUID } from "node:crypto";
 import { HeadlessToolSuspension } from "@xiongbao/toolkit/headless-tools";
-import { and, eq } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import {
   configureBotLifecycle,
   createBotLifecycleStore,
@@ -1444,5 +1444,89 @@ describe("the resume of a turn that waited", () => {
     await expect(
       runAsTenant(`nobody-${suite}`, () => resume(answer("wait-3"))),
     ).rejects.toThrow("the model is down");
+  });
+});
+
+describe("foundOver keeps historical jsonb string continuations intact", () => {
+  test("does not expand a double-encoded JSON string into numeric keys and preserves original fields", async () => {
+    const w = await world("foundover-str", { maxMs: 100, pollMs: 10 });
+    const snapshot = snapshotFor(
+      "thread-foundover-str",
+      "tc-1",
+      "computer_request_help",
+    );
+    const overSince = "2026-12-27T01:02:03.000Z";
+    const id = await runAsTenant(w.tenant, async () => {
+      const [inserted] = (await database.execute(sql`
+        insert into computer_waits (tenant_id, owner_user_id, bot_id, kind, label, tool_call_id, thread_id, continuation, status)
+        values (${w.tenant}, ${w.tenant}, ${BOT}, 'help', 'Sign in', 'tc-1', 'thread-foundover-str', to_jsonb(to_jsonb(${JSON.stringify(snapshot)}::text)::text), 'resuming')
+        returning id
+      `)) as unknown as { id: string }[];
+      const [row] = await database
+        .select()
+        .from(computerWaits)
+        .where(eq(computerWaits.id, inserted?.id ?? ""));
+      expect(typeof row?.continuation).toBe("string");
+      await w.store.foundOver(row!, overSince);
+      return inserted?.id ?? "";
+    });
+    const [after] = await w.rows();
+    expect(after?.id).toBe(id);
+    expect(after?.continuation).toEqual({ ...snapshot, overSince });
+    expect(
+      Object.keys(after?.continuation as Record<string, unknown>),
+    ).not.toContain("0");
+  });
+
+  test("does not overwrite a non-object JSON string with numeric keys", async () => {
+    const w = await world("foundover-bad", { maxMs: 100, pollMs: 10 });
+    await runAsTenant(w.tenant, async () => {
+      const [inserted] = (await database.execute(sql`
+        insert into computer_waits (tenant_id, owner_user_id, bot_id, kind, label, tool_call_id, thread_id, continuation, status)
+        values (${w.tenant}, ${w.tenant}, ${BOT}, 'help', 'Sign in', 'tc-bad', 'thread-foundover-bad', to_jsonb('not-json'::text), 'resuming')
+        returning id
+      `)) as unknown as { id: string }[];
+      const [row] = await database
+        .select()
+        .from(computerWaits)
+        .where(eq(computerWaits.id, inserted?.id ?? ""));
+      await w.store.foundOver(row!, "2026-12-27T01:02:03.000Z");
+    });
+    const [after] = await w.rows();
+    expect(after?.continuation).toBe("not-json");
+  });
+
+  test("sweep reuses overSince stored inside a historical JSON string continuation", async () => {
+    const w = await world("foundover-keep", { maxMs: 100, pollMs: 10 });
+    const originalOver = "2026-12-26T10:00:00.000Z";
+    const snapshot = {
+      ...snapshotFor(
+        "thread-foundover-keep",
+        "tc-keep",
+        "computer_request_help",
+      ),
+      overSince: originalOver,
+    };
+    const seenOver: string[] = [];
+    const sweep = createComputerWaitSweep({
+      store: w.store,
+      gateway: w.computer.gateway as never,
+      resume: async (_wait, _content, _handedBackAt, overSince) => {
+        seenOver.push(overSince);
+      },
+      log: () => undefined,
+    });
+    await runAsTenant(w.tenant, async () => {
+      await database.execute(sql`
+        insert into computer_waits (tenant_id, owner_user_id, bot_id, kind, request_id, label, tool_call_id, thread_id, continuation, status)
+        values (${w.tenant}, ${w.tenant}, ${BOT}, 'help', 'req-keep', 'Sign in', 'tc-keep', 'thread-foundover-keep', to_jsonb(to_jsonb(${JSON.stringify(snapshot)}::text)::text), 'waiting')
+      `);
+    });
+    w.computer.handBack("req-keep");
+    await Promise.all(await sweep.tick());
+    expect(seenOver).toEqual([originalOver]);
+    const [after] = await w.rows();
+    expect(after?.status).toBe("done");
+    expect(after?.continuation).toBe(JSON.stringify(snapshot));
   });
 });

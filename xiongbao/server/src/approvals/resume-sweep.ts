@@ -11,7 +11,7 @@ import { headlessTurnRefusal } from "../admin/controls";
 import type { AgentActor } from "../agents/profile-types";
 import { type AuditInitiator, carriedOnBy, goesOn } from "../audit";
 import { firingOfInitiator } from "../automations/initiator";
-import type { GroupConversations } from "../channels/group";
+import { type GroupConversations, groupApprovalStop } from "../channels/group";
 import type { ChannelStore } from "../channels/routes";
 import {
   NOBODY_CAME,
@@ -22,6 +22,7 @@ import type { Database } from "../db/client";
 import {
   approvalRequests,
   groupBotThreads,
+  groupMessages,
   intelligenceChannelMappings,
   responsibilities,
   responsibilityRuns,
@@ -46,7 +47,12 @@ import {
   TenantContextError,
 } from "../tenant/context";
 import { stoppedInQueue, withQueuedSignIn } from "../tenant/sign-in-frame";
-import { endGroupWaiting, voidAfterAction } from "../tenant/void-records";
+import { reasonWithOthers } from "../tenant/void-actions";
+import {
+  dispatchWaitsNoMore,
+  endGroupWaiting,
+  voidAfterAction,
+} from "../tenant/void-records";
 import {
   APPROVAL_ACCESS_REVOKED,
   GROUP_WAITING_ENDED,
@@ -191,7 +197,7 @@ export function createApprovalResumeTick(deps: {
   database: Database;
   responsibilityStore: ResponsibilityStore;
   groupConversations: Pick<GroupConversations, "continueWaiting"> &
-    Partial<Pick<GroupConversations, "endWaiting">>;
+    Partial<Pick<GroupConversations, "endWaiting" | "announceTranscript">>;
   /**
    * Says one line in a Bot's own conversation, for a decision that is not gone on with. False: the
    * conversation is mid-run, and it is said later.
@@ -231,7 +237,7 @@ export function createApprovalResumeTick(deps: {
    * (`reopenStoppedApproval`). Answers whether it did: one already carried out does not.
    */
   reopen?: (approval: { id: string; ownerUserId: string }) => Promise<boolean>;
-  /** The board, whose card of work that was called off, or of a goal's run that does not go on, is closed here. */
+  /** The board, whose card of work that was called off is closed here: no turn is there to. */
   board?: Pick<TaskProjector, "finished">;
   /** An automation firing that stopped for this approval (D06), settled once the turn continued. */
   automations?: {
@@ -319,6 +325,7 @@ export function createApprovalResumeTick(deps: {
           ) => asDecided(() => deps.executeApprovedAction(action));
           // Set once the item is understood, so its last failed try can still tell the Bot.
           let abandon: ((reason: string) => Promise<void>) | undefined;
+          let abandoning = false;
           try {
             const input = z
               .object({
@@ -534,15 +541,8 @@ export function createApprovalResumeTick(deps: {
                 .limit(1);
               if (waitingRun && waitingRun.goal !== "active") {
                 // A goal that is not on takes no answer: its run would wait for it for ever.
-                if (await accessLost(database, input.ownerUserId)) {
-                  await endVoid(
-                    request.action,
-                    actionBecame({ ...request, result }),
-                  );
-                  return;
-                }
                 const reason = turnTakenBack({ ...request, result }, "over");
-                await tellStopped(request.action, reason, "off");
+                await tellStopped(request.action, reason);
                 await endAnsweredRun(database, waitingRun.id, reason);
                 await deps.board
                   ?.finished({
@@ -633,6 +633,11 @@ export function createApprovalResumeTick(deps: {
                     }).catch(async (error: unknown) => {
                       throw await saidAtCut(error);
                     }),
+                  {
+                    threadId: snapshot.threadId,
+                    runRef: snapshot.cardRef ?? snapshot.runId,
+                    ...(abandoning ? {} : { hasStarted: () => turn.started }),
+                  },
                 );
               } catch (error) {
                 if (!(error instanceof HeadlessToolSuspension)) {
@@ -661,6 +666,11 @@ export function createApprovalResumeTick(deps: {
                 );
                 if (failedAfterStart !== undefined) throw failedAfterStart;
                 return;
+              }
+              if (outcome.stopped) {
+                // If the owner left a shared group during async `shareGate`, `group.ts` could not
+                // update `group_messages` under RLS and left `group_message_private` intact.
+                await closeUnseenGroupWaiting(input.ownerUserId);
               }
               const failure =
                 failedAfterStart === undefined
@@ -873,7 +883,14 @@ export function createApprovalResumeTick(deps: {
                   .from(groupBotThreads)
                   .where(eq(groupBotThreads.threadId, action.threadId))
                   .limit(1);
-                return thread !== undefined;
+                if (thread) return true;
+                // A Bot removed from a group drops its `group_bot_threads` row while its messages stay.
+                const [message] = await database
+                  .select({ id: groupMessages.id })
+                  .from(groupMessages)
+                  .where(eq(groupMessages.threadId, action.threadId))
+                  .limit(1);
+                return message !== undefined;
               });
             /*
              * A banned person's decision is closed without its turn, so what waited on it is closed
@@ -881,11 +898,26 @@ export function createApprovalResumeTick(deps: {
              * ban is lifted they would still ask for an answer that was given. Before the request is
              * closed, so a failure here is retried with it, and closing one twice changes nothing.
              */
+            /**
+             * Ends the owner's own waiting group line when RLS hides the group after they left or were
+             * put out, reusing this file's existing `endGroupWaiting` door (strictly scoped to
+             * `owner_user_id + approvalId + status='waiting'`), then asks remaining members to re-read.
+             */
+            const closeUnseenGroupWaiting = async (userId: string) => {
+              const channelIds = await runAsTenant("platform", () =>
+                endGroupWaiting(database, userId, input.approvalId),
+              );
+              for (const channelId of channelIds)
+                await groupConversations
+                  .announceTranscript?.(channelId)
+                  .catch(() => undefined);
+            };
             const endWaiters = async (
               action: ApprovalAction,
               reason: string,
               groupReason = reason,
-            ): Promise<{ inGroup: boolean }> => {
+              options?: { closeCards?: boolean },
+            ): Promise<{ inGroup: boolean; closed: boolean }> => {
               const { approvalId } = input;
               const ended = {
                 status: "skipped" as const,
@@ -893,7 +925,7 @@ export function createApprovalResumeTick(deps: {
                 waiting: null,
                 finishedAt: new Date(),
               };
-              await database
+              const closedGoals = await database
                 .update(responsibilityRuns)
                 .set(ended)
                 .where(
@@ -901,8 +933,9 @@ export function createApprovalResumeTick(deps: {
                     eq(responsibilityRuns.status, "waiting"),
                     sql`${responsibilityRuns.waiting}->>'approvalId' = ${approvalId}`,
                   ),
-                );
-              await database
+                )
+                .returning({ id: responsibilityRuns.id });
+              const closedRoutines = await database
                 .update(routineRuns)
                 .set(ended)
                 .where(
@@ -910,26 +943,52 @@ export function createApprovalResumeTick(deps: {
                     eq(routineRuns.status, "waiting"),
                     sql`${routineRuns.waiting}->>'approvalId' = ${approvalId}`,
                   ),
-                );
-              const closed = await groupConversations.endWaiting?.(
-                approvalId,
-                groupReason,
-              );
+                )
+                .returning({ id: routineRuns.id });
+              const closed =
+                (await groupConversations.endWaiting?.(
+                  approvalId,
+                  groupReason,
+                )) === true;
               await answerCrew(approvalId, { error: reason });
               await settleFiring(action.continuation?.initiator, reason);
+              if (options?.closeCards !== false) {
+                const { continuation } = action;
+                const refs = new Set<string>(
+                  [
+                    ...closedGoals.map(({ id }) => id),
+                    ...closedRoutines.map(({ id }) => id),
+                    firingOfInitiator(continuation?.initiator),
+                    continuation?.cardRef,
+                    continuation?.runId,
+                  ].filter((ref): ref is string => Boolean(ref)),
+                );
+                for (const runRef of refs)
+                  await deps.board
+                    ?.finished({
+                      tenantId: action.actorId,
+                      runRef,
+                      stopped: true,
+                      onlyUnsettled: true,
+                      keepFailed: true,
+                    })
+                    .catch((error) =>
+                      console.error("task projection failed", error),
+                    );
+              }
               // Also where its line could not be ended: a person who is out has left the groups they
               // shared. A Bot's thread there is read by nobody but the Bot, for its next round.
               return {
-                inGroup: closed === true || (await inGroupThread(action)),
+                inGroup: closed || (await inGroupThread(action)),
+                closed,
               };
             };
             /** What became of the action, said where it was asked for, of work that is not gone on with. */
             const tellStopped = async (
               action: ApprovalAction,
               text: string,
-              why: "cut" | "off" = "cut",
             ): Promise<void> => {
-              const line = { id: `approval-${why}-${input.approvalId}`, text };
+              const line = { id: `approval-cut-${input.approvalId}`, text };
               // A line that cannot be said does not keep the decision open.
               const untold = (error: unknown) =>
                 console.error(
@@ -985,12 +1044,20 @@ export function createApprovalResumeTick(deps: {
                   ? undefined
                   : VOIDED_ACTION_REASONS[became];
               voidedAs = voided;
+              const approval = { id: input.approvalId, action };
               // Before what waited is closed, which is how its card is found, and as void rather than failed.
               await voidAfterAction(
                 database,
                 input.ownerUserId,
-                { id: input.approvalId, action },
-                voided ?? VOIDED_REASON,
+                approval,
+                voided
+                  ? await reasonWithOthers(
+                      database,
+                      input.ownerUserId,
+                      approval,
+                      voided,
+                    )
+                  : VOIDED_REASON,
                 // Another action of the same work may have been done: what says so is not taken back.
                 voided ? undefined : [VOIDED_REASON],
               );
@@ -998,13 +1065,19 @@ export function createApprovalResumeTick(deps: {
                 action,
                 voided ?? WAITING_ACCESS_REVOKED,
                 GROUP_WAITING_ENDED,
+                { closeCards: false },
               );
-              if (!voided) return;
+              if (!voided) {
+                const { runId } = action.continuation ?? {};
+                if (runId)
+                  await runAsTenant("platform", () =>
+                    dispatchWaitsNoMore(database, [runId]),
+                  );
+                return;
+              }
               if (inGroup) {
                 // Out of the group, they see none of its lines, and so could not end theirs above.
-                await runAsTenant("platform", () =>
-                  endGroupWaiting(database, action.actorId, input.approvalId),
-                );
+                await closeUnseenGroupWaiting(action.actorId);
                 return;
               }
               if (await isAccessRevoked(database, action.actorId))
@@ -1034,17 +1107,6 @@ export function createApprovalResumeTick(deps: {
                 ) {
                   const reason = CALLED_OFF_REASONS[became];
                   await endWaiters(action, reason);
-                  if (continuation)
-                    await deps.board
-                      ?.finished({
-                        tenantId: action.actorId,
-                        runRef: continuation.cardRef ?? continuation.runId,
-                        stopped: true,
-                        onlyUnsettled: true,
-                      })
-                      .catch((error) =>
-                        console.error("task projection failed", error),
-                      );
                   return reason;
                 }
                 /*
@@ -1069,23 +1131,53 @@ export function createApprovalResumeTick(deps: {
                             agentId: action.botId,
                             threadId: action.threadId,
                             runId: action.continuation?.runId,
+                            turn: action.continuation?.initiator?.resumed?.turn,
+                            // `approvalAction` strips `subject`, so real `host/` folder tools are told apart from a
+                            // custom MCP connector named `host` (`mcp__host__*`) by `continuation.toolName` (`execute.ts`).
+                            noComputer:
+                              !/^(?:computer_|acp\/)/.test(action.toolRef) &&
+                              !(
+                                action.toolRef.startsWith("host/") &&
+                                action.continuation?.toolName.startsWith(
+                                  "host_",
+                                )
+                              ),
                             by: arrangementOf(action.continuation?.initiator),
                           },
                           decidedAt,
                           "approved",
                         ),
                       );
-                if (cut || off) {
-                  const reason = off
-                    ? takenBackSince(became, off)
+                /*
+                 * Before `executeApprovedAction` runs, check in the owner's own frame whether a group
+                 * turn's Bot was removed, the owner left the shared group (still visible via their
+                 * `group_message_private` row), or the task card's channel is gone / soft-deleted.
+                 */
+                const groupStop =
+                  cut || off
+                    ? undefined
+                    : await runAsTenant(action.actorId, () =>
+                        groupApprovalStop(
+                          database,
+                          action.actorId,
+                          input.approvalId,
+                          action,
+                        ),
+                      );
+                if (cut || off || groupStop) {
+                  const why = off ?? groupStop?.why;
+                  const reason = why
+                    ? takenBackSince(became, why)
                     : ACTION_CUT_REASONS[became];
-                  const { inGroup } = await endWaiters(
+                  const { inGroup, closed } = await endWaiters(
                     action,
                     reason,
-                    off && GROUP_WAITING_ENDED,
+                    why && GROUP_WAITING_ENDED,
                   );
-                  if (!inGroup)
-                    await tellStopped(action, reason, off ? "off" : "cut");
+                  if ((inGroup || groupStop?.inGroup) && !closed)
+                    await closeUnseenGroupWaiting(action.actorId);
+                  if (!inGroup && !groupStop?.inGroup)
+                    await tellStopped(action, reason);
                   return reason;
                 }
                 return headlessTurnRefusal({
@@ -1137,13 +1229,15 @@ export function createApprovalResumeTick(deps: {
                 }
               },
             };
-            abandon = (reason) =>
-              approvalService.abandon(
+            abandon = (reason) => {
+              abandoning = true;
+              return approvalService.abandon(
                 input.ownerUserId,
                 input.approvalId,
                 reason,
                 resumeDependencies,
               );
+            };
             await approvalService.resume(
               input.ownerUserId,
               input.approvalId,

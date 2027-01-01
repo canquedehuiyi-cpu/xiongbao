@@ -50,7 +50,7 @@ const UUID_SHAPE =
  * against that column raises `22P02` and throws before any row can fail to match, so each of the
  * three entry points below asks this first and answers "no such attachment" itself.
  */
-function isUuidShaped(value: string): boolean {
+export function isUuidShaped(value: string): boolean {
   return UUID_SHAPE.test(value);
 }
 

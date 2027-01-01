@@ -575,9 +575,9 @@ SQL
    并删掉 `backup/revoked.tsv`（如果有）；恢复以后在「成员」页照着记得的重新停用。
 3. 执行下面这一段：停下新容器，删掉空库、建一个同名的库、装回备份，补上停用名单，放回文件。它会**删掉 `c=` 那个容器的整个数据库**，
    只能对第 1 步新起的容器执行；Compose 的 `c=` 写成 `"$r-app-1"`。最后一行写着「已恢复，还没有启动」，才算恢复完。
-   备份里的登录和没用过的邀请都作废：不然备份以后退出的登录、撤回的邀请又能用。所有人要重新登录，邀请要重新发。
+   恢复后，所有人都要重新登录，未用的邀请和电脑配对码也要重新申请。否则，备份后已撤销或使用过的码可能再次生效。备份里的已登记设备和历史配对记录会保留，但备份后已移除的设备会在恢复后重新出现，必须人工核对并重新移除。外接库需用拥有 `BYPASSRLS` 或超级用户权限的恢复账号执行整个事务；若有行级策略限制，事务会在开头及 `FORCE ROW LEVEL SECURITY` 表（如 `device_pair_codes`）处报错并整体回滚，此时应停下核对账号。
    外接库也要做这几件：停掉服务以后导出 `revoked_access`（整行，包括目录编号 `directory_id`；没有这一列的版本不用管）和每个邮箱现在是哪个账号（`users.id`），
-   装回备份以后、启动服务以前补回去，这些账号在备份里用的邮箱也写进去，再清空 `sessions`、撤回没用过的邀请。
+   装回备份以后、启动服务以前补回去，这些账号在备份里用的邮箱也写进去，再清空 `sessions`、撤回没用过的邀请，并按下方 SQL 让 `device_pair_codes` 中仍可使用的配对码失效。
 
 <!-- restore:start -->
 ```bash
@@ -604,6 +604,8 @@ c="$r"
     $bin/createdb --maintenance-db=postgres xiongbao
     $bin/pg_restore --exit-on-error --single-transaction -d xiongbao /tmp/database.dump
     $bin/psql -d xiongbao -X -q -v ON_ERROR_STOP=1 --single-transaction <<"SQL"
+-- Abort at the start of the transaction if tenant policies would hide any rows from recovery.
+SET LOCAL row_security = off;
 CREATE TEMP TABLE kept (email text, revoked_at timestamptz, revoked_by text, directory_id text, account_id text);
 \copy kept from /tmp/revoked.tsv
 INSERT INTO kept (email, revoked_at, revoked_by, directory_id)
@@ -616,6 +618,12 @@ DO $$ BEGIN
   UPDATE revoked_access r SET directory_id = k.directory_id FROM kept k WHERE k.email = r.email;
 EXCEPTION WHEN undefined_column THEN NULL; END $$;
 DELETE FROM sessions;
+-- A code valid at backup time may have been cancelled or spent afterwards.
+-- Invalidate unused live codes before the restored service accepts any requests.
+DO $$ BEGIN
+  UPDATE device_pair_codes SET expires_at = to_timestamp(0)
+    WHERE used_at IS NULL AND expires_at > now();
+EXCEPTION WHEN undefined_table THEN NULL; END $$;
 DO $$ BEGIN
   UPDATE signup_invitations SET revoked_at = now() WHERE accepted_at IS NULL AND revoked_at IS NULL;
 EXCEPTION WHEN undefined_table THEN NULL; END $$;
@@ -668,17 +676,52 @@ docker start "$r"
 恢复以后到「设置 › 团队管理 › 成员」核对一遍。
 备份以后才同意协议的人，要再同意一次。
 
+**设备和配对码恢复核对。** 备份时已登记的设备与已消费配对记录会保留，但备份后被移除的设备会在恢复后重新出现（若该设备端仍持旧令牌且未被重新移除，仍可能连上）；备份后才新配对的设备则会失效、需要重新配对。恢复后启动前（或刚恢复后）用拥有 `BYPASSRLS` 或超级用户权限的恢复账号执行以下只读核对，并到「设置 › 我的设备」逐台核对、重新移除备份后已撤销的设备：
+
+<!-- restore-verify-devices:start -->
+```sql
+BEGIN;
+SET LOCAL row_security = off;
+SELECT
+  (SELECT count(*) FROM sessions) AS live_sessions,
+  (SELECT count(*) FROM device_pair_codes WHERE used_at IS NULL AND expires_at > now()) AS live_unused_pair_codes,
+  (SELECT count(*) FROM device_pair_codes WHERE used_at IS NOT NULL) AS spent_pair_codes,
+  (SELECT count(*) FROM registered_devices) AS restored_devices;
+SELECT id, tenant_id, device_id, name, paired_by_user_id, last_seen_at
+  FROM registered_devices
+  ORDER BY tenant_id, last_seen_at DESC NULLS LAST;
+ROLLBACK;
+```
+<!-- restore-verify-devices:end -->
+
+核对标准：`live_sessions` 为 `0`、`live_unused_pair_codes` 为 `0`；`spent_pair_codes` 与 `restored_devices` 和备份时点一致，且不存在备份后已撤销的设备。
+前提说明：`device_pair_codes` 和 `registered_devices`（含 `paired_by_user_id`、`minted_by_user_id`）自 `0000_baseline.sql`（`v0.2.17`）起存在；`SET LOCAL row_security = off;` 必须由拥有 `BYPASSRLS` 或超级用户权限的恢复账号（例如内嵌库 owner `xiongbao`）执行，若误用 `xiongbao_app` 会触发 `row-level security` 报错而不会静默返回 `0`。若更早的旧备份尚无 `device_pair_codes` 表，上述原样 SQL 会报 `device_pair_codes` 不存在，此时跳过对应子查询即可。
+
 接了熊宝账号的部署，备份比某个老用户绑定熊宝账号更早的，恢复以后他要重新绑。第 1 步起容器之前，先在 `.env.delivery` 里去掉 `PHONE_MCP_KEY`、
 把 `XIONGBAO_ACCOUNT_ONLY` 设成 `false`，等这些人用邮箱登录重新绑好，再把 `PHONE_MCP_KEY` 加回去重启。
 不先关手机入口的话，开放注册（`SIGNUP_MODE=open`）的部署上，他在手机上一派任务，服务端就会给这个熊宝账号另建一个新工作区，之后就绑不回原来的了。
 
 一定要装进**刚建的空库**，外接库也一样。对着已经跑过迁移的库用 `pg_restore`（加了 `--clean` 也不行），库里的默认授权会
-盖到每张新建的表上：审计、角色这些应用只能读或只能追加的表，会变成应用能改能删，服务端查到就拒绝启动。
+盖到每张新建的表上：审计、角色这些应用只能读或只能追加的表，会变成应用能改能删，服务端查到就拒绝启动（隔离演练中 `--clean` 实测触发 8 条报错且 ACL 摘要漂移）。
 中途出错时后面的步骤都不做，容器停着、没有启动；查清原因后把这一段**整个**再执行一遍，它会从删库重新开始。
+
+**跨集群或新实例恢复的角色与口令。** 单库 `pg_dump` 不包含集群级角色属性和口令；`0000_baseline.sql` 新建的 `xiongbao_role_writer` 默认没有口令，而内嵌库在 `/var/lib/postgresql` 下另存 `pgpassword`、`pgpassword-app`、`pgpassword-role-writer`。恢复到新集群或新容器时：
+- 内嵌库卷级搬迁必须连同这三个口令文件和 `KEY_ENCRYPTION_KEY`、`BETTER_AUTH_SECRET` 一起带走；
+- 跨集群 / 新外接库逻辑恢复后，必须在启动 API 前按第 4 节 `g7:external-roles` 重新执行 `ALTER ROLE xiongbao_app ...` 与 `ALTER ROLE xiongbao_role_writer ...` 设置独立随机口令，并核验 `rolsuper = f`、`rolbypassrls = f`（否则启动会报 `rls-role-check-unavailable` 或 `28P01` 鉴权失败）；
+- 恢复后除 `/health` 外，还必须核验 `KEY_ENCRYPTION_KEY` 能解封已有模型凭据。
 
 换成新版本的镜像启动同一个恢复出来的卷，会照常补上缺的迁移。以上备份、恢复和「升级后直接换回上一个版本」，
 每次改动迁移或镜像启动脚本时都由 `scripts/ci/release-rollback-rehearsal.sh` 用上一个发布版的真实镜像演练，
 命令就取自这一节。
+
+**全量制品切换要求。** 升级、回退与恢复**必须按 digest 切换从同一提交完整构建的镜像**，**严禁只往旧镜像里覆盖 `server/dist` 和 `app/dist`**。
+主发布镜像（仓库根目录 `Dockerfile`，由 `release.yml` 构建推送至 GHCR）用 `bun build --packages=external` 打包后端，至少 `@xiongbao/shared/*`（例如 `@xiongbao/shared/voided-work`）与 `@xiongbao/toolkit/*` 均保留为外部模块，运行时经 `node_modules/@xiongbao/*` 解析；同时版本间会同步变动 `shared/`、`toolkit/`、`server/drizzle/`、`agent-computer/src/`、启动 shims 与依赖锁。只覆盖前后端 `dist` 会在启动时直接因缺模块（如 `Cannot find module '@xiongbao/shared/voided-work'`）或迁移/源码错配而失败。
+（另注：Compose 与 Helm 外接库场景使用的是 `server/Dockerfile`，直接运行 TypeScript 源码、不含 Chromium、s6 和内嵌 PostgreSQL，同样必须按完整镜像切换，不得只替换部分目录。）
+
+**主发布单容器镜像支持的运维命令。** 仓库根目录 `Dockerfile` 在打包阶段会删除 `server/src` 与 `server/scripts` 源码，仅保留 `docker/server-shims/` 中的单行入口垫片（指向 `server/dist/*.js`）：
+- 在 `/app/server` 下可用：`scripts/migrate.ts`、`scripts/fire-routines.ts`、`scripts/cull-idle-computers.ts`、`scripts/cull-staged-attachments.ts`、`scripts/grant-admin.ts`、`scripts/check-account-only.ts`。
+- 在 `/app` 下可用：`scripts/composio-smoke.ts`（`bun run composio:smoke`）。
+- **不在**主发布单容器镜像内（需在与目标版本一致的源码检出或 `server/Dockerfile` 源码运行镜像中执行）：`server/scripts/reseal-credentials.ts`、`server/scripts/role-writer-password.ts`（单容器内嵌库启动时直接由 `docker/s6/scripts/migrate.sh` 调 `psql` 设置口令）、`server/scripts/platform-models.ts`、`server/scripts/rollback-after-baseline.ts`，以及开发/测试脚本（`model-e2e.ts`、`reset-test-database.ts`、`test-network-guard.ts`、`test-preload.ts`）。
 
 升级先备份，按第 7 节取得新版本的 digest 并校验来源，在隔离环境验证迁移；
 单容器重建时使用原命名卷和原 env-file，并带上 `--restart unless-stopped`（服务端出错退出时整个容器会停下，没有它就要等人来启动），镜像写成 `ghcr.io/canquedehuiyi-cpu/xiongbao@sha256:<新 digest>`。
@@ -744,6 +787,20 @@ docker run --rm -i --volumes-from "$c" --entrypoint sh "$(docker inspect --forma
 ' < stop-revoked.sql
 ```
 <!-- stop-revoked-run:end -->
+
+**从 `v0.2.28`（`0013_responsibility_event_subject`）到 `0021_directory_claims` 的回退策略约束。** 这一段共新增 8 条迁移：
+- `0014_phone_tasks`：新增两张强制行级安全表 `xiongbao_account_links`、`phone_tasks`；
+- `0015_work_signed_in_with`、`0016_account_paused_at`、`0017_standing_work_signed_in_with`：新增 `signed_in_with`、`account_paused_at`；
+- `0018_board_cards_signed_in_with`：修改 `board_cards_status`/`board_cards_claimed` 约束（增加 `paused`）并改写历史行；
+- `0019_invitations_and_consents`：新增 `signup_invitations`、`legal_acceptances`（含最小授权与强制 RLS）及 2 个触发器；
+- `0020_former_addresses`：新增 `former_addresses`、1 个触发器与历史邮箱回填；
+- `0021_directory_claims`：新增 `directory_claims`、`directory_stops`、4 个触发器与停用目录回填。
+
+凡包含上述触发器、函数、约束/表/列删除、行回填/改写或 `signed_in_with`/`account_paused_at` 等需人工执行 `stop-revoked`、`clear-origins`、重放 `revoked.tsv`、清空 `sessions` 或封堵 `/api/auth/sign-up/email` 的版本，**禁止在 `release-policy.json` 中标为 `rollbackCompatible: true` 或 `recovery: "restart-previous"`**，必须标为 `rollbackCompatible: false` 与 `recovery: "restore-backup"`（`scripts/release-manifest.ts` 与 `tests/release-policy.test.ts` 会自动校验）。
+
+**真实演练边界说明（候选头 `d86f3a92` 隔离合成演练）。**
+- **已实测**：`v0.2.28` → 候选头升级（`0014`–`0021`）、静默同点 `pg_dump -Fc` + `files.tar.gz`、截断备份原子失败、`--clean` 覆盖已迁移库 ACL 漂移、`restore-revoked` 改邮箱账号重映射、`sessions` 归零、`stop-revoked`、`clear-origins`、`credentials.ts` AES-GCM+AAD 凭据解封、跨账号撤销 `409`、恢复后启动 `v0.2.28` 与幂等再升级（环境：PG `17.12` + `pgvector`、Bun `1.4.4`、合成 `WORKSPACE_DIR`/`PROFILES_DIR`）。
+- **未覆盖（正式发布前仍需单独验收）**：GHCR 正式单容器镜像（`s6` + **PG 16**）与 `workspace` 文件属主 `uid:gid` 恢复、Kubernetes/Helm/PVC 快照编排、WAL/PITR 连续归档、`reseal-credentials.ts` 密钥轮换、真实桌面/浏览器 profile 运行时、外部模型/OAuth/SCIM/熊宝 AIGC 联调，以及待人工补齐的法律材料、备案号与签名。
 
 接了熊宝账号的部署，有老用户的熊宝账号断开着的，**停掉新版以前**还有两步要做，见 [phone-tasks.md](phone-tasks.md#账号注销或停用后马上生效)。
 

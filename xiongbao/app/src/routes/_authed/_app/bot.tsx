@@ -6,7 +6,10 @@ import type { ReactNode } from "react";
 import { AbstractAvatar } from "@/components/agents/abstract-avatar";
 import { ConversationApprovals } from "@/components/approvals/inline-approval";
 import { AssistantAnswerMessage } from "@/components/channels/assistant-answer-message";
-import { ComputerChatControls } from "@/components/computer/computer-controls";
+import {
+  ComputerChatControls,
+  useComputerControlMode,
+} from "@/components/computer/computer-controls";
 import { ComputerViewPanel } from "@/components/computer/computer-panel";
 import { DetailPanel } from "@/components/layout/detail-panel";
 import { SidebarToggleBar } from "@/components/layout/sidebar-toggle";
@@ -205,12 +208,31 @@ function RouteComponent() {
    * Keyed on the Bot, so the hooks below never see it change under them. They cannot be called
    * conditionally, and the guards above return before any of them run.
    */
-  return <BotChat agentId={agentId} key={agentId} name={bot.name} />;
+  return (
+    <BotChat
+      agentId={agentId}
+      key={agentId}
+      name={bot.name}
+      ownedByViewer={bot.mine}
+    />
+  );
 }
 
-function BotChat({ agentId, name }: { agentId: string; name: string }) {
+function BotChat({
+  agentId,
+  name,
+  ownedByViewer,
+}: {
+  agentId: string;
+  name: string;
+  ownedByViewer: boolean;
+}) {
   // Tool calls here act on this Bot's own computer.
   useActiveBot(agentId);
+  const controlMode = useComputerControlMode({
+    computerId: agentId,
+    ownedByViewer,
+  });
   /*
    * Minted by this deployment rather than by the chat. `history` reports whether Intelligence
    * still recognised the thread this browser remembered from a previous visit; when it did not,
@@ -295,6 +317,7 @@ function BotChat({ agentId, name }: { agentId: string; name: string }) {
             <div className="flex flex-wrap items-start gap-2">
               <ComputerChatControls
                 computerId={agentId}
+                controlMode={controlMode}
                 open={watch === true}
                 onOpenChange={showComputer}
               />

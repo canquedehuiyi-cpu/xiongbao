@@ -7,6 +7,7 @@ import {
   createBotLifecycleStore,
   resetBotLifecycleForTests,
 } from "../src/agents/lifecycle";
+import { HEARTBEAT_PREFIX } from "../src/agents/light-model";
 import { createAgentProfileStore } from "../src/agents/profile-store";
 import type { AgentActor } from "../src/agents/profile-types";
 import { WAITING_ACCESS_REVOKED } from "../src/approvals/resume-sweep";
@@ -20,6 +21,8 @@ import {
   automations,
   automationTriggers,
   channelAgents,
+  channels,
+  heartbeatRuns,
   responsibilities,
   responsibilityRuns,
   routineRuns,
@@ -31,6 +34,7 @@ import {
   xiongbaoAccountLinks,
 } from "../src/db/schema";
 import { giveUpWaiting } from "../src/devices/queue";
+import { createHeartbeatStore } from "../src/heartbeat/store";
 import { createLegalConsent } from "../src/legal/consent";
 import { configureConsentGate } from "../src/legal/gate";
 import {
@@ -1106,6 +1110,52 @@ test("等的时候本人按了停止、暂停过员工：不再做，说清是�
   expect((await task.routineRun())?.status).toBe("succeeded");
 });
 
+test("等的时候本人关掉了员工的心跳：那次醒来的活不再做，说清原因，又打开也一样；处理登录以前就关了的照做", async () => {
+  const beats = createHeartbeatStore(database, {
+    queue: { offer: async () => "queued" },
+  });
+  const beating = (enabled: boolean) =>
+    asAlice(() => beats.apply(alice.id, botId, { enabled }));
+  /** 心跳开着，醒来的一次。 */
+  const beat = async () => {
+    await beating(true);
+    const id = randomUUID();
+    await asAlice(() =>
+      database.insert(heartbeatRuns).values({
+        id,
+        ownerUserId: alice.id,
+        agentId: botId,
+        scheduledFor: new Date(),
+      }),
+    );
+    return { kind: "routine", id: `${HEARTBEAT_PREFIX}${id}` };
+  };
+  for (const openedAgain of [false, true]) {
+    said = [];
+    const by = await beat();
+    const { task, itsTurn } = await waiting(() => by);
+    await beating(false);
+    if (openedAgain) await beating(true);
+    await itsTurn();
+    expect(place.told).toEqual([]);
+    expect(said).toEqual(
+      failedFor(
+        "还没轮到，这位员工的心跳就关掉了。还要做的话，再发一条消息说一声就行。",
+      ),
+    );
+    expect(await task.card()).toBe("failed");
+  }
+  const by = await beat();
+  const here = server();
+  const task = await answered(here, () => by);
+  await beating(false);
+  // 登录处理完的时间只记到毫秒。
+  await Bun.sleep(2);
+  await task.answer();
+  await here.sweep();
+  expect(place.told).toHaveLength(1);
+});
+
 test("答的时候例行任务早就停用了：本人照样处理了登录，这一次接着做完", async () => {
   const here = server();
   const task = await answered(here);
@@ -1521,4 +1571,40 @@ for (const what of ["没轮到", "轮到过", "熊宝账号也停着，轮到过
     expect((await task.item())?.finishedAt).toBeTruthy();
     expect(place.told).toEqual([]);
     expect(said).toEqual([]);
+  });
+
+for (const met of [false, true])
+  test(`派给员工的活停在登录上，他登录好了，整个停用又恢复（停用期间${met ? "轮到过" : "没轮到"}）：对话列表不再说在等他`, async () => {
+    const here = server();
+    const task = await answered(here);
+    const last = () =>
+      asAlice(async () => {
+        const [row] = await database
+          .select({ text: channels.lastMessage })
+          .from(channels)
+          .where(eq(channels.id, task.channel.id));
+        return row?.text;
+      });
+    await asAlice(() =>
+      database
+        .update(channels)
+        .set({
+          lastMessage: "请登录商城，我在等你",
+          lastMessageSourceId: `dispatch:${task.stoppedRunId}`,
+        })
+        .where(eq(channels.id, task.channel.id)),
+    );
+    const busy = await task.occupy();
+    await task.answer();
+    await here.sweep();
+    await suspendTenant(database, alice.id, { id: "operator" });
+    if (met) {
+      await busy.release();
+      await here.sweep();
+    }
+    await restoreTenant(database, alice.id);
+    if (!met) await busy.release();
+    await here.sweep();
+    expect(place.told).toEqual([]);
+    expect(await last()).toBe(VOIDED_REASON);
   });

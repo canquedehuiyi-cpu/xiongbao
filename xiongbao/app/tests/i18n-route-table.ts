@@ -557,6 +557,17 @@ export const SCANNED: readonly Scanned[] = [
   {
     at: "/channel/$channelId",
     file: "_authed/_app/channel/$channelId.tsx",
+    // 用一段已经有往来的会话验证历史加载、回复操作与输入框。空响应会误扫到语音和历史的报错页。
+    answers: {
+      "/api/runtime/info": '{"version":"test","agents":{}}',
+      "/api/voice/sessions": '{"sessions":[],"nextCursor":null}',
+      "/api/runtime/threads/thr-scan/messages": JSON.stringify({
+        messages: [
+          { id: "scan-u1", role: "user", content: "帮我整理会议纪要" },
+          { id: "scan-a1", role: "assistant", content: "请发来会议记录。" },
+        ],
+      }),
+    },
     params: { channelId: "chn-scan" },
     minLines: { pending: 1, failed: 3 },
   },

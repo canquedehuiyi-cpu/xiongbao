@@ -370,6 +370,9 @@ describe("发送区状态行", () => {
     expect(executionPlaceOf({ builtIn: true }, { kind: "device" })).toBe(
       "已配对电脑",
     );
+    expect(
+      executionPlaceOf({ builtIn: true }, { kind: "device", unpaired: true }),
+    ).toBe("未连接");
     // 按地址接入的员工：和建员工对话框同一个说法。侧栏怎么说都不看。
     expect(executionPlaceOf({ builtIn: false })).toBe("连接的电脑");
     expect(executionPlaceOf({ builtIn: false }, onLaptop)).toBe("连接的电脑");
@@ -690,6 +693,30 @@ describe("发送区状态行", () => {
     expect(peekReturnPoint()).toBeNull();
     expect(readStashedDraft("c1")).not.toBeNull();
     clearStashedDraft("c1");
+  });
+
+  test("打开另一段对话只清当前账号和工作区的返回点，原草稿保留", async () => {
+    const here = { accountId: "a", workspaceId: "one" };
+    const elsewhere = [
+      { accountId: "b", workspaceId: "one" },
+      { accountId: "a", workspaceId: "two" },
+    ];
+    for (const scope of [here, ...elsewhere]) saveReturnPoint("c1", scope);
+    stashDraft("c1", { segments: [text("写到一半")], attachments: [] }, here);
+    try {
+      const { view } = drawRoutes(seededClient({ apps: [] }), () => (
+        <Composer {...here} channelId="c2" compact onSubmit={() => undefined} />
+      ));
+      await waitFor(() => expect(peekReturnPoint(here)).toBeNull());
+      expect(view.container.textContent).not.toContain("写到一半");
+      expect(readStashedDraft("c1", here)).not.toBeNull();
+      for (const scope of elsewhere) {
+        expect(peekReturnPoint(scope)).toEqual({ channelId: "c1" });
+      }
+    } finally {
+      for (const scope of [here, ...elsewhere]) takeReturnPoint(scope);
+      clearStashedDraft("c1", here);
+    }
   });
 
   test("切到别的对话再回来，没发出的字和附件都在（交付前审计 F10）", async () => {

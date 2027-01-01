@@ -473,11 +473,13 @@ test("a removed computer never carries out what waited for it, and the conversat
   const { channel, results } = deployment();
   const announced: Promise<number>[] = [];
   const store = createDeviceStore(database, {
-    onRevoked: (revoked) => channel.revoke(revoked),
+    onRevoked: (revoked) => {
+      channel.revoke(revoked);
+      announced.push(results.announce(revoked));
+    },
     onRemoved: async (removed) => {
-      const gone = channel.letGo(removed);
+      channel.revoke(removed);
       announced.push(results.announce(removed));
-      await gone;
     },
   });
   const pair = async () => {
@@ -546,6 +548,10 @@ test("a computer that became somebody else's never carries out what the one befo
       channel.revoke(revoked);
       announced.push(results.announce(revoked));
     },
+    onRemoved: async (removed) => {
+      channel.revoke(removed);
+      announced.push(results.announce(removed));
+    },
   });
   const pairedBy = async (person: string) => {
     const { code } = await store.mintPairCode(asked.tenant, person);
@@ -602,6 +608,10 @@ test("a computer that was another tenant's for a while does not carry out, when 
     onRevoked: (revoked) => {
       channel.revoke(revoked);
       announced.push(results.announce(revoked));
+    },
+    onRemoved: async (removed) => {
+      channel.revoke(removed);
+      announced.push(results.announce(removed));
     },
   });
   const pairedBy = async (person: string, openAccount?: string | null) => {
@@ -734,6 +744,33 @@ test("a conversation that is mid-run is not interrupted: the result waits and is
   expect((await noticeOf(target))[0]?.notice?.state).toBe("posted");
 });
 
+test("a turn that starts just as a result is told is not stopped for it: the result is told after it", async () => {
+  const asked = await conversation("slips-in");
+  const post = createThreadResultPoster({ database, runner });
+  // Held as anything else the server starts holds it: taken after the poster looked, or before.
+  const held = await runAsTenant(asked.tenant, () =>
+    runner.hold({
+      threadId: asked.threadId,
+      runId: `${asked.threadId}-other`,
+      agentId: asked.botId,
+    }),
+  );
+  const input = {
+    tenantId: asked.tenant,
+    origin: { botId: asked.botId, threadId: asked.threadId },
+    text: "之前排队的命令已经执行。",
+    runId: `${asked.threadId}-told`,
+  } as unknown as Parameters<typeof post>[0];
+  expect(await post(input)).toBe("busy");
+  expect(notices(await messagesOf(asked.tenant, asked.threadId))).toEqual([]);
+  await runAsTenant(asked.tenant, () => held.release());
+  expect(await post(input)).toBe("posted");
+  await whenRunPersisted(input.runId);
+  expect(notices(await messagesOf(asked.tenant, asked.threadId))).toHaveLength(
+    1,
+  );
+});
+
 test("熊宝账号断开时还等着电脑上线的命令作废：一连上也不执行，对话里说明；凭原来的登录要做的照做", async () => {
   const { tenant, botId, threadId } = await conversation("cut");
   const other = await conversation("cut-other");
@@ -826,33 +863,6 @@ test("断开和电脑刚连上撞在一起：要么作废，要么照常执行�
       String(said?.content).includes("已经作废") ? 0 : 1,
     );
   }
-});
-
-test("a turn that starts just as a result is told is not stopped for it: the result is told after it", async () => {
-  const asked = await conversation("slips-in");
-  const post = createThreadResultPoster({ database, runner });
-  // Held as anything else the server starts holds it: taken after the poster looked, or before.
-  const held = await runAsTenant(asked.tenant, () =>
-    runner.hold({
-      threadId: asked.threadId,
-      runId: `${asked.threadId}-other`,
-      agentId: asked.botId,
-    }),
-  );
-  const input = {
-    tenantId: asked.tenant,
-    origin: { botId: asked.botId, threadId: asked.threadId },
-    text: "之前排队的命令已经执行。",
-    runId: `${asked.threadId}-told`,
-  } as unknown as Parameters<typeof post>[0];
-  expect(await post(input)).toBe("busy");
-  expect(notices(await messagesOf(asked.tenant, asked.threadId))).toEqual([]);
-  await runAsTenant(asked.tenant, () => held.release());
-  expect(await post(input)).toBe("posted");
-  await whenRunPersisted(input.runId);
-  expect(notices(await messagesOf(asked.tenant, asked.threadId))).toHaveLength(
-    1,
-  );
 });
 
 /** The account and the employee behind a conversation, for what refers to them. */

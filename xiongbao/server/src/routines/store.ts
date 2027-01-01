@@ -961,9 +961,10 @@ export function createRoutineStore(database: Database): RoutineStore {
         .where(and(eq(routines.id, id), eq(routines.ownerUserId, ownerUserId)))
         .returning();
       // After the routine's own row, as `remove` does: the two of them at once wait for each other.
-      if (rows.length > 0 && patch.enabled === false && !byItself)
+      if (rows[0] && patch.enabled === false && !byItself)
         await writeTakenBack(transaction, ownerUserId, `routine:${id}`, {
           why: "routine",
+          agentId: rows[0].agentId,
           ...(before ? { before } : {}),
         });
       if (enabling)
@@ -1163,11 +1164,12 @@ export function createRoutineStore(database: Database): RoutineStore {
           .where(
             and(eq(routines.id, id), eq(routines.ownerUserId, ownerUserId)),
           )
-          .returning({ id: routines.id });
-        if (deleted.length === 0) throw new RoutineNotFoundError();
+          .returning({ agentId: routines.agentId });
+        if (!deleted[0]) throw new RoutineNotFoundError();
         if (!byItself)
           await writeTakenBack(transaction, ownerUserId, `routine:${id}`, {
             why: "routine",
+            agentId: deleted[0].agentId,
             ...(before ? { before } : {}),
           });
       });

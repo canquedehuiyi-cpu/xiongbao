@@ -73,10 +73,15 @@ export function acpPromptOf(row: Pick<AcpTurnRow, "prompt">): {
   trial?: true;
   signedInWith?: SignedInWith;
   accountCut?: true;
-  /** When it was last handed to the computer, in epoch milliseconds (`claim`). */
-  claimedAt?: number;
   /** Cancelled because its computer was removed, and told like a cut ({@link CUT_MARKS}). */
   computerRemoved?: true;
+  /**
+   * Dropped with the rest of what waited while its person's whole account was disabled; `acted`: and an
+   * action had been done in its conversation before.
+   */
+  voided?: true | "acted";
+  /** When it was last handed to the computer, in epoch milliseconds (`claim`). */
+  claimedAt?: number;
 } {
   const { prompt } = row;
   if (Array.isArray(prompt)) return { content: prompt };
@@ -87,16 +92,18 @@ export function acpPromptOf(row: Pick<AcpTurnRow, "prompt">): {
       trial,
       signedInWith,
       accountCut,
-      claimedAt,
       computerRemoved,
+      voided,
+      claimedAt,
     } = prompt as {
+      claimedAt?: unknown;
       content?: unknown;
       runRef?: unknown;
       trial?: unknown;
       signedInWith?: unknown;
       accountCut?: unknown;
-      claimedAt?: unknown;
       computerRemoved?: unknown;
+      voided?: unknown;
     };
     return {
       content: Array.isArray(content) ? content : [],
@@ -106,8 +113,9 @@ export function acpPromptOf(row: Pick<AcpTurnRow, "prompt">): {
         ? { signedInWith }
         : {}),
       ...(accountCut ? { accountCut: true as const } : {}),
-      ...(typeof claimedAt === "number" ? { claimedAt } : {}),
       ...(computerRemoved ? { computerRemoved: true as const } : {}),
+      ...(voided === true || voided === "acted" ? { voided } : {}),
+      ...(typeof claimedAt === "number" ? { claimedAt } : {}),
     };
   }
   return { content: [] };
@@ -129,6 +137,10 @@ const promptWith = (more: SQL) =>
   sql`(case when jsonb_typeof(${acpTurns.prompt}) = 'array' then jsonb_build_object('content', ${acpTurns.prompt}) else ${acpTurns.prompt} end) || ${more}`;
 export const promptMarked = (mark: CutMark) =>
   promptWith(sql`jsonb_build_object('accountCut', ${mark}::text)`);
+
+/** Never started and void: its conversation is still to be told (`createDroppedTurnNotices`), as `voided`. */
+export const promptDropped = (acted: SQL<boolean>) =>
+  sql`${promptMarked(CUT_MARKS.untold)} || jsonb_build_object('voided', case when ${acted} then '"acted"'::jsonb else 'true'::jsonb end)`;
 
 export type AcpTurnStore = {
   /** Queue a turn. A `turnId` already stored is left as it is. */

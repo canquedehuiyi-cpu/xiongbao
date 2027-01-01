@@ -13,6 +13,7 @@
  */
 const STOPS: readonly (readonly [method: string, path: string])[] = [
   // One conversation, and one Bot.
+  ["POST", "/api/threads/:id/stopped"],
   ["DELETE", "/api/channels/:id"],
   ["DELETE", "/api/agents/:id"],
   ["POST", "/api/bots/:id/pause"],
@@ -39,6 +40,9 @@ const STOPS: readonly (readonly [method: string, path: string])[] = [
   ["POST", "/api/wakerflows/:id/runs/:run/abort"],
   // The computers the work is done on.
   ["DELETE", "/api/devices/:id"],
+  // 「暂不」 on a card that asks for a computer. 「连接」 is said here too, and starts nothing by itself.
+  ["POST", "/api/devices/cards"],
+  ["POST", "/api/devices/pair/cancel"],
   ["POST", "/api/computers/:bot/computers/stop"],
   ["POST", "/api/host-access/stop"],
   ["DELETE", "/api/host-access/grants/:id"],
@@ -56,6 +60,11 @@ const SWITCHES: readonly {
   /** What else the body may hold: only which one is meant. */
   beside?: readonly string[];
 }[] = [
+  {
+    method: "POST",
+    path: "/api/devices/pair/cancel-pending",
+    says: ["confirmAll", true],
+  },
   {
     method: "PUT",
     path: "/api/routines/:id/enabled",

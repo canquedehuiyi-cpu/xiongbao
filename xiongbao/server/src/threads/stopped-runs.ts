@@ -62,7 +62,7 @@ const ends = (event: BaseEvent): boolean =>
 
 /** 这一轮停下来等本人：等他批准，或者把问题交给了他。 */
 const leftWaiting = (events: readonly BaseEvent[]): boolean =>
-  ownQuestionPut(events) || events.some(waits);
+  ownQuestionPut(events) || Boolean(endedWaiting(events));
 
 /** 停它是因为它的人不能再用了（停用、断开），不是有人叫它停。 */
 const accessLost = new AsyncLocalStorage<true>();

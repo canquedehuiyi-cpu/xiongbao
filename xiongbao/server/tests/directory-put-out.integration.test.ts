@@ -1,4 +1,4 @@
-import { describe, expect } from "bun:test";
+import { afterEach, describe, expect } from "bun:test";
 import { randomUUID } from "node:crypto";
 import { and, eq, isNull, sql } from "drizzle-orm";
 import { HANDOFF_KIND } from "../src/agents/handoff";
@@ -72,6 +72,7 @@ import { beforeEach, test } from "./support/platform-frame";
  */
 useDirectoryDeployments({ max: 8 });
 beforeEach(() => configureSignIn({ database }));
+afterEach(() => configureSignIn({}));
 
 type At = (userId: string) => Promise<unknown>;
 
@@ -317,9 +318,9 @@ describe("what their 熊宝 sign-in arranged goes no further", () => {
 
   test("a turn whose server was started again since has ended too, for as long as it may come back", async () => {
     const { userId, putOut } = await shared();
-    // What an outside employee brings back says that the turn ends with the account, and when it was taken on.
-    const takenOn = Date.now();
-    const comesBack = () => endedAtCut(userId, randomUUID(), takenOn);
+    // What an outside employee brings back says when the turn was accepted, before the cut.
+    const acceptedAt = Date.now();
+    const comesBack = () => endedAtCut(userId, randomUUID(), acceptedAt);
     expect(await comesBack()).toBe(false);
     await putOut();
     await agesAgo(userId, 11 * 60);
@@ -490,7 +491,11 @@ describe("what they were just setting up at that moment, which the answer did no
         reason: via,
         stopped: false,
       });
-      expect(await asked(userId, via)).toMatchObject({ via, cut: true });
+      expect(await asked(userId, via)).toEqual({
+        via,
+        cut: true,
+        since: expect.any(Number),
+      });
       expect(await goingOn(userId)).toEqual({ own: KINDS });
       expect(await toReview(userId)).toEqual(
         listed.map((each) => ({ ...each, stopped: true })),

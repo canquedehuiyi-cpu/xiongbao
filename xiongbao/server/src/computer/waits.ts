@@ -83,6 +83,22 @@ export type ComputerWaitStore = {
   finish(id: string): Promise<void>;
 };
 
+function continuationObject(value: unknown): Record<string, unknown> | null {
+  let current = value;
+  for (let depth = 0; depth < 2 && typeof current === "string"; depth += 1) {
+    try {
+      current = JSON.parse(current);
+    } catch {
+      return null;
+    }
+  }
+  return current !== null &&
+    typeof current === "object" &&
+    !Array.isArray(current)
+    ? (current as Record<string, unknown>)
+    : null;
+}
+
 export function createComputerWaitStore(
   database: Database,
   /** How long a wait is left alone after it is written; a test passes 0. */
@@ -171,10 +187,12 @@ export function createComputerWaitStore(
       });
     },
     async foundOver({ id, continuation }, overSince) {
+      const base = continuationObject(continuation);
+      if (!base) return;
       await database
         .update(computerWaits)
         // Written whole: the column holds a JSON string, which `||` would make a list of.
-        .set({ continuation: { ...(continuation as object), overSince } })
+        .set({ continuation: { ...base, overSince } })
         .where(
           and(eq(computerWaits.id, id), eq(computerWaits.status, "resuming")),
         );
@@ -358,7 +376,11 @@ export function pause(ms: number, signal?: AbortSignal): Promise<void> {
 }
 
 export type Waited =
-  | { kind: "answered"; result: Record<string, unknown> }
+  | {
+      kind: "answered";
+      result: Record<string, unknown>;
+      handedBackAt?: string;
+    }
   | { kind: "stopped" }
   | { kind: "timeout" };
 
@@ -386,7 +408,13 @@ export async function waitForPerson(options: {
       // An answer that came with the turn's last moment is left to the durable wait: this turn has no
       // time left to go on with it.
       if (!reading.open && !timeUp?.aborted)
-        return { kind: "answered", result: reading.result };
+        return {
+          kind: "answered",
+          result: reading.result,
+          ...(reading.handedBackAt
+            ? { handedBackAt: reading.handedBackAt }
+            : {}),
+        };
     } catch {
       // Asked again below.
     }
@@ -453,8 +481,8 @@ export function createComputerWaitSweep(deps: {
             return;
           }
           const { result, handedBackAt } = reading;
-          const known = (wait.continuation as { overSince?: string } | null)
-            ?.overSince;
+          const saved = continuationObject(wait.continuation)?.overSince;
+          const known = typeof saved === "string" ? saved : undefined;
           const overSince = known ?? handedBackAt ?? new Date().toISOString();
           try {
             // Reading the computer takes a while, and so does making the Bot ready: the wait may have been

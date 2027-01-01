@@ -76,13 +76,13 @@ const NOT_THE_WORK: ReadonlySet<string> = new Set([
   "update_plan",
   // 给本人看一张卡，他点了才算。
   "offer_check_in",
-  "offer_connect_computer",
   "show_app_access",
   // 只是去找本人的，和说明自己为什么不做的。
   "ask_person",
   "computer_request_help",
   "computer_request_secret",
   "computer_request_sign_in",
+  "offer_connect_computer",
   "report_refusal",
   "request_app_access",
   "request_extension",

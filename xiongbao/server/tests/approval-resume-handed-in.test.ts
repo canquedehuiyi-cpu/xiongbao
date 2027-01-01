@@ -252,10 +252,10 @@ function resumeLoop(
     crewWorks?: Promise<void>;
     /** The approval is an action step's, which the pipeline carries out itself. */
     action?: boolean;
-    /** The run waiting on it is a WakerFlow's, which can be retried from the step that failed. */
-    flow?: boolean;
     /** The goal's run that waits on the approval. */
     goalRun?: string;
+    /** The run waiting on it is a WakerFlow's, which can be retried from the step that failed. */
+    flow?: boolean;
   } = {},
 ) {
   const { row, store } = approvalRow();

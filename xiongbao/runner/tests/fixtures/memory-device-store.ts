@@ -7,15 +7,41 @@
  * not what either of them proves.
  */
 import { createHash, randomBytes } from "node:crypto";
-import type {
-  DeviceOwner,
-  DeviceRecord,
-  DeviceStore,
+import {
+  type DeviceOwner,
+  type DeviceRecord,
+  type DeviceStore,
+  normalizePairCode,
 } from "../../../server/src/devices/store";
 
-export function memoryDeviceStore() {
-  const codes = new Map<string, string>();
-  const minters = new Map<string, string>();
+const CODE_ALPHABET = "ABCDEFGHJKMNPQRSTUVWXYZ23456789";
+const CODE_LENGTH = 8;
+const CODE_TTL_MS = 600_000;
+const CANCELLED_CODE_EXPIRES_AT = new Date(0);
+
+export type MemoryPairCode = {
+  tenantId: string;
+  mintedByUserId: string | null;
+  expiresAt: Date;
+  usedAt: Date | null;
+  deviceId: string | null;
+};
+
+function mintCode(existing: ReadonlyMap<string, MemoryPairCode>): string {
+  for (let attempt = 0; attempt < 16; attempt++) {
+    const bytes = randomBytes(CODE_LENGTH);
+    const code = Array.from(
+      bytes,
+      (byte) => CODE_ALPHABET[byte % CODE_ALPHABET.length],
+    ).join("");
+    if (!existing.has(code)) return code;
+  }
+  throw new Error("Could not allocate a unique pairing code.");
+}
+
+export function memoryDeviceStore(options?: { now?: () => number }) {
+  const now = options?.now ?? Date.now;
+  const pairCodes = new Map<string, MemoryPairCode>();
   const devices = new Map<
     string,
     DeviceRecord & { tenantId: string; tokenHash: string }
@@ -36,41 +62,127 @@ export function memoryDeviceStore() {
 
   const store: DeviceStore = {
     async mintPairCode(tenantId, mintedByUserId) {
-      const code = randomBytes(4).toString("hex").toUpperCase();
-      codes.set(code, tenantId);
-      minters.set(code, mintedByUserId);
-      return { code, expiresAt: new Date(Date.now() + 600_000) };
+      const code = mintCode(pairCodes);
+      const expiresAt = new Date(now() + CODE_TTL_MS);
+      pairCodes.set(code, {
+        tenantId,
+        mintedByUserId,
+        expiresAt,
+        usedAt: null,
+        deviceId: null,
+      });
+      return { code, expiresAt };
+    },
+    async cancelPairCode(tenantId, mintedByUserId, code) {
+      const wanted = normalizePairCode(code);
+      if (!wanted) return;
+      const entry = pairCodes.get(wanted);
+      if (
+        !entry ||
+        entry.tenantId !== tenantId ||
+        entry.mintedByUserId === null ||
+        entry.mintedByUserId !== mintedByUserId ||
+        entry.usedAt !== null ||
+        entry.expiresAt.getTime() <= now()
+      )
+        return;
+      entry.expiresAt = new Date(CANCELLED_CODE_EXPIRES_AT.getTime());
+    },
+    async pairCodeStatus(tenantId, mintedByUserId, code) {
+      const wanted = normalizePairCode(code);
+      if (!wanted) return { state: "unavailable" };
+      const entry = pairCodes.get(wanted);
+      if (
+        !entry ||
+        entry.tenantId !== tenantId ||
+        entry.mintedByUserId === null ||
+        entry.mintedByUserId !== mintedByUserId
+      )
+        return { state: "unavailable" };
+      if (entry.usedAt !== null) {
+        return entry.deviceId
+          ? { state: "used", deviceId: entry.deviceId }
+          : { state: "unavailable" };
+      }
+      return entry.expiresAt.getTime() > now()
+        ? { state: "waiting" }
+        : { state: "unavailable" };
+    },
+    async pendingPairCodes(tenantId, mintedByUserId) {
+      const at = now();
+      let count = 0;
+      let latestMs = -Infinity;
+      for (const entry of pairCodes.values()) {
+        if (
+          entry.tenantId !== tenantId ||
+          entry.mintedByUserId === null ||
+          entry.mintedByUserId !== mintedByUserId ||
+          entry.usedAt !== null ||
+          entry.expiresAt.getTime() <= at
+        )
+          continue;
+        count += 1;
+        const ms = entry.expiresAt.getTime();
+        if (ms > latestMs) latestMs = ms;
+      }
+      return {
+        count,
+        latestExpiresAt: count > 0 ? new Date(latestMs) : null,
+      };
+    },
+    async cancelPendingPairCodes(tenantId, mintedByUserId) {
+      const at = now();
+      let cancelled = 0;
+      for (const entry of pairCodes.values()) {
+        if (
+          entry.tenantId !== tenantId ||
+          entry.mintedByUserId === null ||
+          entry.mintedByUserId !== mintedByUserId ||
+          entry.usedAt !== null ||
+          entry.expiresAt.getTime() <= at
+        )
+          continue;
+        entry.expiresAt = new Date(CANCELLED_CODE_EXPIRES_AT.getTime());
+        cancelled += 1;
+      }
+      return { cancelled };
     },
     async redeemPairCode(input) {
-      const tenantId = codes.get(input.code);
-      if (!tenantId) return null;
-      codes.delete(input.code);
+      const wanted = input.code.trim().toUpperCase();
+      const entry = pairCodes.get(wanted);
+      const at = now();
+      if (!entry || entry.usedAt !== null || entry.expiresAt.getTime() <= at)
+        return null;
+      entry.usedAt = new Date(at);
+      entry.deviceId = input.deviceId;
       const token = `obot_dev_${randomBytes(24).toString("hex")}`;
       const device = {
         id: crypto.randomUUID(),
-        tenantId,
+        tenantId: entry.tenantId,
         deviceId: input.deviceId,
         name: input.name,
         platform: input.platform,
         lastSeenAt: null,
-        pairedAt: new Date(),
+        pairedAt: new Date(at),
         online: false,
         // The first computer is the one employees use; a further one does not take its place.
         inUse:
-          devices.get(`${tenantId}/${input.deviceId}`)?.inUse ??
-          ![...devices.values()].some((other) => other.tenantId === tenantId),
-        pairedByUserId: minters.get(input.code) ?? null,
+          devices.get(`${entry.tenantId}/${input.deviceId}`)?.inUse ??
+          ![...devices.values()].some(
+            (other) => other.tenantId === entry.tenantId,
+          ),
+        pairedByUserId: entry.mintedByUserId,
         // The read-only folders the machine offers (F1 stage 2); a fresh pairing offers none.
         roots: [],
         // The local apps (MCP) it offers; a fresh pairing offers none.
         apps: [],
         tokenHash: hash(token),
       };
-      devices.set(`${tenantId}/${input.deviceId}`, device);
+      devices.set(`${entry.tenantId}/${input.deviceId}`, device);
       return {
         token,
         device,
-        account: `${tenantId}/${device.pairedByUserId}`,
+        account: `${entry.tenantId}/${device.pairedByUserId}`,
       };
     },
     async list(tenantId) {
@@ -87,7 +199,12 @@ export function memoryDeviceStore() {
       return "yes";
     },
     async tenantForCode(code) {
-      return codes.get(code) ?? null;
+      const wanted = code.trim().toUpperCase();
+      if (!wanted) return null;
+      const entry = pairCodes.get(wanted);
+      if (!entry || entry.usedAt !== null || entry.expiresAt.getTime() <= now())
+        return null;
+      return entry.tenantId;
     },
     async deviceForToken(token) {
       const device = byToken(token);
@@ -106,7 +223,7 @@ export function memoryDeviceStore() {
     },
     async heartbeat(tenantId, deviceId) {
       const device = devices.get(`${tenantId}/${deviceId}`);
-      if (device) device.lastSeenAt = new Date();
+      if (device) device.lastSeenAt = new Date(now());
     },
     // Enabling an app writes it on the device record; this probe enables none.
     async rememberApp() {},
@@ -124,5 +241,5 @@ export function memoryDeviceStore() {
       return false;
     },
   };
-  return { store, devices };
+  return { store, devices, pairCodes };
 }

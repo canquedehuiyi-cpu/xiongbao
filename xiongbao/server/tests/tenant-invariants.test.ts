@@ -156,8 +156,9 @@ const SRC_DOORS: Record<string, Record<string, number>> = {
   // member's frame cannot see another member's private employee; only {id, hirer, name} of a
   // device_acp row named by id leaves, and everything done with it runs in the hirer's own frame.
   // Same shape as bot-owner.ts's `ownerTenantsOfBots`; a SECURITY DEFINER lookup is the follow-up.
-  // A queued turn whose hirer was out: told in the group it was asked for in, which everyone there reads.
-  "src/agents/acp/agent.ts": { 'runAsTenant("platform"': 1 },
+  // A queued turn whose hirer was out: told in the group it was asked for in, which everyone there reads,
+  // or, by the second, marked to be told in the hirer's own conversation, once it is known to be no group.
+  "src/agents/acp/agent.ts": { 'runAsTenant("platform"': 2 },
   "src/agents/acp/external.ts": { "asPlatform(": 1 },
   "src/agents/bot-owner.ts": { "asPlatform(": 2 },
   "src/agents/handoff-runner.ts": { 'runAsTenant("platform"': 1 },
@@ -180,9 +181,11 @@ const SRC_DOORS: Record<string, Record<string, number>> = {
     "asAdminPlatform(": 4,
     'runAsTenant("platform"': 4,
   },
-  // Carrying on after an approval whose person is out: whether it was asked for in a group, by thread id
-  // alone, and ending the group's own waiting line for it, which that person can no longer see.
-  "src/approvals/resume-sweep.ts": { 'runAsTenant("platform"': 2 },
+  // Carrying on after an approval whose person is out or has left the group: whether it was asked for in
+  // a group, by thread id alone, and ending the group's own waiting line for it (strictly scoped to
+  // owner_user_id + approvalId + waiting), which that person can no longer see. The third ends the same
+  // line in a conversation's list (channels carry no tenant), by the run it names.
+  "src/approvals/resume-sweep.ts": { 'runAsTenant("platform"': 3 },
   // M3: the second is prune of everybody's check-in ledger and pings (housekeeping).
   "src/audit-retention.ts": {
     'runAsTenant("platform"': 2,
@@ -212,13 +215,13 @@ const SRC_DOORS: Record<string, Record<string, number>> = {
   // accounts are still to be gone through a second time, and the note that one has been: no request reaches them.
   "src/auth/put-out.ts": { "asPlatform(": 4 },
   "src/auth/role-writer-lifecycle.ts": { 'runAsTenant("platform"': 3 },
-  // 等本人同意新协议的那条群聊消息里，断在半路的员工的位置：认不出是谁的，所以一次看全部，只收尾这几行。
-  // A group turn whose owner was out is ended for everyone in the group; the lines name that owner. Whether
-  // that group is shared (one yes or no, by its id) is asked the same way: the owner can no longer read it.
-  "src/channels/group.ts": { 'runAsTenant("platform"': 3, "asPlatform(": 1 },
   // Once at start-up, for a deployment with a company directory: who has the entry of somebody it had
   // stopped, which an older version may have let through. Nobody's request reaches it.
   "src/auth/scim.ts": { "asPlatform(": 1 },
+  // A group turn whose owner was out is ended for everyone in the group; the lines name that owner. Whether
+  // that group is shared (one yes or no, by its id) is asked the same way: the owner can no longer read it.
+  // 等本人同意新协议的那条群聊消息里，断在半路的员工的位置：认不出是谁的，所以一次看全部，只收尾这几行。
+  "src/channels/group.ts": { 'runAsTenant("platform"': 3, "asPlatform(": 1 },
   "src/channels/summary.ts": { 'runAsTenant("platform"': 2 },
   "src/computer/policy-store.ts": { 'runAsTenant("platform"': 1 },
   "src/computer/routes.ts": { "asAdminPlatform(": 1 },
@@ -289,6 +292,9 @@ const SRC_DOORS: Record<string, Record<string, number>> = {
   // 没受到邀请的手机请求时，决定要不要提示他先登录原来的账户再绑定。
   "src/index.ts": { 'runAsTenant("platform"': 3, "asPlatform(": 12 },
   "src/memory/ingestion.ts": { 'runAsTenant("platform"': 2 },
+  // A turn that waited for a sign-in and does not go on after a disable: ends the waiting line of its
+  // conversation's list, by the run it names (channels carry no tenant).
+  "src/passwords/resume.ts": { 'runAsTenant("platform"': 1 },
   // 本人注销前问「还有没有别的管理员进得来」：只读管理员里绑着没停用的熊宝账号的有哪些人，答的只是能不能注销。
   "src/people/closure.ts": { "asPlatform(": 1 },
   // 手机派来的任务：领活的循环在 `platform` 帧领队列，每件都在自己那行的 tenant 里跑（`runAsClaimedTenant`）；
@@ -360,10 +366,10 @@ const SRC_DOORS: Record<string, Record<string, number>> = {
     'runAsTenant("system"': 2,
   },
   "src/tenant/access.ts": { 'runAsTenant("platform"': 4 },
-  // Whose ban it is, and whether another side still has the person out: read and written for them.
-  "src/tenant/bans.ts": { 'runAsTenant("platform"': 2 },
   // `actAs` itself: one transaction's statements, moved into the frame its caller names.
   "src/tenant/act-as.ts": { "set_config('app.tenant_id', ${tenant}": 1 },
+  // Whose ban it is, and whether another side still has the person out: read and written for them.
+  "src/tenant/bans.ts": { 'runAsTenant("platform"': 2 },
   // `asPlatform` itself.
   "src/tenant/context.ts": { 'runAsTenant("platform"': 1 },
   // Letting somebody back in ends what they had waiting, in the `platform` transaction that lifts the ban.
@@ -399,19 +405,19 @@ const SRC_DOORS: Record<string, Record<string, number>> = {
   "src/work/queue.ts": { 'runAsTenant("platform"': 6 },
   // 熊宝账号：来的人还没有会话，凭一次性票据或部署的服务密钥，所以按账号 id 找对应用户、建用户、开会话和
   // 巡查该核对谁都在 `platform` 帧；换套餐、留痕和更新对应关系在这个人自己的帧里。
+  // 管理员按编号邀请熊宝账号前，问这个编号是不是已经是成员：只读对应的用户 id，答的只有「已是成员」或「已停用」。
+  "src/xiongbao-account/invitee.ts": { "asPlatform(": 1 },
   // 绑定现有账户：没走完的绑定、登录和停用名单是部署的表，谁占着一个账号要跨人看，所以整笔在 `platform` 帧。
   // `actAs` 只在那笔事务里换帧：问让出账号的空工作区用没用过，和给绑定的人留痕，都在各自的帧里。
   "src/xiongbao-account/link.ts": { "actAs(": 3, "asPlatform(": 7 },
   "src/xiongbao-account/link-routes.ts": { "asPlatform(": 2 },
   "src/xiongbao-account/service.ts": { "actAs(": 2, "asPlatform(": 9 },
-  // 管理员按编号邀请熊宝账号前，问这个编号是不是已经是成员：只读对应的用户 id，答的只有「已是成员」或「已停用」。
-  "src/xiongbao-account/invitee.ts": { "asPlatform(": 1 },
-  // 目录解掉一个人的熊宝账号（`directory-eviction.ts`）的那一笔里：先以本人停下他安排的事，再以 platform 记下断开的时刻。
-  "src/xiongbao-account/unbound.ts": { "actAs(": 2 },
   // 会话和登录用的一次性码是部署的身份表，没有 tenant；认会话时还没有人的帧。只按会话 id、一次性码或用户 id
   // 查登录方式和有没有绑熊宝账号，不读任何人的内容。轮到一项排队的活时还多查一次：它是不是断开前就排着的，只取这一笔。
   "src/xiongbao-account/desktop-sign-in.ts": { "asPlatform(": 2 },
   "src/xiongbao-account/sign-in.ts": { "asPlatform(": 6 },
+  // 公司目录踢出时在同一笔事务里切进这个人的帧停掉他的活，再切回 platform。
+  "src/xiongbao-account/unbound.ts": { "actAs(": 2 },
   // 切换到只留熊宝账号登录前，在全部署里找会进不来的人，只取用户 id、邮箱和绑着的账号 id；切换过的记录是部署设置。
   "src/xiongbao-account/only.ts": { "asPlatform(": 8 },
   "src/xiongbao-account/session.ts": { "asPlatform(": 1 },

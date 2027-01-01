@@ -11,6 +11,7 @@ import { StrictMode, useState } from "react";
 import {
   ComputerChatControls,
   ComputerControlButton,
+  computerControlMode,
 } from "@/components/computer/computer-controls";
 import type { ControlState } from "@/lib/computers/control";
 import { queryClient } from "@/query-client";
@@ -322,4 +323,163 @@ test("both controls stay disabled while the current browser action drains", asyn
   ).toBe(true);
   fireEvent.click(view.chat.getByRole("button", { name: "接管" }));
   expect(backend.calls.filter((call) => call.body)).toHaveLength(0);
+});
+
+test("computerControlMode skips polling only when explicitly unpaired in device mode with no cloud computer", () => {
+  const offline = {
+    id: "dev-1",
+    deviceId: "d1",
+    name: "我的笔记本",
+    platform: "darwin",
+    online: false,
+    pairedAt: "2026-12-01T00:00:00Z",
+    lastSeenAt: null,
+    roots: [],
+    apps: [],
+  };
+  // Confirmed unpaired for owner in device mode (no cloud computer).
+  expect(
+    computerControlMode({
+      computerId: "bot-1",
+      employeesRunOn: "device",
+      capabilitiesError: false,
+      ownedByViewer: true,
+      devices: [],
+    }),
+  ).toBe("unpaired");
+  // Confirmed unpaired for non-owner ONLY when server explicitly sets unpaired: true.
+  expect(
+    computerControlMode({
+      computerId: "bot-1",
+      employeesRunOn: "device",
+      capabilitiesError: false,
+      ownedByViewer: false,
+      sidebarEnvironment: { kind: "device", unpaired: true },
+    }),
+  ).toBe("unpaired");
+  // Paired device offline: MUST keep polling.
+  expect(
+    computerControlMode({
+      computerId: "bot-1",
+      employeesRunOn: "device",
+      capabilitiesError: false,
+      ownedByViewer: true,
+      devices: [offline],
+    }),
+  ).toBe("poll");
+  // Stale/conflicting sidebar naming a device: fail closed and keep polling.
+  expect(
+    computerControlMode({
+      computerId: "bot-1",
+      employeesRunOn: "device",
+      capabilitiesError: false,
+      ownedByViewer: true,
+      sidebarEnvironment: { kind: "device", deviceName: "旧电脑" },
+      devices: [],
+    }),
+  ).toBe("poll");
+  // Unknown/loading capabilities: checking (not unpaired).
+  expect(
+    computerControlMode({
+      computerId: "bot-1",
+      employeesRunOn: undefined,
+      capabilitiesError: false,
+      ownedByViewer: true,
+    }),
+  ).toBe("checking");
+  // Capabilities error, devices error, sidebar error, cloud mode, non-owner without confirmation: ALL poll.
+  expect(
+    computerControlMode({
+      computerId: "bot-1",
+      employeesRunOn: undefined,
+      capabilitiesError: true,
+      ownedByViewer: true,
+    }),
+  ).toBe("poll");
+  expect(
+    computerControlMode({
+      computerId: "bot-1",
+      employeesRunOn: "device",
+      capabilitiesError: false,
+      ownedByViewer: true,
+      devicesError: true,
+    }),
+  ).toBe("poll");
+  expect(
+    computerControlMode({
+      computerId: "bot-1",
+      employeesRunOn: "device",
+      capabilitiesError: false,
+      ownedByViewer: true,
+      devices: [],
+      sidebarError: true,
+    }),
+  ).toBe("poll");
+  expect(
+    computerControlMode({
+      computerId: "bot-1",
+      employeesRunOn: "cloud",
+      capabilitiesError: false,
+      ownedByViewer: true,
+      devices: [],
+    }),
+  ).toBe("poll");
+  expect(
+    computerControlMode({
+      computerId: "bot-1",
+      employeesRunOn: "device",
+      capabilitiesError: false,
+      ownedByViewer: false,
+      sidebarEnvironment: { kind: "device" },
+    }),
+  ).toBe("poll");
+});
+
+test("unpaired ComputerChatControls shows 未连接 with zero /control polls and no red alert, while poll mode keeps 503 protection", async () => {
+  const hits: string[] = [];
+  globalThis.fetch = Object.assign(
+    async (url: Parameters<typeof fetch>[0]) => {
+      hits.push(String(url));
+      return Response.json({ error: "offline" }, { status: 503 });
+    },
+    { preconnect: () => undefined },
+  );
+
+  const unpairedView = render(
+    <ComputerChatControls
+      computerId="unpaired-bot"
+      controlMode="unpaired"
+      open={false}
+      onOpenChange={() => {}}
+    />,
+  );
+  const btn = unpairedView.getByRole("button", { name: "未连接电脑" });
+  expect(btn.textContent).toContain("未连接");
+  expect(btn.hasAttribute("disabled")).toBe(true);
+  expect(unpairedView.queryByRole("alert")).toBeNull();
+  expect(unpairedView.queryByRole("button", { name: "接管" })).toBeNull();
+  await new Promise((resolve) => setTimeout(resolve, 60));
+  expect(hits.filter((path) => path.includes("/control"))).toHaveLength(0);
+  unpairedView.unmount();
+
+  const polledView = render(
+    <ComputerChatControls
+      computerId="offline-paired-bot"
+      controlMode="poll"
+      open={false}
+      onOpenChange={() => {}}
+    />,
+  );
+  await waitFor(() => {
+    expect(
+      hits.filter((path) => path.includes("/offline-paired-bot/control"))
+        .length,
+    ).toBeGreaterThanOrEqual(1);
+    expect(polledView.getByRole("alert").textContent).toContain(
+      "没能确认浏览器由谁操作，输入已暂停",
+    );
+  });
+  expect(
+    polledView.getByRole("button", { name: "接管" }).hasAttribute("disabled"),
+  ).toBe(true);
 });

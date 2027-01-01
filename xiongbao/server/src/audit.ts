@@ -974,11 +974,14 @@ export function goesOn(
   waited: { initiator?: AuditInitiator | undefined; runId?: string },
   cameBack: { at?: string; said?: true } | undefined,
 ): Resumed | undefined {
+  const before = waited.initiator?.resumed;
+  // What they had told it by then they have told it still (`switchedOffBy` in agents/run-mode.ts).
+  if (cameBack && !cameBack.said && before?.said) {
+    const saidAt = before.saidAt ?? before.at;
+    return { ...cameBack, said: true, ...(saidAt ? { saidAt } : {}) };
+  }
   if (cameBack) return cameBack;
-  return (
-    waited.initiator?.resumed ??
-    (waited.runId ? { turn: waited.runId } : undefined)
-  );
+  return before ?? (waited.runId ? { turn: waited.runId } : undefined);
 }
 
 /** The initiator of a turn that is carried on: the one it had, and how it goes on ({@link goesOn}). */

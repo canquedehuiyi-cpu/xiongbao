@@ -2,7 +2,9 @@ import { describe, expect, test } from "bun:test";
 import {
   providerName,
   signInWith,
+  signInWithEmail,
   signInWithEmailDomain,
+  signUpWithEmail,
 } from "@/lib/auth/client";
 
 /*
@@ -231,6 +233,90 @@ describe("signInWithEmailDomain", () => {
         error: null,
       })),
     ).resolves.toBeUndefined();
+  });
+});
+
+/**
+ * Whoever is turned away at the password form reads why in Chinese, also where the refusal was written in
+ * English: by Better Auth, or by our own server, which sends a code with it. Every answer here is one the
+ * server gives today.
+ */
+describe("a password that is refused", () => {
+  type Refusal = { code?: string; message?: string; status?: number };
+  const refused = (way: "in" | "up", error: Refusal) =>
+    (way === "in"
+      ? signInWithEmail("someone@company.com", "password", async () => ({
+          error,
+        }))
+      : signUpWithEmail(
+          { name: "新人", email: "someone@company.com", password: "password" },
+          async () => ({ error }),
+        )
+    ).then(
+      () => "let in",
+      (caught: Error) => caught.message,
+    );
+
+  test.each([
+    [
+      {
+        code: "INVALID_EMAIL_OR_PASSWORD",
+        message: "Invalid email or password",
+      },
+      "邮箱或密码不对。",
+    ],
+    [
+      {
+        code: "access_removed",
+        message: "Your access to XiongBao Work has been removed.",
+      },
+      "这个账号已停用，请联系管理员。",
+    ],
+    [
+      {
+        code: "email_domain_refused",
+        message: "This deployment doesn't accept that email domain.",
+      },
+      "这里不接受这个邮箱。请用公司的邮箱登录，或联系管理员。",
+    ],
+    [
+      {
+        status: 429,
+        message: "Too many requests. Please try again later.",
+      },
+      "试得太频繁了，请过一会儿再试。",
+    ],
+    [
+      { message: "Internal Server Error" },
+      "没能登录。请再试一次，还是不行就联系管理员。",
+    ],
+    [{}, "没能登录。请再试一次，还是不行就联系管理员。"],
+  ] as [Refusal, string][])("signing in, %j", async (error, said) => {
+    expect(await refused("in", error)).toBe(said);
+  });
+
+  test.each([
+    [
+      {
+        code: "USER_ALREADY_EXISTS_USE_ANOTHER_EMAIL",
+        message: "User already exists. Use another email.",
+      },
+      "这个邮箱已经有账号了，请直接登录。",
+    ],
+    [
+      { message: "Failed to create user" },
+      "没能创建账号。请再试一次，还是不行就联系管理员。",
+    ],
+  ] as [Refusal, string][])("registering, %j", async (error, said) => {
+    expect(await refused("up", error)).toBe(said);
+  });
+
+  test("what the server wrote in Chinese is said as it is, whatever its code", async () => {
+    const message = "这张邀请已经用过了。请联系管理员重新邀请。";
+    for (const way of ["in", "up"] as const)
+      expect(await refused(way, { code: "signup_closed", message })).toBe(
+        message,
+      );
   });
 });
 

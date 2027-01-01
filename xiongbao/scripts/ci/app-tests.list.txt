@@ -186,6 +186,7 @@ tests/channel-avatar-portrait.test.tsx
 tests/channel-chat-next-step.test.tsx
 tests/channel-chat.test.ts
 tests/channel-dispatch-composer.test.tsx
+tests/channel-error-retry.test.tsx
 tests/channel-event-patch.test.ts
 tests/channel-failed-run-restore.test.tsx
 tests/channel-history-notice.test.ts
@@ -686,6 +687,7 @@ tests/wakers-screen.test.tsx
 tests/web-visible-names.test.ts
 tests/wechat-binding.test.tsx
 tests/what-if.test.tsx
+tests/work-queue-restore.test.tsx
 tests/workbench-chat-style.test.tsx
 tests/workbench-command-palette.test.tsx
 tests/workbench-contacts.test.tsx

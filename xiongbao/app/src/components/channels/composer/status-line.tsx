@@ -14,6 +14,7 @@ import {
   agentReadinessQueryOptions,
 } from "@/lib/agents/readiness";
 import { type AppAccess, botAppsQueryOptions } from "@/lib/app-access/queries";
+import { currentUserQueryOptions } from "@/lib/auth/queries";
 import { useSettingsAudience } from "@/lib/settings/audience";
 import {
   appStatusLine,
@@ -54,12 +55,12 @@ export function executionPlaceOf(
   agent: Pick<AgentProfile, "builtIn" | "external">,
   environment?: Pick<
     SidebarEnvironment,
-    "kind" | "deviceName" | "online" | "ownComputer"
+    "kind" | "deviceName" | "online" | "ownComputer" | "unpaired"
   > | null,
 ): string {
   const paired = () => {
     const name = environment?.deviceName;
-    if (!name) return "已配对电脑";
+    if (!name) return environment?.unpaired ? "未连接" : "已配对电脑";
     return environment?.online === false
       ? `已配对电脑：${name}（不在线）`
       : `已配对电脑：${name}`;
@@ -172,7 +173,12 @@ export function ComposerStatusLine({
   const status = useAppStatus([agent]);
   const [open, setOpen] = useState<string | null>(null);
   const panelId = useId();
-  const leave = () => saveReturnPoint(channelId);
+  const accountId = useQuery({
+    ...currentUserQueryOptions(),
+    enabled: false,
+  }).data?.id;
+  const leave = () =>
+    saveReturnPoint(channelId, accountId ? { accountId } : undefined);
 
   const capabilities: Capability[] = [];
   if (readiness.error) {

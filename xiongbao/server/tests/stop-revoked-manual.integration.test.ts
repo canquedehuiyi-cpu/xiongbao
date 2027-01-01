@@ -187,3 +187,99 @@ for (const [before, after] of [
       ...(await owner`SELECT id FROM signup_invitations WHERE accepted_at IS NULL AND revoked_at IS NULL`),
     ]).toEqual([]);
   });
+
+test("恢复事务让未用的配对码失效并保留已消费记录，restore-verify-devices 校验新旧库及权限前提", async () => {
+  const verifySql =
+    /<!-- restore-verify-devices:start -->\s*```sql\n([\s\S]*?)\n```\s*<!-- restore-verify-devices:end -->/.exec(
+      manual,
+    )?.[1];
+  if (!verifySql) throw new Error("手册里没有 restore-verify-devices 这一段");
+  const restore = fedToPsql("restore");
+  const loads = "\\copy kept from /tmp/revoked.tsv";
+  if (!restore.includes(loads)) throw new Error("装名单的那一句变了样");
+
+  await owner.unsafe("SELECT set_config('app.tenant_id', 'platform', false)");
+  await owner.unsafe(
+    "DELETE FROM sessions; DELETE FROM signup_invitations; DELETE FROM device_pair_codes; DELETE FROM registered_devices; DELETE FROM revoked_access;",
+  );
+  await owner`INSERT INTO users (id, name, email) VALUES ('pair-owner', 'p', 'pair-owner@example.test') ON CONFLICT DO NOTHING`;
+  await owner`INSERT INTO sessions (id, token, user_id, expires_at) VALUES ('sess-pair', 'tok-pair', 'pair-owner', now() + interval '1 day')`;
+  await owner`INSERT INTO device_pair_codes (code, tenant_id, minted_by_user_id, expires_at, used_at, device_id) VALUES
+    ('TESTWXYZ', 'pair-owner', 'pair-owner', now() + interval '10 minutes', NULL, NULL),
+    ('TESTKEEP', 'pair-owner', 'pair-owner', now() + interval '10 minutes', NULL, NULL),
+    ('TESTSPNT', 'pair-owner', 'pair-owner', now() + interval '10 minutes', now(), 'dev-before')`;
+  await owner`INSERT INTO registered_devices (tenant_id, device_id, name, token_hash, paired_by_user_id)
+    VALUES ('pair-owner', 'dev-before', 'rehearsal-device', 'rehearsal-token-hash', 'pair-owner')`;
+
+  // Execute the verbatim restore SQL with an empty revoked.tsv.
+  await owner.unsafe(restore.replace(loads, "")).simple();
+  await owner.unsafe("DROP TABLE IF EXISTS kept");
+
+  expect([
+    ...(await owner`SELECT code, used_at IS NOT NULL AS used, expires_at = to_timestamp(0) AS invalidated, device_id
+      FROM device_pair_codes ORDER BY code`),
+  ]).toEqual([
+    { code: "TESTKEEP", used: false, invalidated: true, device_id: null },
+    {
+      code: "TESTSPNT",
+      used: true,
+      invalidated: false,
+      device_id: "dev-before",
+    },
+    { code: "TESTWXYZ", used: false, invalidated: true, device_id: null },
+  ]);
+
+  // Execute verbatim restore-verify-devices as owner (superuser): returns summary + device row.
+  const ownerResults = (await owner.unsafe(verifySql).simple()) as unknown[];
+  const rows = ownerResults.filter(
+    (entry): entry is Array<Record<string, unknown>> =>
+      Array.isArray(entry) && entry.length > 0,
+  );
+  expect(rows).toHaveLength(2);
+  expect(rows[0]).toEqual([
+    {
+      live_sessions: "0",
+      live_unused_pair_codes: "0",
+      spent_pair_codes: "1",
+      restored_devices: "1",
+    },
+  ]);
+  expect(rows[1]).toEqual([
+    expect.objectContaining({
+      tenant_id: "pair-owner",
+      device_id: "dev-before",
+      name: "rehearsal-device",
+      paired_by_user_id: "pair-owner",
+    }),
+  ]);
+
+  // Negative permission premise: the non-superuser, NOBYPASSRLS suite role must fail rather than return 0.
+  const appUrl = new URL(process.env.TEST_DATABASE_URL ?? "");
+  appUrl.pathname = `/${disposable.databaseName}`;
+  const app = new SQL(appUrl.toString(), { max: 1 });
+  try {
+    await expect(app.unsafe(verifySql).simple()).rejects.toThrow(
+      /row-level security/i,
+    );
+  } finally {
+    await app.end();
+  }
+
+  // Old-DB premise: without device_pair_codes, restore still succeeds via undefined_table handler,
+  // while raw restore-verify-devices fails loudly so operators know to skip those subqueries.
+  await owner.unsafe(
+    "ALTER TABLE public.device_pair_codes RENAME TO device_pair_codes_hidden",
+  );
+  try {
+    await owner.unsafe(restore.replace(loads, "")).simple();
+    await owner.unsafe("DROP TABLE IF EXISTS kept");
+    await expect(owner.unsafe(verifySql).simple()).rejects.toThrow(
+      /device_pair_codes/,
+    );
+  } finally {
+    await owner.unsafe("ROLLBACK").catch(() => {});
+    await owner.unsafe(
+      "ALTER TABLE public.device_pair_codes_hidden RENAME TO device_pair_codes",
+    );
+  }
+});

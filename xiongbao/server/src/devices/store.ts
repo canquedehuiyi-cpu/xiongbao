@@ -31,8 +31,30 @@ const DEVICE_TOKEN_PREFIX = "obot_dev_";
 /** Pairing codes are read aloud and typed once, so they stay short and unmistakable. */
 const CODE_ALPHABET = "ABCDEFGHJKMNPQRSTUVWXYZ23456789";
 const CODE_LENGTH = 8;
+const CODE_PATTERN = new RegExp(`^[${CODE_ALPHABET}]{${CODE_LENGTH}}$`);
+/** Epoch expiry marks a cancelled unused code invalid even against a redeem that read `now()` earlier. */
+const CANCELLED_CODE_EXPIRES_AT = new Date(0);
 /** How long a code survives unspent. Long enough to copy, short enough to be nothing by morning. */
 const CODE_TTL_MS = 10 * 60 * 1000;
+
+/** Trim and uppercase a candidate pairing code, or return null when its format is invalid. */
+export function normalizePairCode(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const normalized = value.trim().toUpperCase();
+  return CODE_PATTERN.test(normalized) ? normalized : null;
+}
+
+/** Exact status of one pairing code visible strictly to the tenant and user who minted it. */
+export type PairCodeStatus =
+  | { state: "waiting" }
+  | { state: "used"; deviceId: string }
+  | { state: "unavailable" };
+
+/** Aggregate count and latest expiry of a user's own unused live pairing codes, without revealing codes. */
+export type PendingPairCodes = {
+  count: number;
+  latestExpiresAt: Date | null;
+};
 
 export type DeviceRecord = {
   id: string;
@@ -169,6 +191,48 @@ export type DeviceStore = {
     tenantId: string,
     mintedByUserId: string,
   ) => Promise<{ code: string; expiresAt: Date }>;
+  /**
+   * Atomically expire one unused pairing code minted by this user in this tenant.
+   *
+   * Leaves the row intact, never touches used codes, other codes, or paired devices, and sets
+   * `expires_at` to the Unix epoch so even a concurrent redeem started before cancellation sees it
+   * as expired once it acquires the row lock.
+   */
+  cancelPairCode: (
+    tenantId: string,
+    mintedByUserId: string,
+    code: string,
+  ) => Promise<void>;
+  /**
+   * Read the exact state of one pairing code visible strictly to the tenant and user who minted it.
+   *
+   * Returns `"waiting"` only for an own unused live code, `"used"` with the admitted `deviceId` only
+   * for an own consumed code, and `"unavailable"` for everything else (missing, expired, cancelled,
+   * another tenant's, or another minter's code).
+   */
+  pairCodeStatus: (
+    tenantId: string,
+    mintedByUserId: string,
+    code: string,
+  ) => Promise<PairCodeStatus>;
+  /**
+   * Count and report the latest expiry of this user's own unused live pairing codes in this tenant,
+   * without returning plaintext codes.
+   */
+  pendingPairCodes: (
+    tenantId: string,
+    mintedByUserId: string,
+  ) => Promise<PendingPairCodes>;
+  /**
+   * Atomically expire every unused live pairing code minted by this user in this tenant.
+   *
+   * Sets `expires_at` to the Unix epoch without deleting rows, touching used codes, other users' or
+   * tenants' codes, unattributed rows, or registered devices, and never reads plaintext codes back.
+   */
+  cancelPendingPairCodes: (
+    tenantId: string,
+    mintedByUserId: string,
+  ) => Promise<{ cancelled: number }>;
   /**
    * Turn a code into a device, and return the token exactly once.
    *
@@ -572,15 +636,15 @@ export function createDeviceStore(
   options?: {
     /** Paired again: its old connection is closed, and what it is doing goes on. */
     onRevoked?: (target: { tenantId: string; deviceId: string }) => void;
+    /** What waited for these computers was given up with a press on a card: its conversation is to be told. */
+    onGivenUp?: (computers: DispatchTarget[]) => void;
+    /** The person goes on with this computer, in a conversation with these employees. */
+    onMoved?: (agentIds: string[], target: DispatchTarget) => void;
     /** Taken away by its owner: what it is doing is stopped, then its connection is closed. */
     onRemoved?: (target: {
       tenantId: string;
       deviceId: string;
     }) => Promise<void>;
-    /** What waited for these computers was given up with a press on a card: its conversation is to be told. */
-    onGivenUp?: (computers: DispatchTarget[]) => void;
-    /** The person goes on with this computer, in a conversation with these employees. */
-    onMoved?: (agentIds: string[], target: DispatchTarget) => void;
   },
 ): DeviceStore {
   const revoke = (target: { tenantId: string; deviceId: string }) =>
@@ -632,6 +696,107 @@ export function createDeviceStore(
           .values({ code, tenantId, mintedByUserId, expiresAt }),
       );
       return { code, expiresAt };
+    },
+
+    async cancelPairCode(tenantId, mintedByUserId, code) {
+      const wanted = normalizePairCode(code);
+      if (!wanted) return;
+      await runAsTenant(tenantId, () =>
+        database
+          .update(devicePairCodes)
+          .set({ expiresAt: CANCELLED_CODE_EXPIRES_AT })
+          .where(
+            and(
+              eq(devicePairCodes.code, wanted),
+              eq(devicePairCodes.tenantId, tenantId),
+              eq(devicePairCodes.mintedByUserId, mintedByUserId),
+              isNull(devicePairCodes.usedAt),
+              gt(devicePairCodes.expiresAt, sql<Date>`now()`),
+            ),
+          ),
+      );
+    },
+
+    async pairCodeStatus(tenantId, mintedByUserId, code) {
+      const wanted = normalizePairCode(code);
+      if (!wanted) return { state: "unavailable" };
+      const [row] = await runAsTenant(tenantId, () =>
+        database
+          .select({
+            usedAt: devicePairCodes.usedAt,
+            deviceId: devicePairCodes.deviceId,
+            live: sql<boolean>`${devicePairCodes.expiresAt} > now()`,
+          })
+          .from(devicePairCodes)
+          .where(
+            and(
+              eq(devicePairCodes.code, wanted),
+              eq(devicePairCodes.tenantId, tenantId),
+              eq(devicePairCodes.mintedByUserId, mintedByUserId),
+            ),
+          )
+          .limit(1),
+      );
+      if (!row) return { state: "unavailable" };
+      if (row.usedAt !== null) {
+        return row.deviceId
+          ? { state: "used", deviceId: row.deviceId }
+          : { state: "unavailable" };
+      }
+      return row.live === true
+        ? { state: "waiting" }
+        : { state: "unavailable" };
+    },
+
+    async pendingPairCodes(tenantId, mintedByUserId) {
+      const [row] = await runAsTenant(tenantId, () =>
+        database
+          .select({
+            count: sql<number>`count(*)::int`,
+            latestExpiresAt: sql<
+              Date | string | null
+            >`max(${devicePairCodes.expiresAt})`,
+          })
+          .from(devicePairCodes)
+          .where(
+            and(
+              eq(devicePairCodes.tenantId, tenantId),
+              eq(devicePairCodes.mintedByUserId, mintedByUserId),
+              isNull(devicePairCodes.usedAt),
+              gt(devicePairCodes.expiresAt, sql<Date>`now()`),
+            ),
+          ),
+      );
+      const count = row?.count ?? 0;
+      const latest =
+        count > 0 && row?.latestExpiresAt
+          ? row.latestExpiresAt instanceof Date
+            ? row.latestExpiresAt
+            : new Date(row.latestExpiresAt)
+          : null;
+      return {
+        count,
+        latestExpiresAt:
+          latest && Number.isFinite(latest.getTime()) ? latest : null,
+      };
+    },
+
+    async cancelPendingPairCodes(tenantId, mintedByUserId) {
+      const updated = await runAsTenant(tenantId, () =>
+        database
+          .update(devicePairCodes)
+          .set({ expiresAt: CANCELLED_CODE_EXPIRES_AT })
+          .where(
+            and(
+              eq(devicePairCodes.tenantId, tenantId),
+              eq(devicePairCodes.mintedByUserId, mintedByUserId),
+              isNull(devicePairCodes.usedAt),
+              gt(devicePairCodes.expiresAt, sql<Date>`now()`),
+            ),
+          )
+          .returning({ one: sql<number>`1` }),
+      );
+      return { cancelled: updated.length };
     },
 
     async redeemPairCode(input, quota) {

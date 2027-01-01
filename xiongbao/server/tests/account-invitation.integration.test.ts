@@ -1412,7 +1412,7 @@ test("排着队时协议换了版本：任务不开工、不花钱，写明还�
     error: {
       code: "consent_required",
       counted: false,
-      message: expect.stringContaining("次数已经退回"),
+      message: expect.stringMatching(/^要重新确认.*次数已经退回/),
     },
   });
   const { today, month } = await call("getQuota");
@@ -1521,7 +1521,7 @@ test("做到一半被重启打断、协议又改了版的：不再开工，仍�
     error: {
       code: "consent_required",
       counted: true,
-      message: expect.stringContaining("仍算一次"),
+      message: expect.stringMatching(/^要重新确认.*仍算一次.*会再算一次/),
     },
   });
   expect(await used(userId)).toEqual({ today: 1, month: 1 });
@@ -1758,6 +1758,61 @@ test("换协议时总开关关着、没停多久：还没同意的退回没开�
   });
 });
 
+test("停了不到 15 分钟的不收：接着做，只算一次", async () => {
+  const { userId } = await phonePerson();
+  const { id } = await unstarted(userId);
+  await quietFor(userId, id, 14 * 60_000);
+  await runner.sweep();
+  await runner.idle();
+  expect((await store.get(userId, id))?.status).toBe("succeeded");
+  expect(await used(userId)).toEqual({ today: 1, month: 1 });
+});
+
+test("本人取消、删除还没开工的：次数不退", async () => {
+  const { userId, call } = await phonePerson();
+  const [cancelled, deleted] = [
+    await unstarted(userId),
+    await unstarted(userId),
+  ];
+  await call("cancelTask", { taskId: cancelled.id });
+  await call("deleteTask", { taskId: deleted.id });
+  expect(await used(userId)).toEqual({ today: 2, month: 2 });
+});
+
+test("退次数没写成，这件就还没结束：下一次巡查再收，再退", async () => {
+  const { userId } = await phonePerson();
+  const { id } = await unstarted(userId);
+  await quietFor(userId, id, LONG);
+  const failing = createPhoneTaskStore({
+    database: {
+      transaction: (work: (transaction: unknown) => Promise<unknown>) =>
+        database.transaction((transaction) =>
+          work(
+            new Proxy(transaction, {
+              get: (target, key) =>
+                key === "update"
+                  ? (table: typeof phoneTasks) => {
+                      if ((table as unknown) === usageCounters)
+                        throw new Error("lost the database");
+                      return target.update(table);
+                    }
+                  : Reflect.get(target, key),
+            }),
+          ),
+        ),
+    } as unknown as typeof database,
+    quota: createQuotaService(database),
+    config: { perDay: new Map(), maxActive: 1, retentionDays: 7 },
+  });
+  await expect(failing.stopShort(userId, id, "interrupted")).rejects.toThrow(
+    "lost the database",
+  );
+  expect((await store.get(userId, id))?.status).toBe("queued");
+  await runner.sweep();
+  expect((await store.get(userId, id))?.errorCode).toBe("interrupted");
+  expect(await used(userId)).toEqual({ today: 0, month: 0 });
+});
+
 test("巡查列出来以后才开工的：不收，接着做，照算一次", async () => {
   const { userId } = await phonePerson();
   const { id } = await unstarted(userId);
@@ -1808,7 +1863,7 @@ test("没换协议、停机太久：没开工的退回当天和当月的次数�
     error: {
       code: "interrupted",
       counted: false,
-      message: expect.stringContaining("次数已经退回"),
+      message: expect.stringMatching(/^服务中断.*次数已经退回/),
     },
   });
   expect(await call("getTask", { taskId: cut.id })).toMatchObject({
@@ -1816,7 +1871,7 @@ test("没换协议、停机太久：没开工的退回当天和当月的次数�
     error: {
       code: "interrupted",
       counted: true,
-      message: expect.stringContaining("仍算一次"),
+      message: expect.stringMatching(/^服务中断.*仍算一次.*会再算一次/),
     },
   });
   expect(await call("createTask", sent)).toMatchObject({

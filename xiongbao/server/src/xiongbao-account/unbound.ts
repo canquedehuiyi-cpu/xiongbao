@@ -35,6 +35,7 @@ export const createUnboundCut =
   ): Promise<() => Promise<void>> => {
     const runs: Parameters<typeof deps.abortRun>[0][] = [];
     await actAs(transaction, userId);
+    await noteCutAt(transaction, userId);
     await endWikiAtCut(transaction, userId);
     const after = await deps.takeBackUndone(transaction, userId);
     await noteToGoThrough(transaction, userId);
@@ -49,7 +50,6 @@ export const createUnboundCut =
       userId,
     );
     await actAs(transaction, "platform");
-    await noteCutAt(transaction, userId);
     return async () => {
       endRunsAtCut(userId);
       for (const step of [

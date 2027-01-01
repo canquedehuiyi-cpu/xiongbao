@@ -9,7 +9,7 @@
 import { afterAll, beforeAll, expect, test } from "bun:test";
 import { randomUUID } from "node:crypto";
 import { type BaseEvent, EventType, type RunAgentInput } from "@ag-ui/client";
-import { and, eq, isNotNull } from "drizzle-orm";
+import { and, eq, isNotNull, sql } from "drizzle-orm";
 import { concat, defer, ignoreElements, type Observable, of } from "rxjs";
 import { checkRunningTurnsForTests } from "../src/agents/lifecycle";
 import { createPersonResponseTick } from "../src/approvals/person-response-sweep";
@@ -40,9 +40,10 @@ import { createDelivery } from "../src/tasks/delivery";
 import { accessLost } from "../src/tenant/access";
 import { asPlatform, runAsTenant } from "../src/tenant/context";
 import { withSignInFrame } from "../src/tenant/sign-in-frame";
-import { VOIDED_ACTION_REASONS } from "../src/tenant/voided";
+import { VOIDED_ACTION_REASONS, VOIDED_REASON } from "../src/tenant/voided";
 import { oneAtATime } from "../src/threads/one-at-a-time";
 import { PostgresAgentRunner } from "../src/threads/postgres-runner";
+import { asPersonChat } from "../src/threads/unattended-card";
 import { createWorkQueue } from "../src/work/queue";
 import {
   asking,
@@ -126,7 +127,7 @@ class AsksThem extends SaysAll {
 async function carriedOn(
   w: World,
   stops: (typeof STOPS)[number] | typeof ASKS,
-  { lost = false } = {},
+  { lost = false, followed = true } = {},
 ) {
   const { id, bot } = w;
   const threadId = `thread-${id}`;
@@ -157,13 +158,15 @@ async function carriedOn(
     executorAgentId: bot,
     channelRef: threadId,
   })) as string;
-  await delivery.accept(id, card, {
-    runId: first,
-    threadRef: threadId,
-    dueAt: null,
-    actor: `agent:${bot}`,
-  } as never);
-  await delivery.runEnded(id, card, { runId: first, failed: false });
+  if (followed) {
+    await delivery.accept(id, card, {
+      runId: first,
+      threadRef: threadId,
+      dueAt: null,
+      actor: `agent:${bot}`,
+    } as never);
+    await delivery.runEnded(id, card, { runId: first, failed: false });
+  }
   const face = () =>
     own(async () => {
       const [row] = await database
@@ -218,8 +221,9 @@ async function carriedOn(
 
   /** 又一轮挂在这张卡上，要做第 `n` 个动作，停下来等他批准。 */
   const wants = async (n: number) => {
-    const runId = randomUUID();
-    await delivery.attachRun(id, card, runId);
+    // 没人跟的卡就是开它的那一轮自己的。
+    const runId = followed ? randomUUID() : first;
+    if (followed) await delivery.attachRun(id, card, runId);
     const { id: approvalId } = await own(() =>
       store.open(
         approvalAction({
@@ -233,7 +237,7 @@ async function carriedOn(
       ),
     );
     await until(face, (row) => row?.pending === approvalId);
-    await delivery.runEnded(id, card, { runId, failed: false });
+    if (followed) await delivery.runEnded(id, card, { runId, failed: false });
     return runId;
   };
   const round = await wants(1);
@@ -275,8 +279,9 @@ async function carriedOn(
       })(request),
   });
   const signIns = signInsOf(w, afterSignIn.answered);
-  let goesOn =
-    stops === "又请他批准"
+  /** 接着做的一轮，做到这里又停下来等他。 */
+  const stopsAt = async (at: typeof stops) =>
+    at === "又请他批准"
       ? createTurnRunner({
           ...w.ports,
           buildAgentFor: async () => new SendsAgain({ agentId: bot }),
@@ -292,7 +297,7 @@ async function carriedOn(
               },
             ] as never,
         })
-      : stops === ASKS
+      : at === ASKS
         ? createTurnRunner({
             ...w.ports,
             // 和 index.ts 一样：一轮说完了还留着问题的，卡停在那个问题上。
@@ -306,9 +311,10 @@ async function carriedOn(
         : (
             await asking(w, {
               maxMs: 0,
-              ...(stops === "请他登录一个网站" ? { signIns } : {}),
+              ...(at === "请他登录一个网站" ? { signIns } : {}),
             })
           ).turn;
+  let goesOn = await stopsAt(stops);
   let sent = 0;
   const sweep = createApprovalResumeTick({
     approvalQueue: queue,
@@ -350,9 +356,9 @@ async function carriedOn(
   const heard = (runTurn: typeof speaking) =>
     due(
       createPersonResponseTick({
+        database,
         approvalQueue: queue,
         personResponseOwner: `parked-${id}`,
-        database,
         authoriseQuestion: async () => {},
         approvalContinuationRunner: runTurn,
         responsibilityStore: {} as never,
@@ -380,10 +386,18 @@ async function carriedOn(
   await answer("allow_once");
   await settle();
   // 头一轮、要动作的那一轮，然后是接着做、又停下来的这一轮。
-  const stopped = (await until(ends, (lines) => lines.length === 3))[2];
+  const stopped = followed
+    ? (await until(ends, (lines) => lines.length === 3))[2]
+    : undefined;
+  if (!followed) await until(face, (row) => row?.status !== "running" && !!row);
   return {
     round,
     stopped,
+    stopsAt,
+    /** 他答了，员工接着做，说到一半停在那里。 */
+    speaking,
+    speaks,
+    half,
     face,
     answer,
     settle,
@@ -458,6 +472,127 @@ test("动作做了，员工接着做，又问他一句话，他答了，还没�
   expect((await work.face())?.why).toBe(done);
 }, 30_000);
 
+for (const stops of ["请他到电脑前", ASKS] as const)
+  test(`没人跟的卡：动作做了，员工接着做，${stops}，他办完了，员工接着做到一半时停用又恢复：每一张卡都说动作做过了`, async () => {
+    const w = await world();
+    const work = await carriedOn(w, stops, { followed: false });
+    const { finish, over } = await work.goOn();
+    await w.ban();
+    await w.back();
+    await checkRunningTurnsForTests();
+    finish();
+    await over;
+    // 答了那一句以后接着做的，自己另开了一张卡。
+    expect(
+      await until(w.cards, (cards) =>
+        // 恢复那一下先写上「可能做过」，停下的这一轮收尾时再写准。
+        cards.every(({ why }) => why === done),
+      ),
+    ).toEqual(
+      Array(stops === ASKS ? 2 : 1).fill({ status: "failed", why: done }),
+    );
+    expect(work.sent()).toBe(1);
+  }, 30_000);
+
+for (const again of ["又请他批准", "请他到电脑前", ASKS] as const)
+  test(`没人跟的卡：动作做了，员工问他一句话，他答了，接着做的一轮${again}，停用又恢复：哪一张卡都不能只叫他重新交代`, async () => {
+    const w = await world();
+    const work = await carriedOn(w, ASKS, { followed: false });
+    await work.reply();
+    await work.heard(await work.stopsAt(again));
+    await until(w.cards, (cards) =>
+      cards.every(({ status }) => status !== "running"),
+    );
+    await w.ban();
+    await w.back();
+    const cards = await w.cards();
+    expect(work.sent()).toBe(1);
+    expect(cards).toContainEqual({ status: "failed", why: maybe });
+    expect(cards.map(({ why }) => why)).not.toContain(VOIDED_REASON);
+  }, 30_000);
+
+test("没人跟的卡：动作做了，员工前后问了他两句，他都答了，员工接着做到一半时停用又恢复：卡上不能只叫他重新交代", async () => {
+  const w = await world();
+  const work = await carriedOn(w, ASKS, { followed: false });
+  await work.reply();
+  await work.heard(await work.stopsAt(ASKS));
+  await work.reply();
+  const over = work.heard(work.speaking);
+  await work.half;
+  await w.ban();
+  await w.back();
+  await checkRunningTurnsForTests();
+  work.speaks.release?.();
+  await over;
+  const cards = await until(w.cards, (all) =>
+    all.every(({ status }) => status !== "running"),
+  );
+  expect(work.sent()).toBe(1);
+  expect(cards).toContainEqual({ status: "failed", why: maybe });
+  expect(cards.map(({ why }) => why)).not.toContain(VOIDED_REASON);
+}, 30_000);
+
+for (const late of [false, true])
+  test(`没人跟的卡：动作做了，员工问他一句话，他过了三天在打开的对话里当场答了，员工接着做到一半时停用${late ? "，停下以后才" : "又"}恢复：卡上不能只叫他重新交代`, async () => {
+    const w = await world();
+    const work = await carriedOn(w, ASKS, { followed: false });
+    await runAsTenant(w.id, async () => {
+      await database
+        .update(approvalRequests)
+        .set({ consumedAt: sql`now() - interval '3 days'` })
+        .where(eq(approvalRequests.ownerUserId, w.id));
+      await database
+        .update(workItems)
+        .set({ createdAt: sql`now() - interval '3 days'` })
+        .where(eq(workItems.kind, "person.question"));
+    });
+    expect(await work.reply({ inConversation: true })).toHaveProperty(
+      "continueHere",
+    );
+    const threadId = `thread-${w.id}`;
+    const runId = randomUUID();
+    work.speaks.agentId = w.bot;
+    const over = runAsTenant(w.id, () =>
+      withSignInFrame(
+        async () => ({ userId: w.id, via: "own" as const }),
+        () =>
+          asPersonChat(
+            () =>
+              new Promise<void>((resolve) => {
+                runner
+                  .run({
+                    threadId,
+                    agent: work.speaks as never,
+                    input: {
+                      runId,
+                      threadId,
+                      state: {},
+                      tools: [],
+                      context: [],
+                      forwardedProps: {},
+                      messages: [
+                        { id: randomUUID(), role: "user", content: "发给老王" },
+                      ],
+                    },
+                  })
+                  .subscribe({ complete: resolve, error: () => resolve() });
+              }),
+          ),
+      ),
+    );
+    await work.half;
+    await w.ban();
+    if (!late) await w.back();
+    await checkRunningTurnsForTests();
+    await over;
+    if (late) await w.back();
+    const cards = await until(w.cards, (all) =>
+      all.every(({ status }) => status !== "running"),
+    );
+    expect(cards).toContainEqual({ status: "failed", why: maybe });
+    expect(cards.map(({ why }) => why)).not.toContain(VOIDED_REASON);
+  }, 30_000);
+
 test.each([...STOPS])(
   "动作做了，员工接着做，%s，他一直没理，后来的一轮又停在另一个没批准的动作上，停用又恢复：卡上只叫他先看看，不说是等他决定的那个动作",
   async (stops) => {
@@ -512,6 +647,59 @@ test("头一个动作没确认做成，员工接着做，第二个批准了、�
     sent: 2,
     why: unsure,
   });
+}, 30_000);
+
+for (const met of [false, true])
+  test(`没人跟的卡：头一个动作没确认做成，第二个做了，还没往下说时停用${met ? "，停用期间轮到过" : ""}，恢复：卡上先叫他看看头一个有没有生效`, async () => {
+    const w = await world();
+    const work = await carriedOn(w, "又请他批准", {
+      followed: false,
+      lost: true,
+    });
+    work.busy();
+    await work.answer("allow_once");
+    await work.settle();
+    await w.ban();
+    if (met) await work.settle();
+    await w.back();
+    await work.settle();
+    expect({ sent: work.sent(), cards: await w.cards() }).toEqual({
+      sent: 2,
+      cards: [{ status: "failed", why: unsure }],
+    });
+  }, 30_000);
+
+test("以前作废的卡只说作废，后来在同一个对话里又做了动作，再停用又恢复：以前那张不改口", async () => {
+  const w = await world();
+  const { id, bot } = w;
+  const old = (await board.opened({
+    tenantId: id,
+    title: "上个月的",
+    source: "chat",
+    runRef: randomUUID(),
+    executorAgentId: bot,
+    channelRef: `thread-${id}`,
+  })) as string;
+  await runAsTenant(id, () =>
+    database
+      .update(tasks)
+      .set({
+        status: "failed",
+        lastError: VOIDED_REASON,
+        createdAt: sql`now() - interval '30 days'`,
+        updatedAt: sql`now() - interval '30 days'`,
+      })
+      .where(eq(tasks.id, old)),
+  );
+  await carriedOn(w, "又请他批准", { followed: false });
+  await w.ban();
+  await w.back();
+  expect(await w.cards()).toEqual(
+    expect.arrayContaining([
+      { status: "failed", why: VOIDED_REASON },
+      { status: "failed", why: done },
+    ]),
+  );
 }, 30_000);
 
 test.each([

@@ -8,6 +8,7 @@ import { approvalRequests, groupTaskRuns, tasks } from "../db/schema";
 import { taskArchives } from "../db/schema/task-archives";
 import { stepCalledOff, stepParked } from "../pipeline/parked";
 import type { QuotaService } from "../quota/limits";
+import { actedNearCard } from "../tenant/acted-nearby";
 import { runAsTenant } from "../tenant/context";
 import { cardSays, giveBackQuota, onCard } from "../tenant/void-records";
 import {
@@ -687,7 +688,9 @@ export function createTaskProjector(
                   lastError: input.voidedReason
                     ? onCard(input.voidedReason)
                     : sql`case when ${cardSays(Object.values(VOIDED_ACTION_REASONS))}
-                      then ${tasks.lastError} else ${onCard(VOIDED_REASON)} end`,
+                      then ${tasks.lastError}
+                      ${input.voided === "begun" ? sql`when ${actedNearCard} then ${onCard(VOIDED_ACTION_REASONS.maybe)}` : sql``}
+                      else ${onCard(VOIDED_REASON)} end`,
                 }
               : input.failed || input.stopped
                 ? {}

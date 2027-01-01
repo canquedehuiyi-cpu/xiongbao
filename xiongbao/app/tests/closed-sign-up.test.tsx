@@ -806,6 +806,171 @@ describe("协议和隐私政策", () => {
     }
   });
 
+  test("同意页在无待配对码、旧服务 404 或读取失败时保持安静，不阻挡同意", async () => {
+    for (const answer of [
+      () => Response.json({ count: 0, latestExpiresAt: null }),
+      () => Response.json({ error: "not found" }, { status: 404 }),
+      () => Response.json({ error: "down" }, { status: 500 }),
+    ]) {
+      const view = open("/legal-consent", {
+        ...signedOut({}, PUBLISHED),
+        "GET /api/me": () => Response.json(member(true)),
+        "GET /api/devices/pair/pending": answer,
+      });
+      await view.findByRole("button", { name: "同意并继续" });
+      await waitFor(() =>
+        expect(view.calls.map((call) => call.at)).toContain(
+          "GET /api/devices/pair/pending",
+        ),
+      );
+      await settleReactWork();
+      expect(view.queryByText(/未使用配对码/)).toBeNull();
+      expect(
+        view.queryByRole("button", { name: "取消全部待配对码" }),
+      ).toBeNull();
+      expect(view.queryByRole("alert")).toBeNull();
+      await view.user.click(
+        view.getByRole("checkbox", { name: /我已阅读并同意/ }),
+      );
+      expect(
+        (view.getByRole("button", { name: "同意并继续" }) as HTMLButtonElement)
+          .disabled,
+      ).toBe(false);
+      view.unmount();
+      queryClient.clear();
+    }
+  });
+
+  test("同意页可先主动取消本账号全部待配对码：需二次确认、防重复点击、不触发同意、并提示新码", async () => {
+    let pendingCount = 2;
+    let cancelCalls = 0;
+    const cancelHeaders: string[] = [];
+    let releaseCancel: ((response: Response) => void) | undefined;
+    const baseFetch = globalThis.fetch;
+    const view = open("/legal-consent", {
+      ...signedOut({}, PUBLISHED),
+      "GET /api/me": () => Response.json(member(true)),
+      "GET /api/devices/pair/pending": () =>
+        Response.json({
+          count: pendingCount,
+          latestExpiresAt: pendingCount > 0 ? "2026-12-28T16:00:00.000Z" : null,
+        }),
+    });
+    const mockFetch = globalThis.fetch;
+    globalThis.fetch = Object.assign(
+      async (input: RequestInfo | URL, init?: RequestInit) => {
+        const path = new URL(String(input), "http://localhost/").pathname;
+        if (
+          init?.method === "POST" &&
+          path === "/api/devices/pair/cancel-pending"
+        ) {
+          cancelCalls += 1;
+          const headers = new Headers(init.headers);
+          cancelHeaders.push(headers.get("x-xiongbao-expected-user-id") ?? "");
+          expect(JSON.parse(String(init.body))).toEqual({ confirmAll: true });
+          return await new Promise<Response>((resolve) => {
+            releaseCancel = resolve;
+          });
+        }
+        return await mockFetch(input, init);
+      },
+      { preconnect: baseFetch.preconnect },
+    ) as typeof fetch;
+
+    await view.findByText(/你有 2 个仍有效的未使用配对码/);
+    // 暂不取消不会发请求。
+    await view.user.click(
+      view.getByRole("button", { name: "取消全部待配对码" }),
+    );
+    await view.findByText(/包括其他窗口刚生成的/);
+    await view.findByText(/已绑定的电脑和已使用过的配对码不受影响/);
+    await view.user.click(view.getByRole("button", { name: "暂不取消" }));
+    expect(cancelCalls).toBe(0);
+
+    // 确认后并发重复点击只发一次请求；不自动同意协议。
+    await view.user.click(
+      view.getByRole("button", { name: "取消全部待配对码" }),
+    );
+    const confirm = view.getByRole("button", {
+      name: "确认取消全部待配对码",
+    }) as HTMLButtonElement;
+    await view.user.click(confirm);
+    await waitFor(() => expect(cancelCalls).toBe(1));
+    await view.user.click(confirm);
+    expect(cancelCalls).toBe(1);
+    expect(cancelHeaders).toEqual(["u1"]);
+
+    // 模拟取消完成后又有 1 个新码生成。
+    pendingCount = 1;
+    releaseCancel?.(Response.json({ cancelled: 2 }));
+    await view.findByText(
+      /已取消 2 个未使用的待配对码。 之后又有 1 个新的未使用配对码生成/,
+    );
+    expect(view.calls.map((call) => call.at)).not.toContain(
+      "POST /api/me/legal-consent",
+    );
+  });
+
+  test("同意页取消待配对码遇 409 换号会立即隐藏数量并告警，失败不阻挡同意", async () => {
+    const conflictView = open("/legal-consent", {
+      ...signedOut({}, PUBLISHED),
+      "GET /api/me": () => Response.json(member(true)),
+      "GET /api/devices/pair/pending": () =>
+        Response.json({
+          count: 1,
+          latestExpiresAt: "2026-12-28T16:00:00.000Z",
+        }),
+      "POST /api/devices/pair/cancel-pending": () =>
+        Response.json(
+          { error: "账号已变化", code: "session_account_changed" },
+          { status: 409 },
+        ),
+    });
+    await conflictView.findByText(/你有 1 个仍有效的未使用配对码/);
+    await conflictView.user.click(
+      conflictView.getByRole("button", { name: "取消全部待配对码" }),
+    );
+    await conflictView.user.click(
+      conflictView.getByRole("button", { name: "确认取消全部待配对码" }),
+    );
+    await conflictView.findByText(/登录账号可能已切换，已暂停取消待配对码/);
+    expect(
+      conflictView.queryByText(/你有 1 个仍有效的未使用配对码/),
+    ).toBeNull();
+    conflictView.unmount();
+    queryClient.clear();
+
+    const failView = open("/legal-consent", {
+      ...signedOut({}, PUBLISHED),
+      "GET /api/me": () => Response.json(member(true)),
+      "GET /api/devices/pair/pending": () =>
+        Response.json({
+          count: 1,
+          latestExpiresAt: "2026-12-28T16:00:00.000Z",
+        }),
+      "POST /api/devices/pair/cancel-pending": () =>
+        Response.json({ error: "服务暂不可用" }, { status: 500 }),
+    });
+    await failView.findByText(/你有 1 个仍有效的未使用配对码/);
+    await failView.user.click(
+      failView.getByRole("button", { name: "取消全部待配对码" }),
+    );
+    await failView.user.click(
+      failView.getByRole("button", { name: "确认取消全部待配对码" }),
+    );
+    await failView.findByText(/未能确认取消全部待配对码/);
+    await failView.user.click(
+      failView.getByRole("checkbox", { name: /我已阅读并同意/ }),
+    );
+    expect(
+      (
+        failView.getByRole("button", {
+          name: "同意并继续",
+        }) as HTMLButtonElement
+      ).disabled,
+    ).toBe(false);
+  });
+
   test("页面开着时协议换了版本：下一次被拒就带去确认页", async () => {
     let due = false;
     const view = open("/settings/account", {

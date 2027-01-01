@@ -11,6 +11,8 @@
  * `scim_users.active`), and a ban lifted while one of them does becomes that side's.
  */
 import { and, eq, gte, inArray, like, or, type SQL, sql } from "drizzle-orm";
+import { SCIM_REVOKED_BY_PREFIX } from "../auth/deny-list";
+import { endLiveConnections } from "../channels/events";
 import type { Database } from "../db/client";
 import {
   auditEvents,
@@ -30,7 +32,6 @@ import { runAsTenant } from "./context";
  * 解除带这个记号的停用（`xiongbao-account/service.ts`）。
  */
 export const ACCOUNT_REVOKER = "xiongbao-account";
-export const SCIM_REVOKED_BY_PREFIX = "scim:";
 export const DIRECTORY_REVOKER = `${SCIM_REVOKED_BY_PREFIX}directory`;
 
 /** The sides an administrator here cannot speak for. */
@@ -50,7 +51,10 @@ export const banSide = (revokedBy: string): BanSide =>
       : "here";
 
 /** A query's own handle, so that a ban can be written in the transaction its reason is written in. */
-type Statements = Pick<Database, "select" | "insert" | "update" | "delete">;
+type Statements = Pick<
+  Database,
+  "select" | "insert" | "update" | "delete" | "execute"
+>;
 
 const normalize = (email: string) => email.trim().toLowerCase();
 
@@ -123,6 +127,10 @@ export async function heldOutside(
  * A row left as it was is locked all the same until the caller's transaction ends, so a ban being
  * lifted at that moment waits, and then finds what this one was about (`liftBan`).
  *
+ * What they have open is closed as the ban commits, on every instance: their pages, an answer being
+ * written, a Bot's screen or terminal. Each was let in when it opened, and is not asked again until the
+ * next look at who is still signed in (`recheckSignIns`), a minute away and after a quick restore.
+ *
  * By address, for a caller who has just written it or reads it locked; for anybody else `banPerson`.
  */
 export async function recordBan(
@@ -151,7 +159,13 @@ export async function recordBan(
       setWhere: givesWay,
     })
     .returning({ email: revokedAccess.email });
-  return written.length > 0;
+  if (written.length === 0) return false;
+  const banned = await database
+    .select({ id: users.id })
+    .from(users)
+    .where(eq(sql`lower(${users.email})`, normalize(email)));
+  for (const { id } of banned) await endLiveConnections(database, id);
+  return true;
 }
 
 /**

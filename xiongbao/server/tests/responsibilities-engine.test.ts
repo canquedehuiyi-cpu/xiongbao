@@ -13,7 +13,6 @@ import {
   type ResponsibilityRunContext,
   type ResponsibilityRunOutcome,
 } from "../src/responsibilities/types";
-import { VOIDED_REASON } from "../src/tenant/voided";
 import {
   type HoldConversation,
   NEVER_FREE_REASON,
@@ -218,7 +217,7 @@ function cardFixture(
     trial?: boolean;
     /** What its queue row says of earlier tries: it was put back to wait, its card open. */
     waited?: Record<string, unknown>;
-    calledOff?: "gone" | "banned" | "cut";
+    calledOff?: "gone" | "banned";
     /** Take its conversation, or say it is in use; nothing to take when absent. */
     hold?: HoldConversation;
     /** Carried on after a person's answer. */
@@ -309,10 +308,6 @@ function cardFixture(
     } as unknown as import("../src/quota/limits").QuotaService,
     deviceIdOf: async () => "laptop-1",
     accessRevokedOf: async () => options.calledOff === "banned",
-    signInOf: async () => ({
-      via: "xiongbao",
-      cut: options.calledOff === "cut",
-    }),
   });
   return { engine, cards, outcomes, finished, said, item, asked: () => asked };
 }
@@ -426,22 +421,23 @@ test("a goal called off while it waited does not leave its card in progress", as
   }
 
   // The first half handed its card in; carried on after the answer, the work was not done.
-  for (const [calledOff, ended] of [
-    ["cut", { stopped: true, keepFailed: true }],
-    // Their whole account was disabled: void, like everything else that waited.
-    ["banned", { failed: true, voided: "begun", voidedReason: VOIDED_REASON }],
-  ] as const) {
-    const carried = cardFixture(
-      async () => {
-        throw new Error("must not run");
-      },
-      { calledOff, answered: true },
-    );
-    await carried.engine.dispatch({ owner: "replica-1" });
-    expect(carried.cards).toEqual([
-      { kind: "finished", tenantId: "person-1", runRef: "run-1", ...ended },
-    ]);
-  }
+  const carried = cardFixture(
+    async () => {
+      throw new Error("must not run");
+    },
+    { calledOff: "banned", answered: true },
+  );
+  await carried.engine.dispatch({ owner: "replica-1" });
+  expect(carried.cards).toEqual([
+    {
+      kind: "finished",
+      tenantId: "person-1",
+      runRef: "run-1",
+      failed: true,
+      // Why it is void, the card says by itself, and what it had done if it knows: nothing better here.
+      voided: "begun",
+    },
+  ]);
 });
 
 describe("a goal takes its conversation before it opens its card", () => {

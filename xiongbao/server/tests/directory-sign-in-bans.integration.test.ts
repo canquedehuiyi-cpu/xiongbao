@@ -1,8 +1,10 @@
 import { afterAll, beforeAll, expect } from "bun:test";
-import { sql } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import { createRoleRepository } from "../src/auth/guards";
 import { revokedAccess } from "../src/db/schema";
+import { lockAccess } from "../src/tenant/access-lock";
 import { liftBan, recordBan } from "../src/tenant/bans";
+import { asPlatform } from "../src/tenant/context";
 import {
   acme,
   claimsOf,
@@ -94,3 +96,45 @@ for (const way of ["registered", "okta"] as const) {
     expect(await arrive()).toEqual({ userId, error: null });
   });
 }
+
+/*
+ * What a return does (`letBackIn`): the person's lock, then their entry on the deny list. The directory's
+ * word on them takes the two in the same order, or one of them would end in a deadlock.
+ */
+for (const which of ["the one the directory has", "their other one"] as const)
+  test(`an administrator lets somebody back in on ${which} just as the directory does`, async () => {
+    const who = person("both");
+    const early = deployment({ okta: true });
+    const own = await early.social("okta", okta, claimsOf(who));
+    const made = await early.directoryCreates({
+      email: `alias-${who.email}`,
+      userName: who.email,
+      externalId: who.id,
+    });
+    const here = deployment({ okta: true, signInProvider: "okta" });
+    await here.directorySetsActive(made.scimId, false);
+    const [userId, email] =
+      which === "their other one"
+        ? [own.userId as string, who.email]
+        : [made.userId, `alias-${who.email}`];
+    expect(await banOf(email)).toStartWith("scim:directory");
+    let word: Promise<void> | undefined;
+    await asPlatform(() =>
+      database.transaction(async (tx) => {
+        await lockAccess(tx, userId);
+        word = here.directorySetsActive(made.scimId, true);
+        word.catch(() => {});
+        for (let waits = 0; waits === 0; ) {
+          await Bun.sleep(20);
+          const [row] = (await tx.execute(
+            sql`select count(*)::int as waits from pg_stat_activity where pg_backend_pid() = any(pg_blocking_pids(pid))`,
+          )) as unknown as { waits: number }[];
+          waits = row?.waits ?? 0;
+        }
+        await tx.delete(revokedAccess).where(eq(revokedAccess.email, email));
+      }),
+    );
+    await word;
+    expect(await banOf(who.email)).toBeUndefined();
+    expect(await banOf(`alias-${who.email}`)).toBeUndefined();
+  }, 30_000);

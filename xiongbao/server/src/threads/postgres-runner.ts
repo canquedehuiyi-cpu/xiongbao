@@ -36,6 +36,8 @@ import {
   localRunPlan,
   takeLocalRunTicket,
 } from "../approvals/continuation-target-local";
+import { attachmentIdsIn } from "../channels/attachment-parts";
+import { markAttachmentsSent } from "../channels/attachments";
 import {
   parkedNote,
   waitsAtComputer,
@@ -88,6 +90,7 @@ import {
   stoppedInQueue,
   workSince,
 } from "../tenant/sign-in-frame";
+import { reasonsOfWork } from "../tenant/void-actions";
 import { VOIDED_GOING_ON, VOIDED_UNSTARTED } from "../tenant/voided";
 import { workingRow, workingSince } from "../tenant/working-since";
 import { runErrorCode } from "../wire-codes";
@@ -551,6 +554,7 @@ function neverRuns(
   agent: AbstractAgent,
   input: AgentRunnerRunRequest["input"],
   told?: string,
+  beforeFinish?: () => Promise<void>,
 ): void {
   const runAgent = agent.runAgent;
   agent.runAgent = async (_, subscriber) => {
@@ -571,6 +575,7 @@ function neverRuns(
         { id: messageId, role: "assistant", content: told },
       ]);
     }
+    await beforeFinish?.();
     return { result: undefined, newMessages: [] };
   };
 }
@@ -1147,7 +1152,7 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
       adoptedCard.getStore() === undefined && carriedOn
         ? carriedOnHow()
         : undefined;
-    // Every turn that carries another on leaves a group's card that says its work is void.
+    // And every turn that carries another on leaves a group's card that says its work is void.
     const voidStays = adoptedCard.getStore() === undefined && !!carriedOn;
     /*
      * A thread id another tenant holds here is refused before anything else is asked: the parent's
@@ -1361,8 +1366,8 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
               enter,
               idleOnly,
               personChat,
-              carriedHow,
               voidStays,
+              carriedHow,
               cutSince,
               arriving,
               answers,
@@ -1677,10 +1682,10 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
     idleOnly = false,
     /** The turn arrived as a person's own chat request (`asPersonChat`). */
     personChat = false,
-    /** This turn carries on one that stopped for its person: how (`carryOnRunnerCard`). */
-    carried: CarriedOn | undefined = undefined,
     /** This turn carries another on: a group's card voided while it ended stays void (`keepVoidedOutside`). */
     voidStays = false,
+    /** This turn carries on one that stopped for its person: how (`carryOnRunnerCard`). */
+    carried: CarriedOn | undefined = undefined,
     /** Whether a cut of the person's 熊宝 account since it was accepted ends it. */
     cutSince: () => Promise<boolean | undefined> = async () => false,
     /** The turn as it came in, which may be stopped before it begins. */
@@ -1888,12 +1893,13 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
       const earlier = new Set(
         request.input.messages.map((message) => message.id),
       );
-      /** With what the work had said and done before a later message came in (`making-way.ts`). */
-      const soFar = [...(before?.events ?? []), ...events];
       const produced = () => {
         // Read inside the stream's `complete`: a throw here would skip the transcript's write below.
         try {
-          return deliverableFromEvents(soFar, earlier);
+          return deliverableFromEvents(
+            [...(before?.events ?? []), ...events],
+            earlier,
+          );
         } catch (error) {
           console.error("task deliverable unreadable", error);
           return undefined;
@@ -1903,15 +1909,26 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
       // Read now: whether it was only stopped is forgotten once this run is over.
       const end = closed(failed);
       /*
+       * Going on from the answer to a question is a card of its own, about that answer. What the work it was
+       * asked in had done before that is not to be asked for again from here either.
+       *
        * Whether the turn got anywhere. Not when it only stopped for its person again; nor, with nothing to
        * show and nothing done that could have changed something (`mayHaveActed`), when they did not do what
        * it had stopped for (`carryOnRunnerCard`) nor what it then asked, or when it said nothing.
        */
+      const doneBefore = async () =>
+        answers
+          ? (
+              await runAsTenant(tenant, () =>
+                reasonsOfWork(this.database, tenant, [answers]),
+              )
+            ).get(answers)
+          : undefined;
       const waiting = endedWaiting(events);
       const unanswered =
-        !deliverableRef && carried?.undone === true && !personCame(soFar);
+        !deliverableRef && carried?.undone === true && !personCame(events);
       const nothingToShow =
-        unanswered || (!deliverableRef && saidNothing(soFar, earlier));
+        unanswered || (!deliverableRef && saidNothing(events, earlier));
       const atComputer = waiting !== undefined && waitsAtComputer(waiting);
       const crewRunId = carried?.crewRunId;
       // What a crew's step that stays parked says of who comes back to it, or of what was done without them.
@@ -1941,7 +1958,7 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
             waiting !== undefined ||
             (nothingToShow &&
               !(await runAsTenant(tenant, () =>
-                mayHaveActed(this.database, soFar),
+                mayHaveActed(this.database, events),
               ).catch(() => true)));
           // Before the card: whoever hears that it closed finds the step saying so. The card closes either way.
           if (crewRunId && note && !failed && !voided)
@@ -1959,22 +1976,21 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
           await this.board!.finished({
             tenantId: tenant,
             runRef: cardRef,
-            // An automation's firing that waits at the computer has failed, as when its turn first stops there.
             ...(voided
               ? {
                   failed: true,
                   voided: arriving.told ? ("not begun" as const) : "begun",
-                  ...(arriving.told === VOIDED_GOING_ON
-                    ? { voidedReason: VOIDED_GOING_ON }
-                    : {}),
+                  voidedReason:
+                    arriving.told === VOIDED_GOING_ON
+                      ? VOIDED_GOING_ON
+                      : await doneBefore(),
                 }
-              : {
-                  ...(atComputer && carried?.firing ? { failed: true } : end),
-                  deliverableRef,
-                }),
-            // A card that failed stays failed until something is done. A void one says so, unless its person
-            // had turned down what it stopped for.
-            ...((voided ? unanswered : undone) ? { keepFailed: true } : {}),
+              : atComputer && carried?.firing
+                ? { failed: true, deliverableRef }
+                : { ...end, deliverableRef }),
+            // A card that failed stays failed when nothing was done yet or it stopped to wait again.
+            // A void card says so instead of keeping a generic failure.
+            ...(!voided && undone ? { keepFailed: true } : {}),
             ...(crewRunId ? { crewStep: { runId: crewRunId, undone } } : {}),
             /*
              * Its person was let back while this turn was ending, and a group's card was voided with the
@@ -2029,17 +2045,13 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
               }),
             )
             .catch((error) => console.error("task projection failed", error));
-        if (cutOff) {
-          // Their whole account was disabled, not only the 熊宝 way in: said as that.
-          const why =
-            arriving.told === VOIDED_UNSTARTED ||
-            arriving.told === VOIDED_GOING_ON
-              ? arriving.told
-              : QUEUED_CUT_REASON;
+        // Nothing of it is kept here: whoever sent it hears whether anything was done, and holds on to it.
+        if (cutOff)
           return new Observable<BaseEvent>((subscriber) =>
-            subscriber.error(new ThreadUnavailableError(why)),
+            subscriber.error(
+              new ThreadUnavailableError(arriving.told ?? QUEUED_CUT_REASON),
+            ),
           );
-        }
         return standBack(threadId, runId, arriving);
       }
       /*
@@ -2055,7 +2067,9 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
       }
       const asStopped = stopperOf(arriving);
       if (neverBegins(arriving))
-        neverRuns(request.agent, request.input, arriving.told);
+        neverRuns(request.agent, request.input, arriving.told, () =>
+          this.keepItsFiles(tenant, request.input),
+        );
       const watch = watchForStop(request.agent, runId, events, {
         ref: entryCardRef ?? cardRef,
         row: workingRow(tenant),
@@ -2627,6 +2641,82 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
     }
     if (!isTenantFramed()) return false;
     return this.isRemotelyRunning(request.threadId);
+  }
+
+  /**
+   * Which of a person's messages reached a turn of their thread: asked by a page that never heard back
+   * (`channels/taken.ts`). `since` is when the oldest was sent, by the page's clock.
+   *
+   * Read from what every turn records first, the messages it was given, so a turn that broke off, was
+   * stopped or never began ({@link neverRuns}) answers as one that ended well does. A turn with a row and
+   * no such record is one whose process went down in its first seconds: what it was given is not known.
+   */
+  async tookMessages(
+    threadId: string,
+    ids: readonly string[],
+    since: number,
+  ): Promise<{ running: boolean; taken: string[]; unclear: boolean }> {
+    const running = await this.isRunning({ threadId });
+    await whenThreadPersisted(threadId);
+    // Both columns hold their JSON as a string (the driver writes it so), or as itself.
+    const event = sql`(${threadRunEvents.event} #>> '{}')::jsonb`;
+    const given = sql<string>`jsonb_path_query(${event}, '$.input.messages[*].id') #>> '{}'`;
+    const kept = sql<string>`jsonb_path_query((${threads.messagesSnapshot} #>> '{}')::jsonb, '$[*].id') #>> '{}'`;
+    const started = and(
+      eq(threadRunEvents.threadId, threadId),
+      // The first thing a turn records, with room for a note written ahead of it.
+      lt(threadRunEvents.seq, 4),
+      sql`${event} ->> 'type' = ${EventType.RUN_STARTED}`,
+    );
+    const [inRuns, inThread, [lost]] = await Promise.all([
+      this.database.select({ id: given }).from(threadRunEvents).where(started),
+      this.database
+        .select({ id: kept })
+        .from(threads)
+        .where(eq(threads.id, threadId)),
+      this.database
+        .select({ id: threadRuns.id })
+        .from(threadRuns)
+        .where(
+          and(
+            eq(threadRuns.threadId, threadId),
+            // The page's clock is not this one.
+            gt(threadRuns.createdAt, new Date(since - 10 * 60_000)),
+            sql`${threadRuns.id} not like 'ap-local-%'`,
+            sql`not exists (${this.database
+              .select({ one: sql`1` })
+              .from(threadRunEvents)
+              .where(and(started, eq(threadRunEvents.runId, threadRuns.id)))})`,
+          ),
+        )
+        .limit(1),
+    ]);
+    const seen = new Set([...inRuns, ...inThread].map(({ id }) => id));
+    return {
+      running,
+      taken: ids.filter((id) => seen.has(id)),
+      // One that is running has written nothing yet: it will have by the next time it is asked.
+      unclear: !running && lost !== undefined,
+    };
+  }
+
+  /**
+   * The files of a message whose turn ended before it began. The message stays in the thread, and nobody
+   * asked its agent, which is where files are otherwise marked as sent: unmarked, the sweep takes them a day
+   * later (`scripts/cull-staged-attachments.ts`) from under a message that still shows them.
+   */
+  private async keepItsFiles(
+    tenant: string,
+    { threadId, messages }: AgentRunnerRunRequest["input"],
+  ): Promise<void> {
+    const last = messages.at(-1);
+    const ids = last?.role === "user" ? attachmentIdsIn(last.content) : [];
+    if (ids.length === 0) return;
+    await runAsTenant(tenant, () =>
+      markAttachmentsSent(this.database, { actorId: tenant, threadId }, ids),
+    ).catch((error) =>
+      console.error("files of an unstarted turn not kept", loggable(error)),
+    );
   }
 
   /**

@@ -13,7 +13,6 @@ import {
   parseApprovalContinuation,
   parseApprovalResult,
 } from "../approvals/types";
-import { voidedReasonAfter } from "../approvals/voided-after";
 import { type AuditStore, carriedOnBy } from "../audit";
 import type { ChannelStore } from "../channels/routes";
 import type { ComputerGateway } from "../computer/gateway";
@@ -28,6 +27,7 @@ import {
 } from "../routines/run-turn";
 import type { TaskProjector } from "../tasks/projector";
 import { runAsTenant } from "../tenant/context";
+import { reasonOfRun } from "../tenant/void-actions";
 import { arrangementOf, calledOff } from "../threads/called-off";
 import type { HoldConversation } from "../threads/one-at-a-time";
 import { markUntrusted } from "../untrusted-content";
@@ -129,14 +129,6 @@ export function createServerResponsibilityEngine(deps: {
         ? { accessRevokedOf: deps.accessRevokedOf }
         : {}),
       ...(deps.signInOf ? { signInOf: deps.signInOf } : {}),
-      voidedReasonOf: ({ ownerUserId, continuation }) =>
-        runAsTenant(ownerUserId, () =>
-          voidedReasonAfter(
-            database,
-            ownerUserId,
-            continuation?.waiting.approvalId,
-          ),
-        ),
       takenBack: async ({ responsibilityId, continuation, off, ...run }) => {
         if (!continuation) return undefined;
         const since = continuation.answeredAt ?? continuation.resumed?.at;
@@ -177,6 +169,15 @@ export function createServerResponsibilityEngine(deps: {
           id: `goal-run-off:${runId}`,
           text,
         }),
+      voidedReasonOf: ({ ownerUserId, runId, continuation }) =>
+        runAsTenant(ownerUserId, () =>
+          reasonOfRun(
+            database,
+            ownerUserId,
+            runId,
+            continuation?.waiting.approvalId,
+          ),
+        ),
       runTurn: async (context) => {
         // A goal on trial is marked on its initiator, which every door that holds a run to reading
         // asks (`isReadOnlyInitiator`). Read off the goal as this run began, never from the event.

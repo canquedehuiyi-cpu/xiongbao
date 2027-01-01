@@ -8,7 +8,6 @@ import { createApprovalResumeTick } from "../src/approvals/resume-sweep";
 import { createApprovalService } from "../src/approvals/service";
 import { createApprovalStore } from "../src/approvals/store";
 import { approvalAction, currentApprovalContext } from "../src/approvals/types";
-import { voidedReasonAfter } from "../src/approvals/voided-after";
 import {
   createGroupConversations,
   createGroupStore,
@@ -36,6 +35,7 @@ import { createTaskStore } from "../src/tasks/store";
 import { createTaskTurn } from "../src/tasks/turn";
 import { accessLost } from "../src/tenant/access";
 import { asPlatform, runAsTenant } from "../src/tenant/context";
+import { reasonOfRun } from "../src/tenant/void-actions";
 import { VOIDED_IN_GROUP, VOIDED_REASON } from "../src/tenant/voided";
 import { createWorkQueue } from "../src/work/queue";
 import {
@@ -283,11 +283,12 @@ async function goalOf(w: World, asksFirst = false) {
     },
     queue,
     board,
-    voidedReasonOf: ({ ownerUserId, continuation }) =>
+    voidedReasonOf: ({ ownerUserId, runId, continuation }) =>
       runAsTenant(ownerUserId, () =>
-        voidedReasonAfter(
+        reasonOfRun(
           database,
           ownerUserId,
+          runId,
           continuation?.waiting.approvalId,
         ),
       ),

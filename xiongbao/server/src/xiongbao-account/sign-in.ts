@@ -12,7 +12,7 @@ import {
   sql,
 } from "drizzle-orm";
 import { HEARTBEAT_KEY } from "../../../shared/heartbeat";
-import { justPutOut, lastPutOut } from "../auth/put-out";
+import { justPutOut, lastPutOut, TICKETS_LAST_MS } from "../auth/put-out";
 import { isConfiguredAdmin } from "../auth/roles";
 import type { Database } from "../db/client";
 import { againIfDeadlocked } from "../db/deadlock";
@@ -460,11 +460,17 @@ export async function endedAtCut(
   try {
     if (await stoppedInQueue(userId)) return true;
     const { database } = state;
-    if (since !== undefined && !endingRuns.has(runId))
-      noteRunEndsWithAccount(runId, userId, since);
+    const elsewhere = since !== undefined && !endingRuns.has(runId);
+    if (elsewhere) noteRunEndsWithAccount(runId, userId, since);
     return (
       database !== undefined &&
-      (await cutSinceNoted(userId, runId, () => accountCut(database, userId)))
+      (await cutSinceNoted(
+        userId,
+        runId,
+        async () =>
+          (await accountCut(database, userId)) ??
+          (elsewhere && (await justPutOut(database, userId, TICKETS_LAST_MS))),
+      ))
     );
   } catch (error) {
     console.error(
@@ -714,8 +720,6 @@ export async function presentToReview(
 }
 
 /**
- * 绑定用户的熊宝账号断开时，把不是凭原来登录安排的活都停下（对应已经解掉、又收过第二遍的，说不清的是主人的，只停凭
- * 熊宝登录安排的，见 {@link roadCut}）：例行任务、自动任务、长期目标、主动巡检和员工心跳关掉，
  * 看板上派给岗位的卡没人再领，正在跑的流程中止，排着队还没开工的作废，免得恢复以后又补上，运行记录里写明没做。配置和历史都留着，停的时间记在
  * `account_paused_at`。重复调用没有副作用：本人用原来的登录恢复的，已经是 `own`。
  *

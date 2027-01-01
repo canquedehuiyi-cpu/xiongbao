@@ -3,14 +3,17 @@ import type { AuditEventInput, AuditStore } from "../src/audit";
 import {
   HandoffRequestError,
   HumanHasControlError,
+  StaleSnapshotError,
 } from "../src/computer/client";
-import { personSeat } from "../src/computer/computer-key";
+import { personSeat, seatText } from "../src/computer/computer-key";
 import {
+  ActionRefusedError,
   createComputerGateway,
   DEVICE_TAKEOVER_RULE,
 } from "../src/computer/gateway";
 import type { ActionPolicy } from "../src/computer/policy";
 import { createRunnerTransport } from "../src/computer/runner-transport";
+import { createInMemorySnapshotStore } from "../src/computer/snapshot-store";
 import {
   createDeviceChannel,
   type DeviceChannel,
@@ -366,4 +369,156 @@ test("a gateway without a takeover registry keeps posting handovers to the trans
   });
   await gateway.control(seat("bot-1"));
   expect(frames.map((frame) => frame.action)).toEqual(["control"]);
+});
+
+test("device mode refuses a cited ref when no snapshot is stored for that machine, including legacy unscoped keys", async () => {
+  const channel = createDeviceChannel();
+  const frames: Record<string, unknown>[] = [];
+  const desktop = { tenantId: OWNER, deviceId: "desktop-2" };
+  for (const target of [laptop, desktop]) {
+    channel.attach(
+      target,
+      answeringSocket(() => channel, target, frames),
+    );
+  }
+  const snapshots = createInMemorySnapshotStore();
+  // A snapshot written before #190 lives under the unscoped seat key, without the device id.
+  await snapshots.save(seatText(seat("bot-1")), {
+    snapshotId: 1,
+    url: "https://mail.example/",
+    elements: new Map([
+      ["e1", { ref: "e1", role: "button", name: "发送", type: "submit" }],
+    ]),
+  });
+  let current = laptop;
+  let failResolve = false;
+  const gateway = createComputerGateway({
+    provider: createDeviceComputerProvider(),
+    auditStore: { insert: async () => undefined },
+    policy: () => ({
+      mode: "enforce",
+      deny: ['contains(element.name, "发送")'],
+      allow: ["true"],
+    }),
+    transport: createRunnerTransport(channel),
+    snapshots,
+    resolveDevice: async () => {
+      if (failResolve) throw new Error("no device");
+      return current;
+    },
+  });
+  const actions = () => frames.filter((frame) => frame.type === "action");
+
+  await expect(
+    gateway.click(seat("bot-1"), ACTOR, { ref: "e1", snapshotId: 1 }),
+  ).rejects.toBeInstanceOf(StaleSnapshotError);
+  expect(actions()).toHaveLength(0);
+
+  // Even when a fresh snapshot exists for laptop, desktop has none of its own and cannot borrow laptop's.
+  await snapshots.save(`${seatText(seat("bot-1"))}/${laptop.deviceId}`, {
+    snapshotId: 2,
+    url: "https://mail.example/",
+    elements: new Map([
+      ["e1", { ref: "e1", role: "button", name: "发送", type: "submit" }],
+    ]),
+  });
+  await expect(
+    gateway.click(seat("bot-1"), ACTOR, { ref: "e1", snapshotId: 2 }),
+  ).rejects.toBeInstanceOf(ActionRefusedError);
+  expect(actions()).toHaveLength(0);
+
+  current = desktop;
+  await expect(
+    gateway.click(seat("bot-1"), ACTOR, { ref: "e1", snapshotId: 2 }),
+  ).rejects.toBeInstanceOf(StaleSnapshotError);
+  expect(actions()).toHaveLength(0);
+
+  // When resolving the device fails, linkToFollow must not read the legacy unscoped snapshot either.
+  await snapshots.save(seatText(seat("bot-1")), {
+    snapshotId: 3,
+    url: "https://mail.example/",
+    elements: new Map([
+      [
+        "e2",
+        {
+          ref: "e2",
+          role: "link",
+          name: "打开",
+          href: "https://mail.example/next",
+        },
+      ],
+    ]),
+  });
+  failResolve = true;
+  await expect(
+    gateway.click(seat("bot-1"), ACTOR, { ref: "e2", snapshotId: 3 }),
+  ).rejects.toThrow("no device");
+  expect(actions()).toHaveLength(0);
+});
+
+test("takeover requests on an earlier conversation's computer stay visible and controllable after another conversation moves the Bot", async () => {
+  const h = harness();
+  const desktop = { tenantId: OWNER, deviceId: "desktop-2" };
+  h.channel.attach(
+    desktop,
+    answeringSocket(() => h.channel, desktop, h.frames),
+  );
+
+  // Conversation A asks for handoff on laptop.
+  const askedA = await h.gateway.requestHelp(
+    seat("bot-1"),
+    ACTOR,
+    "在笔记本上登录",
+    "call-a",
+  );
+  const requestA = askedA.request?.id ?? "";
+  expect(askedA.device?.deviceId).toBe(laptop.deviceId);
+
+  // Conversation B starts on desktop, so resolveDevice(bot-1) now answers desktop.
+  h.moveTo(desktop);
+  const askedB = await h.gateway.requestHelp(
+    seat("bot-1"),
+    ACTOR,
+    "在台式机上登录",
+    "call-b",
+  );
+  const requestB = askedB.request?.id ?? "";
+  expect(askedB.device?.deviceId).toBe(desktop.deviceId);
+
+  // The older handoff request on laptop is still found, taken and released without touching desktop.
+  const readA = await h.gateway.control(seat("bot-1"), requestA);
+  expect(readA.device?.deviceId).toBe(laptop.deviceId);
+  expect(readA.request?.id).toBe(requestA);
+
+  const takenA = await h.gateway.takeControl(seat("bot-1"), ACTOR, requestA);
+  expect(takenA.holder).toBe("human");
+  expect(takenA.device?.deviceId).toBe(laptop.deviceId);
+  expect(h.takeovers.holder(laptop, "bot-1")).toBe(OWNER);
+  expect(h.takeovers.holder(desktop, "bot-1")).toBeNull();
+
+  const releasedA = await h.gateway.releaseControl(
+    seat("bot-1"),
+    ACTOR,
+    requestA,
+  );
+  expect(releasedA.holder).toBe("bot");
+  expect(releasedA.device?.deviceId).toBe(laptop.deviceId);
+
+  // Another bot or tenant cannot see or act on desktop's or laptop's request id.
+  await expect(
+    h.gateway.control(seat("bot-2"), requestB),
+  ).rejects.toMatchObject({ status: 404 });
+  expect(h.takeovers.targetFor("tenant-b", "bot-1", requestB)).toBeNull();
+
+  // Desktop's own request can still be cancelled cleanly.
+  const cancelledB = await h.gateway.cancelControl(
+    seat("bot-1"),
+    ACTOR,
+    requestB,
+  );
+  expect(cancelledB.requested).toBe(false);
+  expect(cancelledB.device?.deviceId).toBe(desktop.deviceId);
+  expect(
+    (await h.gateway.control(seat("bot-1"), requestB)).request?.status,
+  ).toBe("cancelled");
 });

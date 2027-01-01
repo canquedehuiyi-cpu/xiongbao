@@ -277,11 +277,21 @@ const doneOn = (
 
 describe("device mode: an approval is carried out on the computer it was asked for, or not at all", () => {
   for (const toolName of TOOLS) {
+    const seePage = async (
+      d: ReturnType<typeof deployment>,
+      toolCallId = "call-1",
+    ) => {
+      if (toolName !== "computer_click") return;
+      await d.call("computer_snapshot", `snap-${toolCallId}`);
+      d.sent.length = 0;
+    };
+
     test(
       `${toolName}: allowed and carried out on the same computer`,
       as(async () => {
         const d = deployment();
         await d.selector().forTask(BOT, "run-1");
+        await seePage(d);
         await expect(d.call(toolName)).rejects.toBeInstanceOf(
           HeadlessToolSuspension,
         );
@@ -295,6 +305,7 @@ describe("device mode: an approval is carried out on the computer it was asked f
       as(async () => {
         const d = deployment();
         await d.selector().forTask(BOT, "run-1");
+        await seePage(d);
         await expect(d.call(toolName)).rejects.toBeInstanceOf(
           HeadlessToolSuspension,
         );
@@ -309,10 +320,12 @@ describe("device mode: an approval is carried out on the computer it was asked f
       `${toolName}: its task had to leave the computer before it was allowed`,
       as(async () => {
         const d = deployment();
+        await seePage(d);
         await expect(d.call(toolName)).rejects.toBeInstanceOf(
           HeadlessToolSuspension,
         );
         const back = d.remove("laptop");
+        await seePage(d, "call-2");
         await expect(d.call(toolName, "call-2")).rejects.toBeInstanceOf(
           HeadlessToolSuspension,
         );
@@ -328,6 +341,7 @@ describe("device mode: an approval is carried out on the computer it was asked f
       as(async () => {
         const d = deployment();
         await d.selector().forTask(BOT, "run-1");
+        await seePage(d);
         await expect(d.call(toolName)).rejects.toBeInstanceOf(
           HeadlessToolSuspension,
         );

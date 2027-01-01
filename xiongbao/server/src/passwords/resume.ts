@@ -44,6 +44,7 @@ import {
 import { endAnsweredRun } from "../responsibilities/account-cut";
 import { mayHaveActedBefore } from "../tasks/acted";
 import type { TaskProjector } from "../tasks/projector";
+import { runAsTenant } from "../tenant/context";
 import {
   currentSignIn,
   type SignedInWith,
@@ -51,6 +52,7 @@ import {
   stoppedInQueue,
   withWorkSignIn as withSignInOf,
 } from "../tenant/sign-in-frame";
+import { dispatchWaitsNoMore } from "../tenant/void-records";
 import { workingFrom } from "../tenant/working-since";
 import {
   arrangementOf,
@@ -267,8 +269,6 @@ export function createWaitResumer(deps: {
         });
       } catch (error) {
         if (error instanceof HeadlessToolSuspension) throw error;
-        // Their whole account is disabled: what waited is void, and is closed so as they come back.
-        if (await workVoided(answer.ownerUserId)) throw error;
         // It never had its conversation, or the runner refused it: cut before the turn could start.
         neverStarted =
           !(error instanceof AccountCutError) &&
@@ -322,7 +322,6 @@ export function createWaitResumer(deps: {
     let gaveUp: string | undefined;
     let halfWay = false;
     // After a takeover or a secret; a sign-in's turn was asked about before it got here (`carry-on.ts`).
-    // Their whole account disabled since comes first: what waited is void then.
     const takenBack =
       answer.key === "waitId" &&
       answer.answeredAt &&
@@ -333,7 +332,7 @@ export function createWaitResumer(deps: {
             {
               agentId: answer.botId,
               threadId: snapshot.threadId,
-              runId: runRef,
+              runId: snapshot.cardRef ?? snapshot.runId,
               by: arrangementOf(snapshot.initiator),
             },
             answer.answeredAt,
@@ -462,8 +461,7 @@ export function createSignInResumer(
   const resume = createWaitResumer(deps);
   return async (request: SignInRequestRecord) => {
     if (!request.continuation) return;
-    const { id, ownerUserId, botId, continuation, resolvedAt, status } =
-      request;
+    const { id, ownerUserId, botId, continuation, resolvedAt } = request;
     await workingFrom(ownerUserId, resolvedAt, async () => {
       try {
         // Answered already, so a cut finds nothing of it to take back: how it ended is not asked again.
@@ -477,7 +475,7 @@ export function createSignInResumer(
           ...(resolvedAt
             ? {
                 answeredAt: resolvedAt.toISOString(),
-                ...(status === "signed_in"
+                ...(request.status === "signed_in"
                   ? { cameBackAt: resolvedAt.toISOString() }
                   : {}),
               }
@@ -495,6 +493,12 @@ export function createSignInResumer(
             failed: true,
             voided: "begun",
           });
+        // Nothing of it is left for their return to say this of.
+        const { runId } = (continuation ?? {}) as { runId?: string };
+        if (runId)
+          await runAsTenant("platform", () =>
+            dispatchWaitsNoMore(deps.database, [runId]),
+          );
       }
     });
     carriedOn(id);
@@ -541,6 +545,7 @@ export const createWaitStanding =
     // Handed on by a coworker, it is still a part of the work that asked first.
     const asked = initiator?.kind === "handoff" ? initiator.origin : initiator;
     const arranged = await arrangedBy(database, ownerUserId, asked);
+    const by = arrangementOf(asked);
     const channelId =
       threadId === null
         ? undefined
@@ -556,8 +561,9 @@ export const createWaitStanding =
       cardId,
       handedOver:
         !cardId && (await cardIsAnothers(database, request, answered.cardId)),
-      // Stopped, or the employee paused, resumed or not. Not by what had arranged it, which is asked above:
-      // switched off and on again, its person wants what they had seen to.
+      // Stopped, the employee paused, resumed or not, or its heartbeat switched off. Not by what else had
+      // arranged it: a routine or an automation is asked about above, for switched off and on again its
+      // person wants what they had seen to, and a goal ends its run itself.
       takenBack:
         threadId !== null && request.resolvedAt
           ? await calledOff(
@@ -567,6 +573,7 @@ export const createWaitStanding =
                 agentId: request.botId,
                 threadId,
                 runId: turn.cardRef ?? turn.runId,
+                by: by?.startsWith("heartbeat:") ? by : undefined,
               },
               request.resolvedAt,
               "answered",

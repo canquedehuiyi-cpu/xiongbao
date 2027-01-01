@@ -17,6 +17,7 @@ import {
 import { useQuery } from "@tanstack/react-query";
 import { outcomeForPerson } from "@xiongbao/shared/approval-outcomes";
 import {
+  activeConnectOfferCard,
   COMPUTER_ALREADY_CONNECTED,
   OFFER_CONNECT_COMPUTER_TOOL,
 } from "@xiongbao/shared/connect-computer";
@@ -45,6 +46,7 @@ import {
   useMemo,
   useRef,
   useState,
+  useSyncExternalStore,
 } from "react";
 import { Streamdown } from "streamdown";
 import {
@@ -60,6 +62,7 @@ import {
   StaffingProposalCard,
 } from "@/components/staffing/staffing-proposal-card";
 import { Bubble, BubbleContent } from "@/components/ui/bubble";
+import { Button } from "@/components/ui/button";
 import {
   Dialog,
   DialogClose,
@@ -91,8 +94,14 @@ import { readFiring } from "@/lib/channels/routine-firing";
 import { type RunStage, stageWords } from "@/lib/channels/run-stage";
 import type { CardPlace } from "@/lib/copilot/carry-on";
 import { foreignCodingCall } from "@/lib/copilot/coding-calls";
+import { useConversation } from "@/lib/copilot/conversation";
 import { ToolPlaceContext } from "@/lib/copilot/tool-place";
 import { deploymentCapabilitiesQueryOptions } from "@/lib/deployment/queries";
+import {
+  readConnectChoice,
+  reopenConnectChoice,
+  subscribeConnectChoice,
+} from "@/lib/devices/connect-choice";
 import {
   type FolderNames,
   FolderNamesContext,
@@ -319,6 +328,10 @@ type ChatTranscriptProps = {
   queued?: readonly QueuedMessage[];
   /** Take one back before it runs. Without it a queued line is shown but cannot be undone. */
   onRemoveQueued?: (id: string) => void;
+  /** Manually retry an unsent or unknown-outcome message. */
+  onRetryQueued?: (id: string) => void;
+  /** Disable retry buttons while a turn or another retry is already in flight. */
+  retryDisabled?: boolean;
   /** History has been asked for and has not arrived. Drawn only when there is nothing else to draw. */
   restoring?: boolean;
   /**
@@ -695,20 +708,24 @@ function describeParked(
 function Queued({
   attachments,
   text,
+  status,
+  reason,
   onRemove,
+  onRetry,
+  retryDisabled = false,
 }: {
   attachments: readonly Attachment[];
   text: string;
+  status?: QueuedMessage["status"];
+  reason?: string;
   onRemove?: (() => void) | undefined;
+  onRetry?: (() => void) | undefined;
+  retryDisabled?: boolean;
 }) {
-  /*
-   * THE FILES COME WITH IT, and until they did they were on NO SURFACE IN THE APP AT ALL. Parking
-   * consumes the draft, so the composer's strip empties in the same beat this line appears; drawing
-   * only `text` meant somebody who attached a screenshot mid-turn watched it vanish from the
-   * composer and never show up anywhere else. Same tiles as a sent turn, in the same order —
-   * pictures above the words — because this IS their message, just not yet run.
-   */
   const files = parkedTiles(attachments);
+  const label = describeParked(text, files);
+  const isUnknown = status === "unknown";
+  const isUnsent = status === "unsent";
 
   return (
     <MessageRow align="end">
@@ -716,11 +733,6 @@ function Queued({
         {files.length > 0 ? (
           <AttachmentTiles attachments={files} className="opacity-60" />
         ) : null}
-        {/*
-         * NO WORDS, NO BUBBLE. A screenshot pasted mid-turn with nothing typed is the ordinary way
-         * this gets used, and it drew an empty muted bubble above the footer — which reads as a
-         * message sent by mistake rather than as a file waiting its turn.
-         */}
         {text ? (
           // `data-mine` as on a sent bubble, so the skins draw it the same before and after it runs.
           <Bubble
@@ -736,24 +748,31 @@ function Queued({
           </Bubble>
         ) : null}
         <MessageFooter>
-          {/*
-           * `status` rather than `alert`, matching the thinking line: a person who has just chosen
-           * to queue something is not being interrupted by the news that it is queued.
-           */}
-          <span role="status">排队中</span>
+          {isUnknown ? (
+            <span className="text-destructive" role="alert">
+              发送结果未知，未自动重发{reason ? `：${reason}` : ""}
+            </span>
+          ) : isUnsent ? (
+            <span className="text-destructive" role="alert">
+              未发送{reason ? `：${reason}` : ""}
+            </span>
+          ) : (
+            <span role="status">排队中</span>
+          )}
+          {(isUnknown || isUnsent) && onRetry ? (
+            <button
+              aria-label={`${isUnknown ? "确认重发" : "重试发送"}：${label}`}
+              className="ml-2 underline underline-offset-2 hover:text-foreground disabled:opacity-50 focus-visible:outline-none focus-visible:ring-3 focus-visible:ring-ring/50"
+              disabled={retryDisabled}
+              onClick={onRetry}
+              type="button"
+            >
+              {isUnknown ? "确认重发" : "重试"}
+            </button>
+          ) : null}
           {onRemove ? (
             <button
-              /*
-               * The sentence it deletes, in the name. Three parked corrections put three buttons
-               * called "Remove" in a row, and somebody reading by name alone is told what they can
-               * do and nothing about which one it would happen to. The visible word stays short
-               * because the bubble it sits under is the answer for everybody who can see it.
-               *
-               * With no sentence to name it by, the FILES are what it deletes — see
-               * `describeParked`. An attachment-only message named the label after an empty string
-               * and read as "Remove queued message:", which is the same nothing three times over.
-               */
-              aria-label={`移除排队消息：${describeParked(text, files)}`}
+              aria-label={`移除排队消息：${label}`}
               className="ml-2 underline underline-offset-2 hover:text-foreground focus-visible:outline-none focus-visible:ring-3 focus-visible:ring-ring/50"
               onClick={onRemove}
               type="button"
@@ -2493,6 +2512,8 @@ export function ChatTranscript({
   introBar,
   messages,
   onRemoveQueued,
+  onRetryQueued,
+  retryDisabled = false,
   queued = EMPTY_QUEUE,
   restoring = false,
   stopped,
@@ -2898,6 +2919,12 @@ export function ChatTranscript({
               onRemove={
                 onRemoveQueued ? () => onRemoveQueued(message.id) : undefined
               }
+              onRetry={
+                onRetryQueued ? () => onRetryQueued(message.id) : undefined
+              }
+              reason={message.reason}
+              retryDisabled={retryDisabled}
+              status={message.status}
               text={message.text}
             />
           ))}
@@ -3135,6 +3162,14 @@ export function ChatTranscript({
                               ? () => onRemoveQueued(message.id)
                               : undefined
                           }
+                          onRetry={
+                            onRetryQueued
+                              ? () => onRetryQueued(message.id)
+                              : undefined
+                          }
+                          reason={message.reason}
+                          retryDisabled={retryDisabled}
+                          status={message.status}
                           text={message.text}
                         />
                       ))}
@@ -3165,6 +3200,23 @@ export function ChatTranscript({
                   onQueued={followOnQueued}
                 />
                 <FollowScroll request={follow.request} />
+                <ConnectDeclinedBar
+                  messages={messages}
+                  onReopen={(toolCallId) => {
+                    const element = viewportRef.current;
+                    const card = element?.querySelector(
+                      `[data-connect-computer="${CSS.escape(toolCallId)}"]`,
+                    );
+                    if (element && card) {
+                      dispatchFollow({ type: "jump" });
+                      element.scrollTop +=
+                        card.getBoundingClientRect().top -
+                        element.getBoundingClientRect().top -
+                        TURN_INSET_PX;
+                    }
+                  }}
+                  viewportRef={viewportRef}
+                />
                 <TranscriptRail
                   active={activeTurn}
                   onJump={jump}
@@ -3176,5 +3228,103 @@ export function ChatTranscript({
         </FolderNamesContext.Provider>
       </ConversationWorkingContext.Provider>
     </ArrivalsLive>
+  );
+}
+
+/**
+ * Keeps `重新选择` inside the current viewport right after the user declines a connect-computer
+ * card, when its automatic continuation message and reply scroll the original card above the fold.
+ */
+function ConnectDeclinedBar({
+  messages,
+  viewportRef,
+  onReopen,
+}: {
+  messages: readonly Message[];
+  viewportRef: { current: HTMLDivElement | null };
+  onReopen: (toolCallId: string) => void;
+}) {
+  const conversation = useConversation();
+  const cardId = useMemo(() => activeConnectOfferCard(messages), [messages]);
+  const readChoice = useCallback(
+    () => (cardId ? (readConnectChoice(cardId)?.kind ?? null) : null),
+    [cardId],
+  );
+  const choice = useSyncExternalStore(
+    subscribeConnectChoice,
+    readChoice,
+    () => null,
+  );
+  const declined = cardId !== null && choice === "later";
+  const [cardVisible, setCardVisible] = useState(true);
+
+  useEffect(() => {
+    if (!declined || !cardId) {
+      setCardVisible(true);
+      return;
+    }
+    const check = () => {
+      const viewport = viewportRef.current;
+      if (!viewport) return;
+      const card = viewport.querySelector(
+        `[data-connect-computer="${CSS.escape(cardId)}"]`,
+      );
+      if (!card) {
+        setCardVisible(false);
+        return;
+      }
+      const viewRect = viewport.getBoundingClientRect();
+      const cardRect = card.getBoundingClientRect();
+      // The `重新选择` button lives along the bottom edge of the collapsed card.
+      const visible =
+        cardRect.height > 0 &&
+        cardRect.bottom > viewRect.top + 32 &&
+        cardRect.bottom <= viewRect.bottom + 2;
+      setCardVisible(visible);
+    };
+    check();
+    const frame = window.requestAnimationFrame(check);
+    const viewport = viewportRef.current;
+    viewport?.addEventListener("scroll", check, { passive: true });
+    window.addEventListener("resize", check);
+    const observer =
+      typeof MutationObserver === "function" && viewport
+        ? new MutationObserver(check)
+        : null;
+    if (observer && viewport) {
+      observer.observe(viewport, {
+        childList: true,
+        subtree: true,
+        characterData: true,
+      });
+    }
+    return () => {
+      window.cancelAnimationFrame(frame);
+      viewport?.removeEventListener("scroll", check);
+      window.removeEventListener("resize", check);
+      observer?.disconnect();
+    };
+  }, [declined, cardId, viewportRef]);
+
+  if (!declined || !cardId || cardVisible) return null;
+  return (
+    <div
+      className="pointer-events-auto absolute bottom-3 left-3 right-14 z-10 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-border bg-card/95 px-3 py-2 text-[13px] shadow-sm backdrop-blur"
+      data-connect-declined-bar={cardId}
+    >
+      <span className="text-muted-foreground" role="status">
+        已暂不连接电脑，什么都没有打开。
+      </span>
+      <Button
+        onClick={() => {
+          reopenConnectChoice(cardId, conversation?.id);
+          onReopen(cardId);
+        }}
+        size="sm"
+        variant="outline"
+      >
+        重新选择
+      </Button>
+    </div>
   );
 }

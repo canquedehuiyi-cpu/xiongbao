@@ -9,16 +9,18 @@ import {
   gt,
   inArray,
   isNull,
+  notExists,
   or,
   type SQL,
   type SQLWrapper,
   sql,
 } from "drizzle-orm";
+import { promptDropped } from "../agents/acp/turns";
 import type { ApprovalAction, ApprovalRecord } from "../approvals/types";
 import { firingOfInitiator } from "../automations/initiator";
-import { runIdFor } from "../channels/group-run-id";
 import type { Database } from "../db/client";
 import {
+  acpTurns,
   automationFirings,
   channels,
   groupBotThreads,
@@ -32,6 +34,7 @@ import {
 } from "../db/schema";
 import { TEAM_TENANT } from "../db/schema/tenant";
 import { forEveryone } from "../xiongbao-account/sign-in";
+import { actedBeforeRound, actedNearTurn } from "./acted-nearby";
 import { runAsTenant } from "./context";
 import {
   GROUP_WAITING_ENDED,
@@ -90,6 +93,27 @@ export const sayInGroup = (
     on conflict do nothing
   `);
 
+/**
+ * The list of conversations says a dispatch waits for its person until something else is said there. Of a
+ * dispatch by one of these runs, which is void, it says that instead. In the platform's frame: a group its
+ * person shares with colleagues is none of their own rows.
+ */
+export const dispatchWaitsNoMore = (
+  database: Pick<Database, "update">,
+  runIds: readonly string[],
+) =>
+  database
+    .update(channels)
+    .set({
+      lastMessage: sql`case when ${channels.tenantId} = ${TEAM_TENANT} then ${VOIDED_IN_GROUP} else ${VOIDED_REASON} end`,
+    })
+    .where(
+      inArray(
+        channels.lastMessageSourceId,
+        runIds.map((runId) => `dispatch:${runId}`),
+      ),
+    );
+
 /** Whether this conversation is an employee's in a group others are in, who would read what it says there. */
 export const isInSharedGroup = (threadId: SQLWrapper | string): SQL<boolean> =>
   sql<boolean>`exists (
@@ -99,7 +123,7 @@ export const isInSharedGroup = (threadId: SQLWrapper | string): SQL<boolean> =>
 /**
  * External employees' turns that are over. One asked for in a group had been promised there, maybe to a
  * colleague who can see nothing else of it. `acted`: those that may have done something they were allowed
- * to, which nobody is asked to have done again.
+ * to, which nobody is asked to have done again; nor what earlier rounds of the same work did.
  */
 export async function sayTurnsVoid(
   tx: Transaction,
@@ -107,6 +131,18 @@ export async function sayTurnsVoid(
   acted: ReadonlySet<string> = new Set(),
 ): Promise<void> {
   if (turns.length === 0) return;
+  const after = await tx
+    .select({ turnId: acpTurns.turnId })
+    .from(acpTurns)
+    .where(
+      and(
+        among(
+          acpTurns.turnId,
+          turns.map(({ turnId }) => turnId),
+        ),
+        actedBeforeRound,
+      ),
+    );
   const groups = await tx
     .select()
     .from(groupBotThreads)
@@ -122,10 +158,36 @@ export async function sayTurnsVoid(
       await sayInGroup(tx, {
         id: `${turnId}:voided`,
         ...group,
-        ...(acted.has(turnId) ? { text: GROUP_WAITING_ENDED } : {}),
+        ...(acted.has(turnId) || after.some((one) => one.turnId === turnId)
+          ? { text: GROUP_WAITING_ENDED }
+          : {}),
       });
   }
 }
+
+/**
+ * Those of employees outside that had not begun. Their person's own conversation had been told that they
+ * would start by themselves: marked, it hears that they do not (`createDroppedTurnNotices`,
+ * agents/acp/account-cut.ts). A group has heard it already (`sayTurnsVoid`), in the same frame.
+ */
+export const dropQueuedTurns = (
+  database: Pick<Database, "select" | "update">,
+  turnIds: readonly string[],
+) =>
+  database
+    .update(acpTurns)
+    .set({ prompt: promptDropped(actedNearTurn) })
+    .where(
+      and(
+        among(acpTurns.turnId, turnIds),
+        notExists(
+          database
+            .select({ one: sql`1` })
+            .from(groupBotThreads)
+            .where(eq(groupBotThreads.threadId, acpTurns.threadId)),
+        ),
+      ),
+    );
 
 /**
  * What had stopped for the person's decision about an action, and was not gone on with: its run and its
@@ -323,7 +385,13 @@ export async function closeCardsVoid(
             "needs_action",
             ...(waited ? (["awaiting_review"] as const) : []),
           ]),
-          and(eq(tasks.status, "failed"), cardSays(saidLess)),
+          and(
+            eq(tasks.status, "failed"),
+            // One whose person had said no to the last thing it asked has failed, and says nothing yet.
+            waited
+              ? or(cardSays(saidLess), isNull(tasks.lastError))
+              : cardSays(saidLess),
+          ),
         ),
       ),
     );
@@ -337,9 +405,9 @@ export async function endGroupWaiting(
   database: Pick<Database, "select" | "update" | "delete">,
   userId: string,
   approvalId: string,
-): Promise<void> {
+): Promise<string[]> {
   const rows = await database
-    .select({ id: groupMessages.id })
+    .select({ id: groupMessages.id, channelId: groupMessages.channelId })
     .from(groupMessages)
     .innerJoin(
       groupMessagePrivate,
@@ -355,15 +423,27 @@ export async function endGroupWaiting(
         sql`${groupMessagePrivate.details}->>'approvalId' = ${approvalId}`,
       ),
     );
-  if (rows.length === 0) return;
+  if (rows.length === 0) return [];
   const ids = rows.map(({ id }) => id);
   await database
     .update(groupMessages)
     .set({ status: "failed", text: GROUP_WAITING_ENDED })
-    .where(among(groupMessages.id, ids));
+    .where(
+      and(
+        among(groupMessages.id, ids),
+        eq(groupMessages.ownerUserId, userId),
+        eq(groupMessages.status, "waiting"),
+      ),
+    );
   await database
     .delete(groupMessagePrivate)
-    .where(among(groupMessagePrivate.messageId, ids));
+    .where(
+      and(
+        among(groupMessagePrivate.messageId, ids),
+        eq(groupMessagePrivate.ownerUserId, userId),
+      ),
+    );
+  return [...new Set(rows.map(({ channelId }) => channelId))];
 }
 
 /**
@@ -402,63 +482,6 @@ export async function handedInBy(
   return rows
     .flatMap((row) => [row.runId, row.workRef])
     .filter((ref) => ref !== null);
-}
-
-/**
- * One group message's answers, from every employee it asked: those not begun, and one that was stopped at
- * it. What an employee had already said stays.
- */
-export async function voidGroupTurn(
-  tx: Transaction,
-  turn: {
-    messageId: string;
-    channelId: string;
-    ownerUserId: string;
-    agentIds: readonly string[];
-  },
-): Promise<void> {
-  const ids = turn.agentIds.map((agentId) => `${turn.messageId}:${agentId}`);
-  const begun = (
-    await tx
-      .select({ id: groupMessages.id })
-      .from(groupMessages)
-      .where(
-        and(
-          inArray(groupMessages.id, ids),
-          eq(groupMessages.ownerUserId, turn.ownerUserId),
-          eq(groupMessages.status, "running"),
-        ),
-      )
-      .for("update")
-  ).map(({ id }) => id);
-  if (begun.length > 0) {
-    const handedIn = await handedInBy(
-      tx,
-      turn.ownerUserId,
-      begun.map(runIdFor),
-    );
-    for (const id of begun)
-      await tx
-        .update(groupMessages)
-        .set({
-          status: "failed",
-          text: handedIn.includes(runIdFor(id))
-            ? GROUP_WAITING_ENDED
-            : VOIDED_IN_GROUP,
-        })
-        .where(eq(groupMessages.id, id));
-    // The part of the answer only its sender could read.
-    await tx
-      .delete(groupMessagePrivate)
-      .where(inArray(groupMessagePrivate.messageId, begun));
-  }
-  for (const agentId of turn.agentIds)
-    await sayInGroup(tx, {
-      id: `${turn.messageId}:${agentId}`,
-      channelId: turn.channelId,
-      ownerUserId: turn.ownerUserId,
-      agentId,
-    });
 }
 
 /**

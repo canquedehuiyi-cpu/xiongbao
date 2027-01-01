@@ -7,7 +7,7 @@ import {
   test,
 } from "bun:test";
 import { GlobalRegistrator } from "@happy-dom/global-registrator";
-import { cleanup, waitFor } from "@testing-library/react";
+import { act, cleanup, waitFor } from "@testing-library/react";
 import { text } from "prompt-area/helpers";
 import {
   clearStashedDraft,
@@ -15,7 +15,9 @@ import {
   stashDraft,
   takeReturnPoint,
 } from "@/components/channels/composer/draft";
+import { currentUserQueryOptions } from "@/lib/auth/queries";
 import { queryClient } from "@/query-client";
+import { USER } from "./parity/fixtures";
 import { OfflineWebSocket, renderAt } from "./settings-audience-kit";
 import { settleReactWork } from "./settle-react-work";
 
@@ -26,6 +28,7 @@ import { settleReactWork } from "./settle-react-work";
  */
 
 const originalFetch = globalThis.fetch;
+const scope = { accountId: USER.id };
 const originalWebSocket = globalThis.WebSocket;
 
 beforeAll(() => {
@@ -33,8 +36,8 @@ beforeAll(() => {
   globalThis.WebSocket = OfflineWebSocket as unknown as typeof WebSocket;
 });
 beforeEach(() => {
-  takeReturnPoint();
-  clearStashedDraft("c1");
+  takeReturnPoint(scope);
+  clearStashedDraft("c1", scope);
 });
 afterEach(() => {
   cleanup();
@@ -54,6 +57,22 @@ const bars = (container: HTMLElement) => [
   ),
 ];
 
+test(
+  "a mounted settings page drops the previous account's return link on switch",
+  async () => {
+    saveReturnPoint("c1", scope);
+    const { container } = await renderAt("/settings", "team-member");
+    await waitFor(() => expect(bars(container)).toHaveLength(1));
+    await act(async () => {
+      queryClient.setQueryData(currentUserQueryOptions().queryKey, (user) =>
+        user ? { ...user, id: "other-account" } : user,
+      );
+    });
+    await waitFor(() => expect(bars(container)).toHaveLength(0));
+  },
+  PAGE_MS,
+);
+
 test.each([
   "/settings",
   "/settings/approvals",
@@ -71,7 +90,7 @@ test.each([
     cleanup();
     queryClient.clear();
 
-    saveReturnPoint("c1");
+    saveReturnPoint("c1", scope);
     const { container } = await renderAt(page, "team-member");
     const [bar, ...more] = await waitFor(() => {
       const found = bars(container);
@@ -93,11 +112,15 @@ test.each([
 test(
   "what was typed and not sent is said to be kept only when it is",
   async () => {
-    saveReturnPoint("c1");
-    stashDraft("c1", {
-      segments: [text("帮我整理报表")],
-      attachments: [],
-    });
+    saveReturnPoint("c1", scope);
+    stashDraft(
+      "c1",
+      {
+        segments: [text("帮我整理报表")],
+        attachments: [],
+      },
+      scope,
+    );
     const { container } = await renderAt("/settings/approvals", "team-member");
     await waitFor(() =>
       expect(bars(container)[0]?.textContent).toContain(

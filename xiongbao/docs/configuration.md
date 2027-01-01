@@ -107,6 +107,11 @@ and still open wherever they are pasted. They keep working until you finish the 
    cd server && bun scripts/reseal-credentials.ts
    ```
 
+   Note: `scripts/reseal-credentials.ts` is not shipped inside the all-in-one GHCR image built from
+   the repository-root `Dockerfile` (which keeps only the shims in `docker/server-shims/`); run it
+   from a matching source checkout or a `server/Dockerfile` image with the same `DATABASE_URL` and
+   `KEY_ENCRYPTION_KEY`.
+
    It lists tenants in the platform scope and reseals each tenant's rows inside that tenant's own
    scope, replacing a row only if its stored value is still the one it read, so it is safe on a live
    deployment and safe to run again. It prints one JSON line per tenant and a summary of counts and
@@ -792,12 +797,6 @@ deny-lists the address, retires the connector credentials they granted and their
 SCIM wrote, never one an administrator wrote. When the directory changes someone's address, a
 deny-list entry moves to the new address with them, whoever wrote it.
 
-An administrator, the directory and a person's 熊宝 account each take access away and give it back on
-their own: nobody is let in while one of them still has that person out. Restoring somebody in
-XiongBao Work therefore does nothing while the directory has them deactivated, and the member list says
-so. An administrator can let them in again once the directory reactivates or deletes them, or SCIM is
-off.
-
 A directory group can have up to 1,000 people directly in it. A larger one is refused with `400`: split it
 in the directory. Up to v0.2.28 the most was 100, and people in several groups could be missing from one of
 them here, or keep one that was deleted. An upgrade does not correct that by itself. Afterwards, look for
@@ -870,6 +869,12 @@ An old address is kept as long as the account it belonged to, also when that acc
 by its own person, and goes when the row in `users` is deleted. Count it when somebody asks for their data
 to be erased. Overwriting the address in `users` instead records the overwritten one here: delete that
 row too.
+
+An administrator, the directory and a person's 熊宝 account each take access away and give it back on
+their own: nobody is let in while one of them still has that person out. Restoring somebody in
+XiongBao Work therefore does nothing while the directory has them deactivated, and the member list says
+so. An administrator can let them in again once the directory reactivates or deletes them, or SCIM is
+off.
 
 **Before you connect a directory:**
 

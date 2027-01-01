@@ -64,8 +64,16 @@ function RouteComponent() {
   const [leaving, setLeaving] = React.useState(false);
   // Why skipping didn't work. A failure while saving a name is said under the field instead.
   const [skipError, setSkipError] = React.useState<string | null>(null);
+  const leavingBy = React.useRef(false);
   const finish = async () => {
-    await complete.mutateAsync(undefined);
+    if (leavingBy.current) return;
+    leavingBy.current = true;
+    try {
+      await complete.mutateAsync(undefined);
+    } catch (error) {
+      leavingBy.current = false;
+      throw error;
+    }
     setFinished(true);
     await new Promise((resolve) =>
       setTimeout(resolve, reduced ? 150 : FINISH_MS),
@@ -103,7 +111,7 @@ function RouteComponent() {
             secondary: {
               label: "以后再说",
               onClick: () => {
-                if (complete.isPending || finished) return;
+                if (leavingBy.current || complete.isPending || finished) return;
                 setSkipError(null);
                 void finish().catch((error: unknown) =>
                   setSkipError(

@@ -32,6 +32,7 @@ const admitted = `auth-audit-${suite}@acme.test`;
 const refused = `auth-audit-${suite}@elsewhere.test`;
 let releaseRoleWriter: (() => Promise<void>) | undefined;
 let userId = "";
+const arrived: string[] = [];
 
 const auth = createAuth(
   {
@@ -48,6 +49,7 @@ const auth = createAuth(
   database,
   async () => false,
   auditStore,
+  { signedIn: (who) => void arrived.push(who) },
 );
 
 async function signUp(email: string) {
@@ -124,5 +126,7 @@ describe("the sign-in trail", () => {
     expect(await tenantsFor("session.signed_in", admitted)).toEqual([
       { tenantId: userId },
     ]);
+    // And whoever has something to tell them once they are back is told, of this sign-in alone.
+    expect(arrived).toEqual([userId]);
   });
 });

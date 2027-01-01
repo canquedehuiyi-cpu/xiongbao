@@ -21,7 +21,7 @@ import {
 } from "drizzle-orm";
 import { dropAcpTurnsOf } from "../agents/acp/account-cut";
 import type { Database } from "../db/client";
-import { workItems } from "../db/schema";
+import { threadRuns, workItems } from "../db/schema";
 import { actAs } from "../tenant/act-as";
 import { runAsTenant } from "../tenant/context";
 import type { SignedInWith } from "../tenant/sign-in-frame";
@@ -99,6 +99,8 @@ export type QueuedOrigin = {
   turn?: string;
   /** When the person approved it or came back to its turn, where they did. */
   decidedAt?: string;
+  /** When they came back to that turn while it waited for them on the spot, and went on as the same turn. */
+  cameBackAt?: string;
   /** When it was asked for (`askedAt`), written by the queue. */
   askedAt?: string;
 };
@@ -154,6 +156,7 @@ function originOf(value: unknown): QueuedOrigin | null {
     "by",
     "turn",
     "decidedAt",
+    "cameBackAt",
     "askedAt",
   ] as const) {
     const value = field(name);
@@ -351,6 +354,37 @@ export async function dropWaitingActions(
 }
 
 /**
+ * A conversation the person pressed 「停止」 in, how many milliseconds ago, and the turn they pressed it on
+ * where the page knows it.
+ */
+export type StoppedConversation = {
+  threadId: string;
+  ago?: number;
+  runId?: string;
+};
+
+/**
+ * When that was. A press may be on its way here for a while, and what they had lined up begins as soon as the
+ * turn has ended: whatever `ago` says, it took back that turn, and nothing of the one after it, also where
+ * the moment that one began has been through a `Date`.
+ */
+async function pressedAt(
+  handle: Handle,
+  { threadId, ago = 0, runId }: StoppedConversation,
+): Promise<string> {
+  const pressed = await momentAgo(handle, ago);
+  if (!runId) return pressed;
+  const [found] = await handle.execute<{ at: string }>(sql`
+    with stopped as (
+      select created_at from ${threadRuns} where thread_id = ${threadId} and id = ${runId})
+    select least(
+      greatest(${pressed}::text::timestamptz, (select created_at from stopped)),
+      (select min(created_at) - interval '1 millisecond' from ${threadRuns}
+        where thread_id = ${threadId} and created_at > (select created_at from stopped)))::text as at`);
+  return (found as { at: string }).at;
+}
+
+/**
  * The person took back what they had asked for: they paused an employee, pressed 「停止」 in a
  * conversation, or said on its card not to connect a computer, or to go on with another one
  * (`deviceId`). What waits there for a computer that is away is given up, so that it neither runs when
@@ -367,7 +401,7 @@ export async function giveUpWaiting(
   tenantId: string,
   of:
     | { botId: string }
-    | { threadId: string; ago?: number }
+    | StoppedConversation
     | { cardIn: readonly string[]; deviceId?: string | undefined },
 ): Promise<DispatchTarget[]> {
   const bot = "botId" in of;
@@ -380,7 +414,9 @@ export async function giveUpWaiting(
         ? "moved"
         : "declined"
       : "stopped";
-  const at = await momentAgo(transaction, bot || card ? 0 : (of.ago ?? 0));
+  const at = await (bot || card
+    ? momentAgo(transaction, 0)
+    : pressedAt(transaction, of));
   const threadIds = bot ? [] : card ? of.cardIn : [of.threadId];
   for (const scope of bot
     ? ([`bot:${of.botId}`] as const)
@@ -391,6 +427,7 @@ export async function giveUpWaiting(
       at,
       why,
       ...(deviceId ? { deviceId } : {}),
+      ...("runId" in of && of.runId ? { runId: of.runId } : {}),
     });
   if (!bot && threadIds.length === 0) return [];
   return giveUp(
@@ -589,18 +626,29 @@ export function createDeviceQueue(
     since: string | Date,
     about: About,
   ): Promise<CalledOff | undefined> => {
-    const { botId: agentId, actorId, threadId, runId, by, decidedAt } = origin;
-    const work = { agentId, threadId, runId, by, decidedAt, deviceId };
-    if (actorId === tenantId)
-      return calledOff(tx, tenantId, work, since, about);
+    const { botId: agentId, actorId, threadId, cameBackAt } = origin;
+    const work = {
+      agentId,
+      threadId,
+      runId: origin.runId,
+      turn: origin.turn,
+      by: origin.by,
+      unsaid: !origin.askedAt,
+      decidedAt: origin.decidedAt,
+      cameBackAt,
+      deviceId,
+    };
+    const theirsOff = (tenant: string) =>
+      calledOff(tx, tenant, work, since, about);
+    if (actorId === tenantId) return theirsOff(tenantId);
     await actAs(tx, actorId);
-    const theirs = await calledOff(tx, actorId, work, since, about);
+    const theirs = await theirsOff(actorId);
     await actAs(tx, tenantId);
     if (theirs) return theirs;
     const owners = await calledOff(
       tx,
       tenantId,
-      { agentId, threadId },
+      { agentId, threadId, cameBackAt },
       since,
       about,
     );

@@ -20,7 +20,14 @@ import {
   Outlet,
   RouterProvider,
 } from "@tanstack/react-router";
-import { act, cleanup, render, waitFor, within } from "@testing-library/react";
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  waitFor,
+  within,
+} from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import {
   ALREADY_WAITING,
@@ -50,6 +57,10 @@ import {
   type SendFailure,
 } from "@/lib/copilot/conversation";
 import { deploymentKeys } from "@/lib/deployment/queries";
+import {
+  sayOnCard as postSayOnCard,
+  saidOnCards,
+} from "@/lib/devices/mutations";
 import { deviceKeys, type RegisteredDevice } from "@/lib/devices/queries";
 import { askToConnectThisComputer } from "@/lib/devices/this-computer";
 import { forgetSession } from "@/lib/session-memory";
@@ -344,6 +355,16 @@ test("暂不 whose word never reached the server is said again when they press a
       await view.findByRole("button", { name: "重新选择" }),
     );
   }
+});
+
+test("synchronous double-click on 暂不 sends WITHOUT_COMPUTER_MESSAGE only once", async () => {
+  const view = draw(place());
+  const button = await view.findByRole("button", { name: "暂不" });
+  await act(async () => {
+    fireEvent.click(button);
+    fireEvent.click(button);
+  });
+  expect(view.asked).toEqual([WITHOUT_COMPUTER_MESSAGE]);
 });
 
 test("an older card, and one in a group, never speak for the person", async () => {
@@ -1833,15 +1854,88 @@ test("the network is down while a computer is removed: it says so in words they 
   const online = globalThis.fetch;
   globalThis.fetch = Object.assign(
     async (input: string | URL | Request, init?: RequestInit) => {
-      if (init?.method === "DELETE") throw new TypeError("Failed to fetch");
+      if (init?.method === "DELETE") {
+        there = thereAfter;
+        throw new TypeError("Failed to fetch");
+      }
       return online(input, init);
     },
     { preconnect: originalFetch.preconnect },
   );
-  await view.user.click(await view.findByRole("button", { name: "确认移除" }));
-  expect((await view.findByRole("alert")).textContent).toBe(
-    "没有连上服务器，什么都没有改。请看一下网络，再试一次。",
+  let there = true;
+  let thereAfter = true;
+  Object.defineProperty(navigator, "onLine", {
+    configurable: true,
+    get: () => there,
+  });
+  try {
+    for (const [connected, after, said] of [
+      [false, false, "没有连上服务器，什么都没有改。请看一下网络，再试一次。"],
+      // 发出去了，回话断在路上：也许已经移除了。
+      [true, true, "和服务器的连接断了，不知道改过来没有。请再试一次。"],
+      // 发出去以后，这台电脑自己也断了网。
+      [true, false, "和服务器的连接断了，不知道改过来没有。请再试一次。"],
+    ] as const) {
+      there = connected;
+      thereAfter = after;
+      await view.user.click(
+        await view.findByRole("button", { name: "确认移除" }),
+      );
+      await waitFor(() =>
+        expect(view.getByRole("alert").textContent).toBe(said),
+      );
+    }
+  } finally {
+    Reflect.deleteProperty(navigator, "onLine");
+  }
+  expect(view.getByRole("button", { name: "移除 我的笔记本" })).toBeTruthy();
+});
+
+test("a removal confirmed with no network and then cancelled is not sent once the network is back", async () => {
+  window.xiongbaoDevice = { version: "0.2.29", deviceId: null };
+  seats = 1;
+  devices = away;
+  const view = draw(place());
+  await view.user.click(
+    await view.findByRole("button", { name: "移除 我的笔记本" }),
   );
+  let there = true;
+  let removals = 0;
+  const online = globalThis.fetch;
+  globalThis.fetch = Object.assign(
+    async (input: string | URL | Request, init?: RequestInit) => {
+      if (init?.method === "DELETE") {
+        removals += there ? 1 : 0;
+        if (!there) throw new TypeError("Failed to fetch");
+      }
+      return online(input, init);
+    },
+    { preconnect: originalFetch.preconnect },
+  );
+  Object.defineProperty(navigator, "onLine", {
+    configurable: true,
+    get: () => there,
+  });
+  const network = (on: boolean) =>
+    act(async () => {
+      there = on;
+      window.dispatchEvent(new Event(on ? "online" : "offline"));
+    });
+  try {
+    await network(false);
+    await view.user.click(view.getByRole("button", { name: "确认移除" }));
+    await waitFor(() =>
+      expect(view.getByRole("alert").textContent).toBe(
+        "没有连上服务器，什么都没有改。请看一下网络，再试一次。",
+      ),
+    );
+    await view.user.click(view.getByRole("button", { name: "取消" }));
+  } finally {
+    await network(true);
+    Reflect.deleteProperty(navigator, "onLine");
+  }
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  expect(removals).toBe(0);
   expect(view.getByRole("button", { name: "移除 我的笔记本" })).toBeTruthy();
 });
 
@@ -1879,4 +1973,185 @@ test("the address the page opens is the one the client answers", () => {
   );
   for (const side of [client, page])
     expect(side).toContain("xiongbao-device-declined");
+});
+
+test("a delayed desktop decline after sign-out does not touch the prior card or send to the server, while a new session's decline still runs", async () => {
+  // Positive: same-session decline runs once.
+  let sameSession = 0;
+  askToConnectThisComputer(() => {
+    sameSession += 1;
+  });
+  window.dispatchEvent(new Event("xiongbao-device-declined"));
+  window.dispatchEvent(new Event("xiongbao-device-declined"));
+  expect(sameSession).toBe(1);
+
+  // Negative: signing out drops the pending callback and listener for the prior card.
+  window.xiongbaoDevice = { version: "0.2.29", deviceId: null };
+  const conversation = "conv-declined-guard";
+  const view = draw(place(), "cloud", conversation);
+  await view.user.click(
+    await view.findByRole("button", { name: "连接这台电脑" }),
+  );
+  await waitFor(() => expect(saidOnCard).toHaveLength(1));
+  await saidOnCards();
+  saidOnCard = [];
+  cleanup();
+  forgetSession();
+
+  window.dispatchEvent(new Event("xiongbao-device-declined"));
+  await settle();
+  expect(
+    localStorage.getItem(`xiongbao:connect-declined:${conversation}`),
+  ).toBeNull();
+  expect(saidOnCard).toEqual([]);
+
+  // Positive: next session on the same page receives its own decline callback.
+  let nextSession = 0;
+  askToConnectThisComputer(() => {
+    nextSession += 1;
+  });
+  window.dispatchEvent(new Event("xiongbao-device-declined"));
+  expect(nextSession).toBe(1);
+});
+
+test("sayOnCard retries once in the same session, drops queued sends and retries after sign-out, and works for the next session", async () => {
+  const sent: { card: string; said: string }[] = [];
+  let releaseOld = () => {};
+  const oldGate = new Promise<void>((resolve) => {
+    releaseOld = resolve;
+  });
+  globalThis.fetch = Object.assign(
+    async (input: string | URL | Request, init?: RequestInit) => {
+      const path = String(input instanceof Request ? input.url : input);
+      if (init?.method === "POST" && path.endsWith("/api/devices/cards")) {
+        const body = JSON.parse(String(init.body)) as {
+          card: string;
+          said: string;
+        };
+        sent.push(body);
+        if (body.card === "same-1" && sent.length === 1)
+          return Response.json({ error: "temporary" }, { status: 500 });
+        if (body.card === "old-1") {
+          await oldGate;
+          return Response.json({ error: "temporary" }, { status: 500 });
+        }
+        return new Response(null, { status: 204 });
+      }
+      return Response.json({ devices });
+    },
+    { preconnect: originalFetch.preconnect },
+  );
+
+  // Positive: transient failure in the same session retries once.
+  postSayOnCard({ card: "same-1", conversation: "c-same", said: "later" });
+  await saidOnCards();
+  expect(sent.map((item) => item.card)).toEqual(["same-1", "same-1"]);
+
+  // Negative: sign-out before failure/queue settles drops both retry of old-1 and queued old-2.
+  postSayOnCard({ card: "old-1", conversation: "c-old", said: "later" });
+  postSayOnCard({ card: "old-2", conversation: "c-old", said: "later" });
+  await waitFor(() => expect(sent).toHaveLength(3));
+  forgetSession();
+  releaseOld();
+  await saidOnCards();
+  expect(sent.map((item) => item.card)).toEqual(["same-1", "same-1", "old-1"]);
+
+  // Positive: the next session sends normally.
+  postSayOnCard({ card: "new-1", conversation: "c-new", said: "later" });
+  await saidOnCards();
+  expect(sent.map((item) => item.card)).toEqual([
+    "same-1",
+    "same-1",
+    "old-1",
+    "new-1",
+  ]);
+});
+
+test("declining collapses verbose permissions and 重新选择 restores them", async () => {
+  const view = draw(place());
+  await view.findByText("连接以后，员工可以：");
+  await view.user.click(view.getByRole("button", { name: "暂不" }));
+  expect(view.queryByText("连接以后，员工可以：")).toBeNull();
+  expect(view.getByText("先不连接，什么都没有打开。")).toBeTruthy();
+  await view.user.click(view.getByRole("button", { name: "重新选择" }));
+  expect(await view.findByText("连接以后，员工可以：")).toBeTruthy();
+  expect(view.getByRole("link", { name: "去连接电脑" })).toBeTruthy();
+});
+
+test("viewport declined bar stays reachable when the declined card is scrolled out of view and reopens it", async () => {
+  const at = place(false);
+  localStorage.setItem(
+    `xiongbao:connect-choice:${at.toolCallId}`,
+    JSON.stringify({ kind: "later" }),
+  );
+  const transcriptMessages: Message[] = [
+    { id: "u1", role: "user", content: "帮我看看桌面" },
+    {
+      id: "a1",
+      role: "assistant",
+      content: "",
+      toolCalls: [
+        {
+          id: at.toolCallId,
+          type: "function",
+          function: { name: OFFER_CONNECT_COMPUTER_TOOL, arguments: "{}" },
+        },
+      ],
+    },
+    {
+      id: "t1",
+      role: "tool",
+      toolCallId: at.toolCallId,
+      content: "对方面前有一张卡片",
+    },
+    { id: "u2", role: "user", content: WITHOUT_COMPUTER_MESSAGE },
+    { id: "a2", role: "assistant", content: "好的，先不用电脑继续。" },
+  ];
+  const root = createRootRoute({ component: Outlet });
+  const router = createRouter({
+    routeTree: root.addChildren([
+      createRoute({
+        getParentRoute: () => root,
+        path: "/",
+        component: () => (
+          <ConversationProvider ask={() => {}} channelId="c-bar">
+            <ChatTranscript messages={transcriptMessages} threadId="t-bar" />
+          </ConversationProvider>
+        ),
+      }),
+    ]),
+    history: createMemoryHistory({ initialEntries: ["/"] }),
+  });
+  const queryClient = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  });
+  queryClient.setQueryData(deploymentKeys.capabilities(), {
+    employeesRunOn: "device",
+  });
+  const view = render(
+    <QueryClientProvider client={queryClient}>
+      <ChatRuntimeProvider runtimeUrl="http://localhost/api/runtime">
+        <RouterProvider router={router} />
+      </ChatRuntimeProvider>
+    </QueryClientProvider>,
+  );
+  // Happy-dom reports zero-sized rects for the card, mimicking a card outside the viewport.
+  const bar = await waitFor(() => {
+    const found = view.container.querySelector("[data-connect-declined-bar]");
+    expect(found).not.toBeNull();
+    return found as HTMLElement;
+  });
+  const retry = within(bar).getByRole("button", { name: "重新选择" });
+  await userEvent.click(retry);
+  await waitFor(() =>
+    expect(
+      view.container.querySelector("[data-connect-declined-bar]"),
+    ).toBeNull(),
+  );
+  expect(
+    JSON.parse(
+      localStorage.getItem(`xiongbao:connect-choice:${at.toolCallId}`) ??
+        "null",
+    ),
+  ).toEqual({ kind: "open" });
 });

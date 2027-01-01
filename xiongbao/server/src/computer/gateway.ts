@@ -81,6 +81,7 @@ import { arrangementOf } from "../threads/called-off";
 import { withUntrustedNotice } from "../untrusted-content";
 import {
   askedFrom,
+  cameBackTo,
   computerActionIdentity,
   computerActionOrigin,
 } from "./action-identity";
@@ -1155,9 +1156,19 @@ export function createComputerGateway(
    */
   async function takeoverTarget(
     seat: ComputerSeat,
+    requestId?: string,
   ): Promise<{ tenantId: string; deviceId: string } | null> {
     if (!options.deviceTakeovers || !options.resolveDevice) return null;
-    return options.resolveDevice(seat.botId);
+    const fallback = await options.resolveDevice(seat.botId);
+    if (requestId && fallback) {
+      const owner = options.deviceTakeovers.targetFor(
+        fallback.tenantId,
+        seat.botId,
+        requestId,
+      );
+      if (owner) return owner;
+    }
+    return fallback;
   }
 
   async function get<T>(
@@ -1502,7 +1513,10 @@ export function createComputerGateway(
     seat: ComputerSeat,
     input: ClickInput,
   ): Promise<{ url: string; element: SnapshotElement } | undefined> {
-    const machine = await options.resolveDevice?.(seat.botId).catch(() => null);
+    const machine = options.resolveDevice
+      ? await options.resolveDevice(seat.botId).catch(() => null)
+      : undefined;
+    if (options.resolveDevice && !machine) return undefined;
     const stored = await snapshots.load(
       pageOf(seat, machine ? runnerAddress(machine) : undefined),
     );
@@ -1629,7 +1643,10 @@ export function createComputerGateway(
         : undefined;
     // Loaded from the store, not this process's memory: the snapshot these refs belong to was very
     // likely taken by another replica, and resolving against a local map would find nothing there.
-    const stored = await snapshots.load(pageOf(seat, onDevice));
+    const stored =
+      options.resolveDevice && !onDevice
+        ? undefined
+        : await snapshots.load(pageOf(seat, onDevice));
     /*
      * LOCATE FIRST, THEN ASK WHICH RUN THAT WAS. The order is the check.
      *
@@ -1864,7 +1881,7 @@ export function createComputerGateway(
     let asked: ApprovalCandidate | undefined;
     try {
       if (located?.starting) throw located.starting;
-      if (ref && stored && !element) {
+      if (ref && (stored || onDevice) && !element) {
         throw new StaleSnapshotError(
           `${ref} is not on the page this computer is showing, so nothing can be checked against it before acting. Take a fresh snapshot and use the refs it returns.`,
         );
@@ -2167,6 +2184,7 @@ export function createComputerGateway(
     // The step approved, or its turn gone on with: the person's last word on it.
     const { at: cameBackAt, turn } = initiator?.resumed ?? {};
     const wanted = decidedAt?.toISOString() ?? cameBackAt;
+    const here = cameBackTo(runId, turn);
     const origin = threadId
       ? {
           botId: seat.botId,
@@ -2179,6 +2197,7 @@ export function createComputerGateway(
           ...(by ? { by } : {}),
           ...(turn ? { turn } : {}),
           ...(wanted ? { decidedAt: wanted } : {}),
+          ...(here ? { cameBackAt: here } : {}),
         }
       : undefined;
     let result: T;
@@ -2932,7 +2951,7 @@ export function createComputerGateway(
       actor: ActionActor,
       requestId: string,
     ) {
-      const device = await takeoverTarget(seat);
+      const device = await takeoverTarget(seat, requestId);
       // Who took it, which the computer keeps as `heldBy`: the Bot's browser's bar and Record are that person's alone
       // (shared/bot-browser.ts), so a recording is never filed under someone who was only watching.
       const state = device
@@ -2961,7 +2980,7 @@ export function createComputerGateway(
       actor: ActionActor,
       requestId: string,
     ) {
-      const device = await takeoverTarget(seat);
+      const device = await takeoverTarget(seat, requestId);
       const state = device
         ? (options.deviceTakeovers as DeviceTakeovers).release(
             device,
@@ -2983,7 +3002,7 @@ export function createComputerGateway(
       actor: ActionActor,
       requestId: string,
     ) {
-      const device = await takeoverTarget(seat);
+      const device = await takeoverTarget(seat, requestId);
       const state = device
         ? (options.deviceTakeovers as DeviceTakeovers).cancel(
             device,
@@ -3004,7 +3023,7 @@ export function createComputerGateway(
       seat: ComputerSeat,
       requestId?: string,
     ): Promise<ControlState> {
-      const device = await takeoverTarget(seat);
+      const device = await takeoverTarget(seat, requestId);
       if (device)
         return (options.deviceTakeovers as DeviceTakeovers).state(
           device,

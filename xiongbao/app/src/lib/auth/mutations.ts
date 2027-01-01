@@ -3,6 +3,7 @@ import { client } from "@/lib/client";
 import { forgetSession } from "@/lib/session-memory";
 import { clearSkin } from "@/skins/store";
 import { authKeys } from "./queries";
+import { notifySessionChanged } from "./session-watch";
 
 async function signOut() {
   await client("/api/auth/sign-out", {
@@ -16,7 +17,12 @@ async function signOut() {
 export function forgetPerson(queryClient: QueryClient) {
   forgetSession();
   clearSkin();
-  queryClient.removeQueries({ queryKey: authKeys.all });
+  // Drop every cached account resource (not only `auth`), and cancel in-flight reads so
+  // the departing account's responses cannot repopulate the cache for whoever signs in next.
+  void queryClient.cancelQueries();
+  queryClient.removeQueries();
+  // Ask other same-origin tabs to re-verify `/api/me` promptly without carrying identity data.
+  notifySessionChanged();
 }
 
 /**

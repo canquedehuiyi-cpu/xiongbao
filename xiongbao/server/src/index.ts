@@ -269,6 +269,7 @@ import {
   offerChannelsAwaitingSummary,
   summariseClaimedChannels,
 } from "./channels/summary";
+import { createTakenCheck, createTakenRoutes } from "./channels/taken";
 import { createThreadIdentity } from "./channels/thread-identity";
 import { createChannelTitler } from "./channels/titler";
 import { headlessComponentCatalog } from "./components/headless";
@@ -1029,21 +1030,16 @@ await startupLifecycle.run(async (startup) => {
    * the machine opened. See devices/store.ts and the upgrade branch below.
    */
   const deviceStore = createDeviceStore(database, {
-    onRevoked: (target) => {
-      deviceChannel.revoke(target);
-      // What waited for it was given up: its conversation hears of it now, not never.
+    onRevoked: (target) => deviceChannel.revoke(target),
+    onRemoved: async (target) => {
+      const gone = deviceChannel.letGo(target);
       tellGivenUp([target]);
+      await gone;
     },
     onGivenUp: (computers) => tellGivenUp(computers),
     // 设备模式里员工记着上一件活用的那台：他在卡片上改用另一台，接着做的就要去新的那台。
     onMoved: (agentIds, target) => {
       for (const agentId of agentIds) deviceSelector.use(agentId, target);
-    },
-    onRemoved: async (target) => {
-      const gone = deviceChannel.letGo(target);
-      // As above, and without waiting for what it is doing to end.
-      tellGivenUp([target]);
-      await gone;
     },
   });
 
@@ -1386,7 +1382,9 @@ await startupLifecycle.run(async (startup) => {
     },
   };
   const channelEvents = createChannelEventHub(async (signIn, userId) => {
-    // 只有自己发的登录会被收回；组织的登录、凭 Entra 令牌来的，不归这里管。
+    // 整个账号停用着的，凭哪种登录开的都断开。
+    if (await isAccessRevoked(database, userId)) return false;
+    // 登录还在不在，只问自己发的；组织的登录、凭 Entra 令牌来的，不归这里管。
     if (!betterAuth || (entra && bearerJwt(signIn))) return true;
     // 只是看一眼：开着的页面不该让登录一直续下去。
     const session = await sessionFor(signIn, {
@@ -1576,6 +1574,9 @@ await startupLifecycle.run(async (startup) => {
             vouchesForMicrosoftToken: (token: string): boolean =>
               entra?.vouches(token) ?? false,
             ...(legalConsent ? { legal: legalConsent } : {}),
+            // Back after a disable, they sign in again: what their conversations still have to hear.
+            signedIn: (userId: string) =>
+              void tellDroppedTurns?.(userId).catch(() => undefined),
           },
         )
       : undefined;
@@ -2298,26 +2299,32 @@ await startupLifecycle.run(async (startup) => {
     },
     hold: HoldConversation = holdConversation,
   ) =>
-    groupConversations.continueWaiting(input.waitKey, (hooks) =>
-      oneAtATime(
-        hold,
-        continuationRunner,
-      )({
-        ...(hooks?.onCustom ? { onCustom: hooks.onCustom } : {}),
-        ...(hooks?.onToolCall ? { onToolCall: hooks.onToolCall } : {}),
-        ...(hooks?.onReasoning ? { onReasoning: hooks.onReasoning } : {}),
-        ownerUserId: input.ownerUserId,
-        routineId,
-        agentId: input.botId,
+    groupConversations.continueWaiting(
+      input.waitKey,
+      (hooks) =>
+        oneAtATime(
+          hold,
+          continuationRunner,
+        )({
+          ...(hooks?.onCustom ? { onCustom: hooks.onCustom } : {}),
+          ...(hooks?.onToolCall ? { onToolCall: hooks.onToolCall } : {}),
+          ...(hooks?.onReasoning ? { onReasoning: hooks.onReasoning } : {}),
+          ownerUserId: input.ownerUserId,
+          routineId,
+          agentId: input.botId,
+          threadId: input.snapshot.threadId,
+          instruction: "",
+          initiator: input.snapshot.initiator ?? PERSON_INITIATOR,
+          continuation: {
+            snapshot: input.snapshot,
+            result: input.result,
+            messageId: input.messageId,
+          },
+        }),
+      {
         threadId: input.snapshot.threadId,
-        instruction: "",
-        initiator: input.snapshot.initiator ?? PERSON_INITIATOR,
-        continuation: {
-          snapshot: input.snapshot,
-          result: input.result,
-          messageId: input.messageId,
-        },
-      }),
+        runRef: input.snapshot.cardRef ?? input.snapshot.runId,
+      },
     );
   /** What a carried-on turn said, written into the conversation it belongs to. */
   const recordWaitReply = async ({
@@ -5311,10 +5318,12 @@ await startupLifecycle.run(async (startup) => {
           responsibilityStore,
           // Read when an approval is resumed, long after the group conversations below are made.
           groupConversations: {
-            continueWaiting: (approvalId, run) =>
-              groupConversations.continueWaiting(approvalId, run),
+            continueWaiting: (approvalId, run, options) =>
+              groupConversations.continueWaiting(approvalId, run, options),
             endWaiting: (approvalId, reason) =>
               groupConversations.endWaiting(approvalId, reason),
+            announceTranscript: (channelId) =>
+              groupConversations.announceTranscript(channelId),
           },
           say: sayAsBot,
           reopen: (approval) =>
@@ -7018,10 +7027,10 @@ await startupLifecycle.run(async (startup) => {
           actorFor,
           notify: (scope, input) => deliveryNotifications(scope, input),
           board: taskProjector,
+          say: sayAsBot,
           accessLost: (userId) => accessLost(database, userId),
           calledOff: (tenantId, initiator) =>
             runCalledOff(database, tenantId, initiator),
-          say: sayAsBot,
           reopen: (item) => reopenStoppedAnswer(database, item, taskProjector),
         }),
         2_000,
@@ -7070,8 +7079,8 @@ await startupLifecycle.run(async (startup) => {
       quota,
       modelNotConnected: (agentId) =>
         modelNotConnected(database, agentId, deploymentCredential),
-      say: sayWhereAsked,
       hold: holdConversation,
+      say: sayWhereAsked,
       startup,
     });
   }
@@ -7875,6 +7884,25 @@ await startupLifecycle.run(async (startup) => {
   );
 
   /*
+   * `POST /api/channels/:channelId/taken`: whether messages a page never heard back about got here. Asked
+   * before the page offers to send one again, so nothing is done twice.
+   */
+  app.route(
+    "/api/channels",
+    createTakenRoutes(
+      createTakenCheck({
+        database,
+        channel: (actor, channelId) => channelStore.get(actor, channelId),
+        took: (threadId, ids, since) =>
+          localThreadRunner.tookMessages(threadId, ids, since),
+      }),
+      config.singleUser
+        ? createDevRequireUser(config.singleUserAccess)
+        : createRequireUser(auth as AuthService, roleRepository),
+    ),
+  );
+
+  /*
    * The conversation sidebar (环境 · 目标 · 上下文 · 输出内容): `GET /api/threads/:threadId/sidebar` and
    * `GET /api/channels/:channelId/sidebar`, read in the caller's own frame; a coworker's usage is read
    * where its calls were metered (`meteringTenantFor`), once the caller is known to see the conversation.
@@ -7933,6 +7961,27 @@ await startupLifecycle.run(async (startup) => {
               }
               return result;
             },
+            ...(computerMachine === "device"
+              ? {
+                  unpairedOf: async (agentIds: readonly string[]) => {
+                    const owners = await ownerTenantsOfBots(database, [
+                      ...agentIds,
+                    ]);
+                    const emptyOwners = new Set<string>();
+                    for (const owner of new Set(owners.values())) {
+                      if (!owner) continue;
+                      const machines = await deviceStore.list(owner);
+                      if (machines.length === 0) emptyOwners.add(owner);
+                    }
+                    return new Set(
+                      agentIds.filter((agentId) => {
+                        const owner = owners.get(agentId);
+                        return Boolean(owner && emptyOwners.has(owner));
+                      }),
+                    );
+                  },
+                }
+              : {}),
           }
         : {}),
     }),

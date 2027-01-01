@@ -3,7 +3,7 @@ import { RUN_ENDED_EARLY } from "@xiongbao/shared/run-stop";
 import { HeadlessToolSuspension } from "@xiongbao/toolkit/headless-tools";
 import { isThreadBusy } from "@xiongbao/toolkit/lease";
 import { askedForAToolBefore } from "@xiongbao/toolkit/run-turn";
-import { voidedAt, whyNotRun } from "../agents/lifecycle";
+import { BOT_PAUSED_REASON, voidedAt, whyNotRun } from "../agents/lifecycle";
 import { worthTryingAgain } from "../provider-error";
 import { QuotaExceeded, type QuotaService } from "../quota/limits";
 import {
@@ -333,8 +333,7 @@ export function createResponsibilityEngine(options: {
          */
         const endVoid = async (carded: boolean, started: boolean) => {
           const voidedReason =
-            (goesOn && (await options.voidedReasonOf?.(context))) ||
-            VOIDED_REASON;
+            (await options.voidedReasonOf?.(context)) ?? VOIDED_REASON;
           await store
             .settleRun(runId, { status: "skipped", error: voidedReason })
             .catch((error) => {
@@ -350,7 +349,8 @@ export function createResponsibilityEngine(options: {
                   started || goesOn || item.payload.failedRetries !== undefined
                     ? "begun"
                     : "not begun",
-                ...(goesOn ? { voidedReason } : {}),
+                // Only void is the least that can be said: a card that knows more keeps it.
+                ...(voidedReason === VOIDED_REASON ? {} : { voidedReason }),
               })
               .catch((error) =>
                 console.error(
@@ -371,6 +371,27 @@ export function createResponsibilityEngine(options: {
         };
         if (await accessLost()) {
           await endVoid(mayHaveCard, false);
+          continue;
+        }
+        // A paused Bot's run is skipped, not failed. See agents/lifecycle.ts.
+        // Whole-account voiding goes first; for a continuation whose Bot is paused, let `signIn.cut`
+        // and `takenBack` run first so the person is told what became of the approved/answered step.
+        const refused = await whyNotRun(context.ownerUserId, context.agentId);
+        if (refused === VOIDED_REASON) {
+          await endVoid(mayHaveCard, false);
+          continue;
+        }
+        if (
+          refused &&
+          (!context.continuation || refused !== BOT_PAUSED_REASON)
+        ) {
+          await store.settleRun(runId, {
+            status: "skipped",
+            error: refused,
+          });
+          await closeEarlier();
+          await finish(item.key);
+          report.skipped.push(runId);
           continue;
         }
         const signIn = await signInOf?.(context.ownerUserId, context);
@@ -626,7 +647,7 @@ export function createResponsibilityEngine(options: {
           const result = await during(() =>
             runWaitingAsTenant(context.tenantId, item, () =>
               signIn
-                ? withWorkSignIn(context.ownerUserId, signIn, turn)
+                ? withWorkSignIn(context.ownerUserId, signIn.via, turn)
                 : turn(),
             ),
           );
