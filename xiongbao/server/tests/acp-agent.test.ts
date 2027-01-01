@@ -6,6 +6,7 @@ import {
   type Message,
   type RunAgentInput,
 } from "@ag-ui/client";
+import { RunBuiltAgent } from "@xiongbao/toolkit/runtime/agents";
 import { eq } from "drizzle-orm";
 import { EMPTY } from "rxjs";
 import { TURN_LIMIT_EVENT } from "../../shared/turn-notices";
@@ -1368,6 +1369,57 @@ describe("startQueuedTurn", () => {
           message.content.includes("依赖已升级"),
       ),
     ).toBe(true);
+  });
+
+  test("a second message in the conversation stops the first run, not the work it started on the computer", async () => {
+    const runner = new PostgresAgentRunner(database);
+    const threadId = `thread-${suite}-second`;
+    const t = setup({ tenantId: dbTenant });
+    const say = async (text: string) => {
+      const sent = input(text, { threadId });
+      // As copilot.ts hands an external employee to the runner: built anew for every run.
+      const agent = new RunBuiltAgent(
+        { agentId: "agent-1", description: "小码" },
+        t.agent(),
+        async () => t.agent(),
+      );
+      agent.threadId = threadId;
+      agent.setMessages(sent.messages);
+      const events: Loose[] = [];
+      const state = { done: false };
+      await runAsTenant(dbTenant, async () => {
+        runner.run({ threadId, agent, input: sent }).subscribe({
+          next: (event) => events.push(event as Loose),
+          complete: () => {
+            state.done = true;
+          },
+        });
+      });
+      return { events, state };
+    };
+    const device = (frame: Frame) => t.device({ threadId, ...frame });
+
+    const first = await say("做第一件");
+    await until(() => t.sent("acp.open").length === 1, "acp.open");
+    await device({ type: "acp.session", sessionId: "s1", loaded: true });
+    await until(() => t.sent("acp.prompt").length === 1, "acp.prompt");
+    const turnId = String(t.sent("acp.prompt")[0]?.turnId);
+    await device({ type: "acp.turn.ack", turnId });
+    await device(chunk(1, turnId, "在做。"));
+    await until(() => texts(first.events) === "在做。", "the work");
+
+    const second = await say("再做第二件");
+    await until(() => second.state.done, "the second message to be queued");
+    expect(first.state.done).toBe(true);
+    expect(texts(second.events)).toContain("这件活已排队");
+    // The computer was told nothing, and the first is still its own to end.
+    expect(t.sent("acp.cancel")).toEqual([]);
+    expect(t.turns.rows.map(({ status }) => status)).toEqual([
+      "running",
+      "queued",
+    ]);
+    await device(end(turnId));
+    expect(t.turns.rows[0]?.status).toBe("done");
   });
 
   test("a turn already on the computer is followed to its end while its hirer has yet to agree; a queued one is not started", async () => {

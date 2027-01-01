@@ -648,6 +648,13 @@ function toolsWithin(
 }
 
 /**
+ * An agent whose stream is let go of before it is stopped. A later message in the conversation stops the
+ * run too, and an external employee's work on its person's computer goes on all the same: it tells that by
+ * its stream being gone.
+ */
+export type LetGoFirst = { readonly letGoFirst?: boolean };
+
+/**
  * An agent whose tools are decided when the run starts, because that is the first moment anybody
  * knows what the run is about, and who is asking on whose behalf.
  *
@@ -669,7 +676,7 @@ export class RunBuiltAgent extends AbstractAgent {
    */
   private active?: {
     controller: AbortController;
-    inner?: AbstractAgent;
+    inner?: AbstractAgent & LetGoFirst;
     /** Ends the stream, once the agent inside it has been stopped. */
     cut: Subject<void>;
   };
@@ -750,6 +757,7 @@ export class RunBuiltAgent extends AbstractAgent {
     const active = this.active;
     // 先记上是被停下的，不是做完的（`PLAN_RUN_COMPLETED`）。
     active?.controller.abort();
+    if (active?.inner?.letGoFirst) active.cut.next();
     try {
       // 流还开着时叫里面停：等本人时做完的几步由它这一刻说出来（`native-approval.ts` 的 `abort`）。
       active?.inner?.abortRun();
