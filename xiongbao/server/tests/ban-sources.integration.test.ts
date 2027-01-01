@@ -49,6 +49,7 @@ import { createDelivery } from "../src/tasks/delivery";
 import { appendTaskEvent } from "../src/tasks/events";
 import {
   accessHeldSince,
+  accessLost,
   accessNotRevoked,
   isAccessRevoked,
   letBackIn,
@@ -931,6 +932,29 @@ test("两下恢复挤在一起：先的那下放了人，后的那下不动他�
 });
 
 describe("只留熊宝账号登录", () => {
+  test("账号先停用，管理员后停用，账号先恢复：停着的时候才做完的，恢复以后仍算停用过", async () => {
+    const { id, accountId, cut } = await boundPerson("only-two");
+    only(true);
+    const moment = async () => {
+      await Bun.sleep(2);
+      const at = Date.now();
+      await Bun.sleep(2);
+      return at;
+    };
+    const taken = await moment();
+    await cut();
+    const done = await moment();
+    await operator(id, "suspend");
+    await account(accountId, false);
+    expect(await banned(id)).toBe(true);
+    expect(await accessLost(database, id, taken, done)).toBe(true);
+    await operator(id, "restore");
+    expect(await banned(id)).toBe(false);
+    expect(await accessLost(database, id, taken, done)).toBe(true);
+    const since = await moment();
+    expect(await accessLost(database, id, since, await moment())).toBe(false);
+  });
+
   test("绑着的账号停用，这个人就整个停着；启用以后，停用前发的不能接着用", async () => {
     const { id, accountId, cut, connects } = await boundPerson("only");
     const before = Date.now();

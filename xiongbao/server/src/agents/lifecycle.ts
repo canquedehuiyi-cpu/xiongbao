@@ -105,7 +105,7 @@ type RunningTurn = {
   tenant: string;
   /** The colleague whose conversation it is in, when that is not the person it runs for (`whyNotForAsker`). */
   asker?: string;
-  over?: () => boolean;
+  over?: () => boolean | Promise<boolean>;
 };
 
 /**
@@ -308,7 +308,7 @@ export async function guardBotTurn(input: {
   /** The conversation it runs in: it may be a colleague's. */
   threadId?: string;
   signal?: AbortSignal;
-  over?: () => boolean;
+  over?: () => boolean | Promise<boolean>;
 }): Promise<AbortSignal> {
   // Taken before the question is asked, so that access gone and given back meanwhile counts.
   const now = Date.now();
@@ -347,10 +347,16 @@ export async function guardBotTurn(input: {
  * theirs to stop, and the turn is then filed as broken off, whatever it had already asked.
  */
 const stopTurn = (turn: RunningTurn, why?: string) => {
-  if (turn.over?.()) return;
-  runAsTenant(turn.tenant, () =>
-    turn.controller.abort(new BotPausedError(why, true)),
-  );
+  const stop = (over?: boolean) => {
+    if (over) return;
+    runAsTenant(turn.tenant, () =>
+      turn.controller.abort(new BotPausedError(why, true)),
+    );
+  };
+  const over = turn.over?.();
+  // It has said everything, and whether that was in time is being asked: nothing of it is left to cut off.
+  if (over instanceof Promise) void over.then(stop);
+  else stop(over);
 };
 
 /** Stop every turn this replica is running for this person and Bot. Returns how many. */

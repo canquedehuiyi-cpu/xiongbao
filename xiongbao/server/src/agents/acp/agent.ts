@@ -1644,7 +1644,8 @@ export function createAcpTurnStarter(options: {
       let over = false;
       const stopIfAskerGone = async () => {
         if (gone || !(await askerGone())) return;
-        if (gone || over || saidInTime(runId)) return;
+        if (await saidInTime(runId)) return;
+        if (gone || over) return;
         gone = true;
         clearInterval(asking);
         const say = (begun: boolean) =>

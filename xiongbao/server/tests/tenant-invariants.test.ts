@@ -348,7 +348,8 @@ const SRC_DOORS: Record<string, Record<string, number>> = {
     'runAsTenant("platform"': 3,
     'runAsTenant("system"': 2,
   },
-  "src/tenant/access.ts": { 'runAsTenant("platform"': 4 },
+  // The last of them reads when a person was out, for work that asks afterwards whether it was done before.
+  "src/tenant/access.ts": { 'runAsTenant("platform"': 5 },
   // Whose ban it is, and whether another side still has the person out: read and written for them.
   "src/tenant/bans.ts": { 'runAsTenant("platform"': 2 },
   // `asPlatform` itself.

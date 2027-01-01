@@ -56,10 +56,27 @@ export async function isAccessRevoked(
   database: Pick<Database, "select">,
   userId: string,
 ): Promise<boolean> {
-  if (!userId) return false;
-  const rows = await runAsTenant("platform", () =>
+  return (await bansNow(database, userId)).length > 0;
+}
+
+/**
+ * Since when they have been out, by the database's clock: one row, and none for somebody who is in. Zero
+ * where nothing says: an account whose disabling locks out whoever bound it is not written down with a
+ * moment (`lockedOutByAccount`), and counts as before anything they did.
+ */
+async function bansNow(
+  database: Pick<Database, "select">,
+  userId: string,
+): Promise<{ since: number }[]> {
+  if (!userId) return [];
+  return runAsTenant("platform", () =>
     database
-      .select({ id: users.id })
+      .select({
+        since: sql<number>`case when ${lockedOutByAccount()} then 0
+          else extract(epoch from ${revokedAccess.revokedAt}) * 1000 end`.mapWith(
+          Number,
+        ),
+      })
       .from(users)
       .leftJoin(
         revokedAccess,
@@ -73,7 +90,6 @@ export async function isAccessRevoked(
       )
       .limit(1),
   );
-  return rows.length > 0;
 }
 
 /**
@@ -118,6 +134,69 @@ export const LONGEST_PASS_MS = 12 * 60 * 60 * 1000;
 /** The row the moment is kept in, one per person: a value with an expiry, which this table is for. */
 const returnedKey = (userId: string) => `access-returned:${userId}`;
 
+/**
+ * From when until when they were out, each time that has ended: `access-returned` has the last end alone,
+ * which does not tell whether something was done before it began. Another row, as that one is read by
+ * servers of an earlier version too.
+ */
+type Outage = readonly [from: number, until: number];
+const outagesKey = (userId: string) => `access-outages:${userId}`;
+/** As many of them as are kept. */
+const OUTAGES_KEPT = 20;
+
+/** Whether somebody had access all the way from one moment to another. */
+export type Held = (from: number, until: number) => boolean;
+const heldBut =
+  (outages: readonly Outage[]): Held =>
+  (from, until) =>
+    !outages.some(([began, ended]) => began <= until && from <= ended);
+
+/** Those that have ended, as far back as anything still asks. */
+async function outagesOf(
+  database: Pick<Database, "select">,
+  userId: string,
+): Promise<Outage[]> {
+  const [row] = await runAsTenant("platform", () =>
+    database
+      .select({ value: verifications.value })
+      .from(verifications)
+      .where(eq(verifications.id, outagesKey(userId)))
+      .limit(1),
+  );
+  return row ? (JSON.parse(row.value) as Outage[]) : [];
+}
+
+/** One more that has ended, by the database's clock, as the rows it is compared with have it. */
+async function keepOutage(
+  transaction: Transaction,
+  userId: string,
+  since: number,
+): Promise<number> {
+  const earlier = await outagesOf(transaction, userId);
+  const [moment] = (await transaction.execute(
+    sql`select floor(extract(epoch from clock_timestamp()) * 1000)::float8 as "at"`,
+  )) as unknown as { at: number }[];
+  const at = Number(moment?.at);
+  const outages = [...earlier, [since, at] as const]
+    .filter(([, ended]) => ended > at - LONGEST_PASS_MS)
+    .slice(-OUTAGES_KEPT);
+  await keepFor(transaction, outagesKey(userId), JSON.stringify(outages), at);
+  return at;
+}
+
+async function keepFor(
+  transaction: Transaction,
+  key: string,
+  value: string,
+  from: number,
+): Promise<void> {
+  const kept = { value, expiresAt: new Date(from + LONGEST_PASS_MS) };
+  await transaction
+    .insert(verifications)
+    .values({ id: key, identifier: key, ...kept })
+    .onConflictDoUpdate({ target: verifications.id, set: kept });
+}
+
 /** How long a return waits for a row somebody else holds. It fails then, and the person stays out. */
 const LOCK_WAIT = "10s";
 
@@ -147,10 +226,15 @@ export async function letBackIn(
             sql`select set_config('lock_timeout', ${LOCK_WAIT}, true)`,
           );
           await lockAccess(transaction, userId);
-          const out = await isAccessRevoked(transaction, userId);
+          // Before the ban is gone, which is where it says since when.
+          const [out] = await bansNow(transaction, userId);
           if (!(await change(transaction))) return false;
-          if (out && !(await isAccessRevoked(transaction, userId)))
-            await endHandedOut(transaction, userId);
+          if (!out) return true;
+          const [still] = await bansNow(transaction, userId);
+          if (!still) await endHandedOut(transaction, userId, out.since);
+          // Another ban keeps them out, and has not done so for as long: nothing says so once this one is gone.
+          else if (still.since > out.since)
+            await keepOutage(transaction, userId, out.since);
           return true;
         }),
       );
@@ -159,17 +243,26 @@ export async function letBackIn(
     }
 }
 
-/** What {@link letBackIn} ends, for a caller who lets many in with one change of its own. */
+/**
+ * What {@link letBackIn} ends, for a caller who lets many in with one change of its own. `since`: when they
+ * were put out, where anything says.
+ */
 export async function endHandedOut(
   database: Database | Transaction,
   userId: string,
+  since = 0,
 ): Promise<void> {
   // Loaded here: it reaches the queue and most of what works from it, and those ask this file.
   const { voidWaitingWork } = await import("./void-waiting");
   await runAsTenant("platform", () =>
     database.transaction(async (transaction) => {
+      const earlier = await outagesOf(transaction, userId);
       // First: it takes the locks of queues that workers are at.
-      await voidWaitingWork(transaction, userId);
+      await voidWaitingWork(
+        transaction,
+        userId,
+        heldBut([...earlier, [since, Number.POSITIVE_INFINITY]]),
+      );
       // Deleted by the ban too; one written at the same instant, by a sign-in it raced, was not.
       await transaction.delete(sessions).where(eq(sessions.userId, userId));
       // A desktop app's one-time code names the person alone, not the sign-in that made it.
@@ -242,20 +335,8 @@ export async function endHandedOut(
         .update(pushDevices)
         .set({ enabled: false })
         .where(eq(pushDevices.ownerUserId, userId));
-      // The database's clock, as the rows it is compared with have it.
-      const [moment] = (await transaction.execute(
-        sql`select floor(extract(epoch from clock_timestamp()) * 1000)::float8 as "at"`,
-      )) as unknown as { at: number }[];
-      const at = Number(moment?.at);
-      const kept = {
-        value: String(at),
-        expiresAt: new Date(at + LONGEST_PASS_MS),
-      };
-      const key = returnedKey(userId);
-      await transaction
-        .insert(verifications)
-        .values({ id: key, identifier: key, ...kept })
-        .onConflictDoUpdate({ target: verifications.id, set: kept });
+      const at = await keepOutage(transaction, userId, since);
+      await keepFor(transaction, returnedKey(userId), String(at), at);
     }),
   );
 }
@@ -306,12 +387,25 @@ export async function accessHeldSince(
 /**
  * Whether work for this person must stop: their access is gone, or it was since the work began waiting.
  * What claims work names that moment (`workingFrom`); without one, only whether they are out now.
+ *
+ * `until`: only what was up to then counts. For work that was done at that moment and asks afterwards: a
+ * ban written while the question is on its way is later than the work, and takes nothing of it back.
  */
 export async function accessLost(
   database: Database,
   userId: string,
   since: number | undefined = workingSince(userId),
+  until?: number,
 ): Promise<boolean> {
+  if (since !== undefined && until !== undefined) {
+    // In this order: a ban lifted in between is among those that have ended by then.
+    const now = await bansNow(database, userId);
+    const ended = await outagesOf(database, userId);
+    return !heldBut([
+      ...ended,
+      ...now.map(({ since }) => [since, Number.POSITIVE_INFINITY] as const),
+    ])(since, until);
+  }
   return since === undefined
     ? isAccessRevoked(database, userId)
     : !(await accessHeldSince(database, userId, since));

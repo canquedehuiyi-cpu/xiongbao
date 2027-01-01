@@ -3,6 +3,7 @@
  * its computer are the colleague's who hired it, and it is the asker's work all the same: void when their
  * account is disabled. Neither the group nor the colleague is told whose account it was.
  */
+import { RUN_ENDED_EARLY } from "@xiongbao/shared/run-stop";
 import {
   and,
   eq,
@@ -65,13 +66,14 @@ async function reasonOfTurn(
 
 /**
  * A round of this card's that a computer had begun and not brought to its end; `unbegun` is known not to be
- * one. One that it was told to stop too, if anything was heard of it: what it did until then may not be.
+ * one. One that it was told to stop too, if anything was heard of it, or if its card says that it was stopped
+ * halfway: what it did until then may not have been heard of.
  */
 const cutShort = (unbegun: string) => sql<boolean>`exists (
   select 1 from ${acpTurns}
   where ${acpTurns.tenantId} = "tasks"."tenant_id" and ${acpTurns.threadId} = "tasks"."thread_ref"
     and (${acpTurns.status} not in ('queued', 'done', 'cancelled')
-      or (${acpTurns.status} = 'cancelled' and ${acpTurns.lastSeq} > 0))
+      or (${acpTurns.status} = 'cancelled' and (${acpTurns.lastSeq} > 0 or "tasks"."last_error" = ${RUN_ENDED_EARLY})))
     and ${acpTurns.turnId} <> ${unbegun}
     and ${acpTurns.createdAt} > "tasks"."created_at" - interval '1 minute')`;
 

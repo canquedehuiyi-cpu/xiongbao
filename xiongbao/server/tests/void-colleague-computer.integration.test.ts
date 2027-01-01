@@ -238,8 +238,11 @@ test("停用又恢复以后电脑才上线：不做，说明一次", async () =>
   await ask(asker, "npm run build");
   await comesBack();
   expect(ran).toEqual(["ls", "npm run build"]);
-  await until(async () => (await told(asker)).length > 0);
-  expect(await told(asker)).toEqual([noted("npm test")]);
+  // 新交代的那一件也会说结果，先后不一定。
+  const ofTheOld = async () =>
+    (await told(asker)).filter((said) => said?.includes("npm test"));
+  await until(async () => (await ofTheOld()).length > 0);
+  expect(await ofTheOld()).toEqual([noted("npm test")]);
 }, 30_000);
 
 test("电脑主人停用又恢复：同事排在上面的也作废，不告诉他是主人的账号停用过", async () => {

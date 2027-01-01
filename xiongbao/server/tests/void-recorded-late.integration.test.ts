@@ -37,6 +37,7 @@ import { endingInTime } from "../src/threads/stopped-runs";
 import { createWorkQueue } from "../src/work/queue";
 import {
   database,
+  lastWords,
   runner,
   SaysAll,
   SaysHalf,
@@ -67,6 +68,8 @@ const DONE = "订单都提交了";
 type Moments = {
   /** 门进了，员工还没组装好。 */
   building?: () => Promise<void>;
+  /** 员工正要开口。 */
+  saying?: () => void;
   /** 员工说完了，流还没关。 */
   closing?: () => Promise<void>;
   /** 流关了，领活的那一处正在记结果。 */
@@ -76,20 +79,21 @@ type Moments = {
 class Closes extends SaysAll {
   constructor(
     w: World,
-    private readonly closing: Moments["closing"],
+    private readonly moments: Moments,
   ) {
     super({ agentId: w.bot });
   }
   override async runAgent(...asked: Parameters<SaysAll["runAgent"]>) {
+    this.moments.saying?.();
     const result = await super.runAgent(...asked);
-    await this.closing?.();
+    await this.moments.closing?.();
     return result;
   }
 }
-const employee = (w: World, { building, closing }: Moments) => {
-  const agent = new Closes(w, closing);
+const employee = (w: World, moments: Moments) => {
+  const agent = new Closes(w, moments);
   const build = async () => {
-    await building?.();
+    await moments.building?.();
     return agent;
   };
   return {
@@ -381,6 +385,33 @@ for (const [what, entry] of ENTRIES)
         recording: async () => {
           if (!early) await w.ban();
           await w.back();
+        },
+      });
+      await work.ask();
+      expect(await boardOf(w)).toEqual({
+        cards: [{ status: "awaiting_review", why: null }],
+        counted: 1,
+      });
+      expect({ said: await work.said(), why: await work.why() }).toEqual({
+        said: [DONE],
+        why: null,
+      });
+    }, 30_000);
+
+for (const [what, entry] of ENTRIES)
+  for (const dropped of [false, true])
+    test(`${what}的一轮说完了，${dropped ? "那一刻问的正好断线没问成，停用又马上恢复" : "停用又马上恢复，说完时问的这才查到"}：照实记做完，不叫人重做`, async () => {
+      const w = await world("mail");
+      const work = entry(w, {
+        saying: lastWords.ask,
+        closing: async () => {
+          if (dropped) {
+            lastWords.drop();
+            await Bun.sleep(0);
+          }
+          await w.ban();
+          await w.back();
+          lastWords.answer();
         },
       });
       await work.ask();

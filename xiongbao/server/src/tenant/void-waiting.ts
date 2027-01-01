@@ -107,6 +107,7 @@ import {
 import { flowRunEventWriter } from "../wakerflows/store";
 import { DEFAULT_MAX_ATTEMPTS } from "../work/queue";
 import { WORK_CUT_REASON } from "../xiongbao-account/sign-in";
+import type { Held } from "./access";
 import { actedNearCard, actedNearCardUntil } from "./acted-nearby";
 import { cardsActedNear, toolsMayAct } from "./acted-steps";
 import {
@@ -239,10 +240,14 @@ const waiting = (userId: string, tries: Readonly<Record<string, number>>) =>
 const answersGoingHome = sql`(${workItems.kind} = 'bot.message' and ${workItems.payload}->>'answerIn' <> '' and ${workItems.payload}->>'answer' <> ''
   and not ${isInSharedGroup(sql`${workItems.payload}->>'answerIn'`)})`;
 
-/** End everything of this person's that is queued or waiting, inside the transaction that lets them back in. */
+/**
+ * End everything of this person's that is queued or waiting, inside the transaction that lets them back in.
+ * `held`: whether they had access from one moment to another, with the ban that ends here counted in.
+ */
 export async function voidWaitingWork(
   tx: Transaction,
   userId: string,
+  held: Held,
 ): Promise<void> {
   // First, as everything that touches a computer's queue does: its lock before any row of it.
   await voidDeviceActions(tx, userId);
@@ -253,12 +258,12 @@ export async function voidWaitingWork(
     .where(eq(responsibilities.tenantId, userId))
     .orderBy(responsibilities.id)
     .for("update");
-  const { over, rows } = await overBeforeTheBan(tx, userId);
+  const { over, rows } = await overBeforeTheBan(tx, userId, held);
   const goingOn = await workGoingOn(tx, userId);
   // Before the queue rows and the turns they are looked up by.
   const followed = await voidAfterActions(tx, userId, over);
   await voidGoalsAfterActions(tx, userId, over);
-  const parked = await voidDecisions(tx, userId, rows);
+  const parked = await voidDecisions(tx, userId, rows, held);
   const unstarted = await voidTurns(tx, userId);
   await voidAskedTurns(tx, userId, runRefOfTurn);
   await skipMissedOccurrences(tx, userId);
@@ -793,6 +798,7 @@ async function voidDecisions(
   tx: Transaction,
   userId: string,
   over: readonly string[],
+  held: Held,
 ): Promise<string[]> {
   const reason = sql`case when ${approvalRequests.decision} = 'handled'
     then ${{ content: HANDLED_BY_PERSON }}::jsonb
@@ -910,7 +916,7 @@ async function voidDecisions(
       continuation: computerWaits.continuation,
     });
   const parked = [...signIns, ...answered, ...waits].filter(
-    ({ id }) => !carryOnInTime(id),
+    ({ id }) => !carryOnInTime(id, held),
   );
   const waitedFor = [
     ...undecided.map(({ runId }) => runId),
@@ -1104,8 +1110,9 @@ async function runsThatWaited(
 async function overBeforeTheBan(
   tx: Transaction,
   userId: string,
+  held: Held,
 ): Promise<{ over: string[]; rows: string[] }> {
-  const waits = carryOnsInTime();
+  const waits = carryOnsInTime(held);
   const carriedOn =
     waits.length === 0
       ? []
@@ -1122,7 +1129,7 @@ async function overBeforeTheBan(
               ),
             ),
           );
-  const { refs, rows } = endingInTime();
+  const { refs, rows } = endingInTime(held);
   // One in a group others are in is void all the same: its owner is out, and cannot be asked whether they
   // may read it (`staysAnswered`, channels/group.ts).
   const shared = (
