@@ -1,6 +1,15 @@
 import { describe, expect, test } from "bun:test";
 import type { Message } from "@ag-ui/client";
-import { sanitizeSeededHistory } from "../src/history-sanitize";
+import {
+  NO_ANSWER_YET,
+  NOT_RUN_WHILE_WAITING,
+  UNANSWERED,
+} from "@xiongbao/shared/approval-outcomes";
+import {
+  callsWithoutResult,
+  sanitizeSeededHistory,
+  withAnswersInPlace,
+} from "../src/history-sanitize";
 
 /**
  * The filter itself, asserted as a function rather than through either turn path.
@@ -287,5 +296,146 @@ describe("a call answered elsewhere survives", () => {
     expect(sanitizeSeededHistory(rows, new Set())).toEqual(
       sanitizeSeededHistory(rows),
     );
+  });
+
+  /*
+   * 卡片还等着，本人先说了别的话：那时补上的是「还没有结果」，真正的答案存在后面。网页发消息时会挪到调用旁边；
+   * 例行任务和别的渠道直接读存下来的对话，走的是这里。
+   */
+  test.each([
+    ["there was none yet", NO_ANSWER_YET],
+    ["none came back", UNANSWERED],
+    ["it was not run", NOT_RUN_WHILE_WAITING],
+    ["nothing at all", ""],
+  ])("the real answer takes the place of the one that said %s", (_n, said) => {
+    const rows = history([
+      { id: "u1", role: "user", content: "Save it." },
+      { id: "a1", role: "assistant", toolCalls: [call("c1"), call("c2")] },
+      { id: "t1", role: "tool", content: said, toolCallId: "c1" },
+      { id: "t2", role: "tool", content: "found", toolCallId: "c2" },
+      { id: "u2", role: "user", content: "What day is it?" },
+      { id: "a2", role: "assistant", content: "Friday." },
+      // 另一个标签页后来也补了一句：它同样不是答案。
+      { id: "t3", role: "tool", content: UNANSWERED, toolCallId: "c1" },
+      { id: "approval:1", role: "tool", content: "saved", toolCallId: "c1" },
+      { id: "u3", role: "user", content: "Thanks." },
+    ]);
+    const sanitized = sanitizeSeededHistory(rows);
+    expect(sanitized.map((message) => message.id)).toEqual([
+      "u1",
+      "a1",
+      "approval:1",
+      "t2",
+      "u2",
+      "a2",
+      "u3",
+    ]);
+    // 真正的那条原样放过来，没有改写。
+    expect(sanitized[2]).toBe(rows[7] as Message);
+  });
+
+  test("with no real answer, the one that says so stays; a real one never gives way to a later second one", () => {
+    const waiting = history([
+      { id: "a1", role: "assistant", toolCalls: [call("c1")] },
+      { id: "t1", role: "tool", content: NO_ANSWER_YET, toolCallId: "c1" },
+      { id: "u2", role: "user", content: "And?" },
+    ]);
+    expect(sanitizeSeededHistory(waiting)).toEqual(waiting);
+    const answered = history([
+      { id: "a1", role: "assistant", toolCalls: [call("c1")] },
+      { id: "t1", role: "tool", content: "saved", toolCallId: "c1" },
+      { id: "u2", role: "user", content: "And?" },
+      { id: "t2", role: "tool", content: "again", toolCallId: "c1" },
+    ]);
+    expect(
+      sanitizeSeededHistory(answered).map((message) => message.id),
+    ).toEqual(["a1", "t1", "u2"]);
+  });
+});
+
+describe("what the server knows of a step the conversation has no result for", () => {
+  const rows = history([
+    { id: "u1", role: "user", content: "Send both." },
+    {
+      id: "a1",
+      role: "assistant",
+      toolCalls: [call("done"), call("open"), call("read"), call("seen")],
+    },
+    { id: "t1", role: "tool", toolCallId: "done", content: UNANSWERED },
+    { id: "t4", role: "tool", toolCallId: "seen", content: "found x" },
+    { id: "u2", role: "user", content: "And now?" },
+  ]);
+
+  test("only a step with no result counts, also where something stands in its place", () => {
+    expect(callsWithoutResult(rows)).toEqual(["done", "open", "read"]);
+    expect(
+      callsWithoutResult([
+        ...rows,
+        ...history([
+          { id: "t9", role: "tool", toolCallId: "done", content: "Sent." },
+        ]),
+      ]),
+    ).toEqual(["open", "read"]);
+  });
+
+  test("its answer goes in beside the call, and a step not done yet is not to be repeated", () => {
+    const filled = withAnswersInPlace(
+      rows,
+      new Map([
+        ["done", "Sent to a@example.com."],
+        ["open", null],
+        ["seen", "never used"],
+        ["elsewhere", "never used"],
+      ]),
+    );
+    expect(
+      filled.map((message) =>
+        message.role === "tool"
+          ? [message.toolCallId, message.content]
+          : message.id,
+      ),
+    ).toEqual([
+      "u1",
+      "a1",
+      ["done", "Sent to a@example.com."],
+      ["open", NO_ANSWER_YET],
+      ["seen", "found x"],
+      "u2",
+    ]);
+    // 没问过的那一步照旧：整个拿掉。
+    expect(sanitizeSeededHistory(filled)[1]).toMatchObject({
+      toolCalls: [call("done"), call("open"), call("seen")],
+    });
+    expect(withAnswersInPlace(rows)).toBe(rows);
+    // 「还没有结果」和真正的答案编号不同：存过前一条，后一条照样存得进去。
+    const idOf = (known: string | null) =>
+      withAnswersInPlace(rows, new Map([["open", known]])).find(
+        (message) => message.role === "tool" && message.toolCallId === "open",
+      )?.id;
+    expect(idOf(null)).not.toBe(idOf("Saved."));
+  });
+
+  test("a result that came after the person's next words moves up beside its call, whatever stands there", () => {
+    const late = history([
+      { id: "t9", role: "tool", toolCallId: "done", content: "Sent." },
+      { id: "t8", role: "tool", toolCallId: "open", content: "Saved." },
+      { id: "t7", role: "tool", toolCallId: "open", content: "Saved." },
+    ]);
+    const placed = withAnswersInPlace(
+      [...rows, ...late],
+      new Map([["done", "not the conversation's own"]]),
+    );
+    expect(placed.map(({ id }) => id)).toEqual([
+      "u1",
+      "a1",
+      "t9",
+      "t8",
+      "t4",
+      "u2",
+    ]);
+    expect(placed[2]).toBe(late[0] as Message);
+    expect(sanitizeSeededHistory(placed)[1]).toMatchObject({
+      toolCalls: [call("done"), call("open"), call("seen")],
+    });
   });
 });

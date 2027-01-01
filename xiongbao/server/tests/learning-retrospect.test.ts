@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import type { BaseEvent } from "@ag-ui/client";
 import { EventType } from "@ag-ui/client";
+import { OUTCOME_UNKNOWN } from "@xiongbao/shared/approval-outcomes";
 import type { LanguageModel } from "ai";
 import {
   answerFailed,
@@ -125,6 +126,7 @@ describe("the trace: what was done and whether it worked", () => {
   test("how a tool's answer says it did not work", () => {
     expect(answerFailed('{"ok":false}')).toBe(true);
     expect(answerFailed('{"isError":true}')).toBe(true);
+    expect(answerFailed(OUTCOME_UNKNOWN)).toBe(true);
     expect(answerFailed("Refused. no")).toBe(true);
     expect(answerFailed("The vendor reported an error:\nboom")).toBe(true);
     expect(answerFailed('{"ok":true,"error":""}')).toBe(false);

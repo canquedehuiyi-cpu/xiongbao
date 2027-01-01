@@ -40,6 +40,7 @@ const LABELS = {
 /** What the line says instead when it was not done, or nobody knows whether it was. */
 function labelOf(entry: ComputerActivity): string {
   if (entry.declined === true) return "已拒绝";
+  if (entry.queued === true) return "已排队";
   if (entry.unknown === true) return "不确定是否成功";
   if (entry.failed === true) return "没有成功";
   return LABELS[entry.kind];
@@ -90,6 +91,7 @@ function CommandEntry({
           timedOut: entry.timedOut === true,
           failed: entry.failed === true,
           unknown: entry.unknown === true,
+          queued: entry.queued === true,
         })}
         truncated={entry.truncated === true}
       />
@@ -143,6 +145,10 @@ function Entry({ entry }: { entry: ComputerActivity }) {
         entry.output ? (
           <p className="mt-1 pl-5 text-destructive text-xs">{entry.output}</p>
         ) : null
+      ) : entry.queued === true ? (
+        <p className="mt-1 pl-5 text-muted-foreground text-xs">
+          {entry.output}
+        </p>
       ) : entry.doneByPerson === true ? (
         <p className="mt-1 pl-5 text-muted-foreground text-xs">
           {entry.output || "这是你自己操作的。"}

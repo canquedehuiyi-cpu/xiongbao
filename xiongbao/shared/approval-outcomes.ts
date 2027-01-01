@@ -59,6 +59,12 @@ export const HANDLED_BY_PERSON =
  */
 export const OUTCOME_UNKNOWN =
   "This action was started but its outcome is unknown. It was not repeated. Check whether it happened before asking the person again.";
+/**
+ * What a withdrawn request, or a share the person allowed, is answered with long after: the Bot was told
+ * then to do the step again, and may have. Told so a second time, it would do it twice.
+ */
+export const MAY_HAVE_BEEN_DONE_SINCE =
+  "This step was let go ahead without this request, so its outcome is unknown here: it may have been done since. Check whether it was before doing it or asking the person again.";
 /** An approved step that was turned away by the check just before it ran, with no reason of its own. */
 export const NOT_DONE = "Not done.";
 /**
@@ -69,6 +75,46 @@ export const NOT_DONE = "Not done.";
 export const NOT_RUN_WHILE_WAITING = notRun(
   "the turn stopped before this step to wait for the person on another step asked for at the same time.",
 );
+
+/**
+ * What a step still held for the person is answered with when they say something else first: every call
+ * needs an answer before the next message can go out, and this one's is not there yet. It gives way to
+ * the real answer as soon as there is one (`app/src/lib/copilot/repair-history.ts`).
+ */
+export const NO_ANSWER_YET =
+  "Not done: there is no answer to this step yet, because it is still waiting for the person or has not finished. Do not repeat it; its answer comes here once there is one.";
+
+/**
+ * What a call nothing answered is answered with, in the voice of every "not run" result (see
+ * `notRun`). It used to say only "Do not assume it succeeded", and a Bot told that much did nothing
+ * with the gap: it neither fetched the thing again nor said in its answer that it was missing.
+ */
+export const UNANSWERED = notRun(
+  "no result came back for this call before the conversation moved on.",
+);
+
+/** 没有人答的一步，发出去以前替它补上的那三句。补的时候都是猜的，所以真正的答案一到就让位。 */
+export const isFilledIn = (content: unknown): boolean =>
+  content === UNANSWERED ||
+  content === NO_ANSWER_YET ||
+  content === NOT_RUN_WHILE_WAITING;
+
+/**
+ * 一条答复有没有说出这一步的结果。没说的有两种：占着位置的（SDK 记的空答复、等本人决定时的 `{waiting: true}`），
+ * 和发出去以前补上的那三句。真正的答案一到，它们都让位；它们从来不顶掉真正的答案。
+ *
+ * 空答复有时就是答案（只画一张卡片的工具），所以只有一条时，空的照旧算数；要比较两条时才问这里。
+ */
+export function saysNothingOfTheStep(content: unknown): boolean {
+  if (content === "" || isFilledIn(content)) return true;
+  if (typeof content !== "string" || !content.startsWith("{")) return false;
+  try {
+    const parsed: unknown = JSON.parse(content);
+    return (parsed as { waiting?: unknown } | null)?.waiting === true;
+  } catch {
+    return false;
+  }
+}
 
 /**
  * An approved step that the check just before it ran turned away. `why` is one sentence, with its
@@ -116,7 +162,9 @@ const FOR_PERSON = new Map<string, string>([
   [WITHDRAWN_RULE_ALLOWS, "已撤回：你保存的一条规则现在允许这样做。"],
   [HANDLED_BY_PERSON, "你自己完成了这一步。"],
   [NOT_RUN_WHILE_WAITING, "没有执行：员工停下来等你处理另一步了。"],
+  [NO_ANSWER_YET, "还没有结果：这一步在等你决定，或者还没做完。"],
   [OUTCOME_UNKNOWN, "已经开始执行，但熊宝无法确定它是否完成，没有再执行一次。"],
+  [MAY_HAVE_BEEN_DONE_SINCE, "这一步后来不用再问你了，做没做要看一眼。"],
   [NOT_DONE, "没有执行。"],
 ]);
 
@@ -211,14 +259,18 @@ export function declinedByPerson(text: string): boolean {
   return text.trim() === DECLINED_BY_PERSON;
 }
 
-/** Where the first sentence ends: a full stop followed by a space, outside any parentheses. */
+/** Where the first sentence ends: a full stop of either language followed by a space, outside any parentheses. */
 function firstSentenceEnd(text: string): number {
   let depth = 0;
   for (let index = 0; index < text.length; index += 1) {
     const character = text[index];
     if (character === "(") depth += 1;
     else if (character === ")") depth = Math.max(0, depth - 1);
-    else if (character === "." && depth === 0 && text[index + 1] === " ")
+    else if (
+      (character === "." || character === "。") &&
+      depth === 0 &&
+      text[index + 1] === " "
+    )
       return index;
   }
   return -1;

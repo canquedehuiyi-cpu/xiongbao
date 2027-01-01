@@ -256,6 +256,31 @@ export const approvalRequestOptions = (id: string) =>
   });
 
 /**
+ * 这段对话里没有答案的这几步（工具调用 id），问过本人的，各自该怎么答，是服务器存着的原话
+ * （`server/src/approvals/answer.ts`）：还没定的为 null，没问过的不在里面。`withinMs` 以内问不到，返回 null。
+ */
+export async function stepAnswers(
+  threadId: string,
+  calls: readonly string[],
+  withinMs: number,
+): Promise<ReadonlyMap<string, string | null> | null> {
+  try {
+    const answers = await client<Record<string, string | null>>(
+      `/api/approvals/threads/${encodeURIComponent(threadId)}/answers`,
+      "answers",
+      {
+        method: "POST",
+        body: { calls },
+        signal: AbortSignal.timeout(withinMs),
+      },
+    );
+    return new Map(Object.entries(answers));
+  } catch {
+    return null;
+  }
+}
+
+/**
  * A request the person has decided and the server has not finished carrying on from.
  *
  * Decided (`approved` or `denied`) or started (`consumed`), the server runs the action, or tells the

@@ -119,7 +119,7 @@ function realComputer(root: string, seen: string[] = []) {
   });
 }
 
-function gatewayOn(root: string, seen: string[] = []) {
+function gatewayOn(root: string, seen: string[] = [], instead?: () => object) {
   return createComputerGateway({
     provider: {
       name: "test",
@@ -132,7 +132,9 @@ function gatewayOn(root: string, seen: string[] = []) {
     },
     auditStore: { insert: async () => {} },
     policy: () => ({ mode: "enforce", allow: ["true"], deny: [] }),
-    fetchImpl: realComputer(root, seen),
+    fetchImpl: instead
+      ? fetchDouble(async () => Response.json(instead()))
+      : realComputer(root, seen),
   });
 }
 
@@ -618,3 +620,36 @@ describe("a turn that fixes a bug", () => {
     30_000,
   );
 });
+
+/*
+ * 电脑不在线时，网关拿回来的是排队的收条 `{ queued: true, key }`（`devices/channel.ts`）。以前改文件答成
+ * `{ ok: false }`，读文件直接抛错：本人看到「没有成功」，员工再做一遍，连上以后就做了两次。
+ */
+test.each([
+  ["computer_list_files", {}],
+  ["computer_read_file", { path: "a.txt" }],
+  ["computer_read_file", { path: "a.txt", offset: 1, limit: 5 }],
+  [
+    "computer_edit_file",
+    { path: "a.txt", old_string: "one", new_string: "two" },
+  ],
+  ["computer_grep", { pattern: "one" }],
+  ["computer_glob", { pattern: "*.txt" }],
+  ["computer_write_file", { path: "a.txt", contents: "one" }],
+  ["computer_run_command", { command: "ls" }],
+])(
+  "%s %o says it only queued while the computer is away",
+  async (name, args) => {
+    const tools = createHeadlessComputerTools({
+      gateway: gatewayOn(dir, [], () => ({ queued: true, key: "receipt" })),
+      seat: botSeat("bot"),
+      actor,
+    });
+    const tool = tools.find((each) => each.definition.name === name);
+    const answer = await tool?.execute(args, {
+      toolCallId: "call",
+      signal: new AbortController().signal,
+    });
+    expect(answer).toMatchObject({ ok: true, queued: true, key: "receipt" });
+  },
+);

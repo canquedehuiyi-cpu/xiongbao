@@ -4,6 +4,7 @@ import {
   beforeAll,
   beforeEach,
   expect,
+  jest,
   test,
 } from "bun:test";
 import type { Message, RunAgentInput } from "@ag-ui/core";
@@ -11,10 +12,12 @@ import { RunAgentInputSchema } from "@ag-ui/core/schemas";
 import { CopilotKitProvider as ChatRuntimeProvider } from "@copilotkit/react-core/v2";
 import { GlobalRegistrator } from "@happy-dom/global-registrator";
 import { type InfiniteData, QueryClientProvider } from "@tanstack/react-query";
-import { cleanup, render, waitFor } from "@testing-library/react";
+import { act, cleanup, render, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { NO_ANSWER_YET } from "@xiongbao/shared/approval-outcomes";
 import type { ComputerControlState } from "@xiongbao/shared/computer-control";
 import { ChannelChat } from "@/components/channels/channel-chat";
+import { HelpRequestCard } from "@/components/computer/help-request-card";
 import {
   type AgentChannel,
   type ChannelPage,
@@ -48,6 +51,8 @@ const channel: AgentChannel = {
 const NativeResponse = globalThis.Response;
 
 let control: ComputerControlState;
+/** How often the page asked who holds the computer. */
+let controlReads = 0;
 let runs: RunAgentInput[] = [];
 /** The thread as the runtime has stored it: every message a finished run carried, and what it answered. */
 let stored: Message[] = [];
@@ -161,8 +166,10 @@ function runEvents(input: RunAgentInput): unknown[] {
 /** The computer's control routes, answering as `agent-computer/src/control.ts` does. */
 async function computer(path: string, request: Request): Promise<Response> {
   const route = path.replace(`/api/computers/${BOT}`, "");
-  if (route === "/control" && request.method === "GET")
+  if (route === "/control" && request.method === "GET") {
+    controlReads += 1;
     return NativeResponse.json(control);
+  }
   if (route === "/control/request") {
     const body = (await request.json()) as {
       reason: string;
@@ -297,6 +304,7 @@ beforeAll(() => {
 });
 beforeEach(() => {
   control = botHolds();
+  controlReads = 0;
   runs = [];
   stored = [];
   replyAfterHandBack = REPLY;
@@ -480,4 +488,83 @@ test("leaving the conversation while holding control: back in it, the hand-back'
   expect(view.queryByText(/有一个浏览器任务暂停了/)).toBeNull();
   expect(view.queryByRole("button", { name: "恢复任务" })).toBeNull();
   expect(runs).toHaveLength(2);
+});
+
+/*
+ * 电脑工具由服务器来跑时，等本人接管的这一步，页面上先有一条空的答复；本人说了别的话，再换成「还没有结果」。
+ * 两样都不是结局：请求还开着，卡片就还是那块屏幕，不说「没能等你」。
+ */
+test.each([
+  ["the SDK's empty one", ""],
+  ["no answer yet", NO_ANSWER_YET],
+])(
+  "a request that is still open keeps its screen, whatever stands in for its answer: %s",
+  async (_name, standIn) => {
+    const card = (
+      <QueryClientProvider client={queryClient}>
+        <HelpRequestCard
+          botId={BOT}
+          reason={ASKED}
+          result={standIn}
+          toolCallId="call-help"
+        />
+      </QueryClientProvider>
+    );
+    control = {
+      ...botHolds(),
+      requested: true,
+      reason: ASKED,
+      request: {
+        id: "request-1",
+        toolCallId: "call-help",
+        reason: ASKED,
+        source: "model",
+        status: "waiting",
+        createdAt: SINCE,
+        updatedAt: SINCE,
+      },
+    };
+    const open = render(card);
+    await waitFor(() => expect(open.queryByText("还没有结果")).toBeNull());
+    expect(open.container.textContent).not.toMatch(/没能等你|Not done/);
+    cleanup();
+
+    // 请求已经不在了，答案也丢了：只说不知道，不编一个结局，也不给本人看写给员工的话。
+    control = botHolds();
+    const gone = render(card);
+    await waitFor(() => expect(gone.getByText("还没有结果")).toBeTruthy());
+    expect(gone.container.textContent).toContain(ASKED);
+    expect(gone.container.textContent).not.toMatch(/没能等你|Not done/);
+  },
+);
+
+test("a request that is long over is asked about for a while, not for as long as the conversation is open", async () => {
+  jest.useFakeTimers();
+  try {
+    render(
+      <QueryClientProvider client={queryClient}>
+        <HelpRequestCard
+          botId={BOT}
+          reason={ASKED}
+          result=""
+          toolCallId="call-long-ago"
+        />
+      </QueryClientProvider>,
+    );
+    for (let second = 0; second < 15; second += 1)
+      await act(async () => {
+        jest.advanceTimersByTime(1000);
+        await Promise.resolve();
+      });
+    const asked = controlReads;
+    expect(asked).toBeGreaterThan(0);
+    for (let second = 0; second < 15; second += 1)
+      await act(async () => {
+        jest.advanceTimersByTime(1000);
+        await Promise.resolve();
+      });
+    expect(controlReads).toBe(asked);
+  } finally {
+    jest.useRealTimers();
+  }
 });

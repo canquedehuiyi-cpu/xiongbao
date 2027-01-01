@@ -1,20 +1,18 @@
 import type { Message } from "@ag-ui/core";
-import { notRun } from "@xiongbao/shared/approval-outcomes";
+import {
+  isFilledIn,
+  NO_ANSWER_YET,
+  UNANSWERED,
+} from "@xiongbao/shared/approval-outcomes";
 import { newId } from "../new-id";
-import { withoutWaitingPlaceholders } from "./approval-context";
+import { isStandIn, withoutWaitingPlaceholders } from "./approval-context";
+import { isServerHeldTool } from "./server-computer-tools";
 
 /**
  * Insert explanatory tool results for unanswered tool calls before sending history to providers.
  */
 
-/**
- * What a call nothing answered is answered with, in the voice of every "not run" result (see
- * `notRun`). It used to say only "Do not assume it succeeded", and a Bot told that much did nothing
- * with the gap: it neither fetched the thing again nor said in its answer that it was missing.
- */
-export const UNANSWERED = notRun(
-  "no result came back for this call before the conversation moved on.",
-);
+export { UNANSWERED };
 
 /** A tool result message, which AG-UI models as its own role. */
 type ToolResult = { role: "tool"; toolCallId: string };
@@ -24,15 +22,49 @@ function isToolResult(message: Message): message is Message & ToolResult {
 }
 
 /**
+ * These messages without what only stood in for an answer: the placeholders of held steps, and each
+ * {@link UNANSWERED} or `NO_ANSWER_YET` whose call has its real answer by now.
+ *
+ * 卡片还等着，本人先说了别的话：那句话发出去时，这一步补上了 `NO_ANSWER_YET`；本人后来才决定，真正的答案排在它
+ * 后面。以前只留第一条，真正的答案就当作重复的扔了，员工从此以为那一步没有做。
+ */
+function withoutSuperseded<M extends Message>(given: ReadonlyArray<M>): M[] {
+  const messages = withoutWaitingPlaceholders(given);
+  const answered = new Set<string>();
+  for (const message of messages)
+    if (isToolResult(message) && !isFilledIn(message.content))
+      answered.add(message.toolCallId);
+  return messages.filter(
+    (message) =>
+      !isToolResult(message) ||
+      !isFilledIn(message.content) ||
+      !answered.has(message.toolCallId),
+  );
+}
+
+/**
+ * 这条答复是不是还在等真正的答案：补上的那三句都是，除非那一步服务器说过没有问过本人（`neverAsked`）。那样的步骤
+ * 补过「没有执行」就到此为止，不然有过一次中断的对话，以后每句话都要先等着重问一遍。
+ */
+const stillOpen = (
+  message: Message & ToolResult,
+  neverAsked: ReadonlySet<string>,
+): boolean =>
+  message.content === NO_ANSWER_YET ||
+  (isFilledIn(message.content) && !neverAsked.has(message.toolCallId));
+
+/**
  * The tool calls in these messages that nothing here answers yet. A held step's stand-in is not an
- * answer (see `withoutWaitingPlaceholders`).
+ * answer (see `withoutWaitingPlaceholders`), and neither is what `stillOpen` names.
  */
 export function unansweredToolCalls(
   messages: ReadonlyArray<Message>,
+  neverAsked: ReadonlySet<string> = new Set(),
 ): ReadonlySet<string> {
   const answered = new Set<string>();
   for (const message of withoutWaitingPlaceholders(messages))
-    if (isToolResult(message)) answered.add(message.toolCallId);
+    if (isToolResult(message) && !stillOpen(message, neverAsked))
+      answered.add(message.toolCallId);
   const unanswered = new Set<string>();
   for (const message of messages) {
     if (message.role !== "assistant") continue;
@@ -64,12 +96,13 @@ export function unansweredToolCalls(
 export function withStoredAnswers(
   local: Message[],
   stored: ReadonlyArray<Message>,
+  neverAsked: ReadonlySet<string> = new Set(),
 ): Message[] {
-  const unanswered = unansweredToolCalls(local);
+  const unanswered = unansweredToolCalls(local, neverAsked);
   if (unanswered.size === 0) return local;
   const found = new Map<string, Message>();
-  for (const message of withoutWaitingPlaceholders(stored)) {
-    if (!isToolResult(message)) continue;
+  for (const message of withoutSuperseded(stored)) {
+    if (!isToolResult(message) || stillOpen(message, neverAsked)) continue;
     if (!unanswered.has(message.toolCallId) || found.has(message.toolCallId))
       continue;
     found.set(message.toolCallId, message);
@@ -120,6 +153,11 @@ export function withStoredAnswers(
  * says more than this function's apology ever could. Only a call with no result anywhere gets the
  * sentence below. A result whose call never appears at all is dropped: it answers nothing, and a
  * provider rejects it for the same reason it rejects the mirror image.
+ *
+ * `asked` 是问过本人的那几步，和服务器存着的答案（`stepAnswers`）：卡片还开着，或者决定了、还没做完的为 null。别家
+ * 应用的一步、在另一个标签页里问的一步，这个页面上连占位的答复都没有；不告诉这里，就会对员工说「没有执行，需要就
+ * 再做一遍」。`neverAsked` 是服务器说过没有问过本人的：先前没问到、只好说「还没有结果」的，改回「没有执行」。电脑
+ * 工具除外，请本人接手电脑的一步也没有审批，答案还会来。
  */
 export function repairUnansweredToolCalls(
   given: ReadonlyArray<Message>,
@@ -129,6 +167,13 @@ export function repairUnansweredToolCalls(
    * repair branch, which every test avoided by passing its own. Biome said so, as an unused import.
    */
   mintId: () => string = newId,
+  {
+    asked = new Map(),
+    neverAsked = new Set(),
+  }: {
+    asked?: ReadonlyMap<string, string | null>;
+    neverAsked?: ReadonlySet<string>;
+  } = {},
 ): ReadonlyArray<Message> {
   /*
    * A held step's stand-in is not its answer. Counted as one, it sat right after the call, so the
@@ -136,9 +181,36 @@ export function repairUnansweredToolCalls(
    * misplaced: the next message went out with no answer for the step, and the transcript drew a
    * declined file save as "Saved file". See `withoutWaitingPlaceholders`.
    */
-  const messages = withoutWaitingPlaceholders(given);
+  const serverHeld = new Set(
+    given.flatMap((message) =>
+      message.role === "assistant"
+        ? (message.toolCalls ?? []).flatMap((call) =>
+            isServerHeldTool(call.function.name) ? [call.id] : [],
+          )
+        : [],
+    ),
+  );
+  /** 补上的那一句现在该怎么说：和原来一样的留着，不一样的拿掉，下面重新补。 */
+  const filling = ({ toolCallId, content }: Message & ToolResult) => {
+    const known = asked.get(toolCallId);
+    if (known !== undefined) return known ?? NO_ANSWER_YET;
+    return content === NO_ANSWER_YET &&
+      neverAsked.has(toolCallId) &&
+      !serverHeld.has(toolCallId)
+      ? UNANSWERED
+      : content;
+  };
+  const messages = withoutSuperseded(given).filter(
+    (message) =>
+      !isToolResult(message) ||
+      !isFilledIn(message.content) ||
+      message.content === filling(message),
+  );
   const changed = messages.length !== given.length;
   const called = new Set<string>();
+  /** Calls with no answer so far, and those the person spoke past: a provider takes no answer after that. */
+  const open = new Set<string>();
+  const passed = new Set<string>();
   /** Answered where a provider can see it: by a result later in the array than the call. */
   const answered = new Set<string>();
   /** A real result that arrived before its own call, kept so it can be put back in the right place. */
@@ -148,16 +220,24 @@ export function repairUnansweredToolCalls(
 
   for (const message of messages) {
     if (message.role === "assistant") {
-      for (const call of message.toolCalls ?? []) called.add(call.id);
+      for (const call of message.toolCalls ?? []) {
+        if (!called.has(call.id)) open.add(call.id);
+        called.add(call.id);
+      }
       continue;
+    }
+    if (message.role === "user") {
+      for (const id of open) passed.add(id);
+      open.clear();
     }
     if (!isToolResult(message)) continue;
     const id = message.toolCallId;
-    if (called.has(id) && !answered.has(id)) {
+    if (called.has(id) && !answered.has(id) && !passed.has(id)) {
       answered.add(id);
+      open.delete(id);
       continue;
     }
-    // Before its call, or a second result for a call already answered, or answering no call at all.
+    // Before its call, after the person's next words, a second result, or answering no call at all.
     if (!early.has(id)) early.set(id, message);
     misplaced.add(message);
   }
@@ -169,6 +249,15 @@ export function repairUnansweredToolCalls(
   );
   if (!missing && misplaced.size === 0) return changed ? messages : given;
 
+  /** 有占位的那几步：还在等本人，或者还没做完，不是「没有结果、可以再做一遍」。 */
+  const held = new Set([
+    ...asked.keys(),
+    ...given.flatMap((message) =>
+      isToolResult(message) && isStandIn(message.content)
+        ? [message.toolCallId]
+        : [],
+    ),
+  ]);
   const repaired: Message[] = [];
   const filled = new Set(answered);
   for (const message of messages) {
@@ -188,7 +277,9 @@ export function repairUnansweredToolCalls(
             id: mintId(),
             role: "tool",
             toolCallId: call.id,
-            content: UNANSWERED,
+            content:
+              asked.get(call.id) ??
+              (held.has(call.id) ? NO_ANSWER_YET : UNANSWERED),
           } as Message),
       );
       // A duplicated call id may only receive one repair result.

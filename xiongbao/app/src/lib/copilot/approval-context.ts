@@ -1,5 +1,7 @@
 import type { RunAgentInput } from "@ag-ui/core";
 import type { ReactFrontendTool } from "@copilotkit/react-core/v2";
+import { NO_ANSWER_YET } from "@xiongbao/shared/approval-outcomes";
+import { isServerHeldTool } from "./server-computer-tools";
 
 type HandlerContext = Parameters<NonNullable<ReactFrontendTool["handler"]>>[1];
 type Agent = NonNullable<HandlerContext["agent"]>;
@@ -31,9 +33,9 @@ export function observeApprovalAgent(agent: Agent): () => void {
     const subscription = agent.subscribe({
       onRunInitialized: ({ input, messages }) => {
         inputs.set(agent, input);
-        const answers = withoutWaitingPlaceholders(messages);
+        const said = standInsInWords(messages);
         // Returned, the SDK sends the run these and keeps them as the agent's own messages.
-        if (answers.length !== messages.length) return { messages: answers };
+        if (said) return { messages: said };
       },
       onRunStartedEvent: ({ input, event }) => {
         inputs.set(agent, {
@@ -74,6 +76,11 @@ function isWaitingPlaceholder(message: { role: string; content?: unknown }) {
   }
 }
 
+/** 一条答复是不是只占着位置：等本人决定的那句 `{waiting: true}`，或者 SDK 记的一条空的。 */
+export function isStandIn(content: unknown): boolean {
+  return content === "" || isWaitingPlaceholder({ role: "tool", content });
+}
+
 /**
  * The conversation without the stand-in answers a held step left behind.
  *
@@ -81,13 +88,60 @@ function isWaitingPlaceholder(message: { role: string; content?: unknown }) {
  * returns `WAITING_FOR_PERSON`. The real answer comes later, from the server's continuation, which
  * the thread saves. Left in, the stand-in went out with the person's next message as a message the
  * thread did not hold, was saved, and took the real answer's place: a declined step, opened again,
- * read as one with no answer and was drawn as done. So it never leaves the browser. A step still
- * waiting is sent with no answer, which every run already handles as a call nothing has answered.
+ * read as one with no answer and was drawn as done. So it never leaves the browser. Before the person's
+ * own words, `repair-history.ts` puts `NO_ANSWER_YET` in its place.
+ *
+ * 电脑工具由服务器来跑时，页面上登记的那个没有处理函数，SDK 就替它记一条空的答复。那也不是答案：真正的
+ * 答案等本人批准以后由服务器写进对话，而这条空的会跟着本人的下一句话发出去，把它顶掉。被拒绝的、没做成
+ * 的、只排了队的一步，从此都画成做完了，员工也再看不到自己那一步的结果。只认电脑工具：它们从来不答空话，
+ * 而别的没有处理函数的工具（只画一张卡片的那些）答的就是空的。
  */
 export function withoutWaitingPlaceholders<
-  M extends { role: string; content?: unknown },
+  M extends {
+    role: string;
+    content?: unknown;
+    toolCallId?: unknown;
+    toolCalls?: readonly { id: string; function: { name: string } }[];
+  },
 >(messages: ReadonlyArray<M>): M[] {
-  return messages.filter((message) => !isWaitingPlaceholder(message));
+  const serverHeld = new Set<unknown>();
+  for (const message of messages)
+    for (const call of message.toolCalls ?? [])
+      if (isServerHeldTool(call.function.name)) serverHeld.add(call.id);
+  return messages.filter(
+    (message) =>
+      !isWaitingPlaceholder(message) &&
+      !(
+        message.role === "tool" &&
+        message.content === "" &&
+        serverHeld.has(message.toolCallId)
+      ),
+  );
+}
+
+/**
+ * 一轮真正发出去的对话：占位的答复都拿掉。服务器来跑的那一步，SDK 记的那条空答复要是还没有真正的答案，就换成
+ * `NO_ANSWER_YET`。
+ *
+ * 本人说话时，`repairUnansweredToolCalls` 已经换过了；这里管的是 SDK 自己接着开的那一轮，它不经过那里。空的
+ * 只拿掉不补，那一步就没有答复，服务器会把整个调用一起去掉，员工忘了自己已经问过，会再问一遍。
+ *
+ * 没有占位的答复时返回 null。
+ */
+function standInsInWords<
+  M extends Parameters<typeof withoutWaitingPlaceholders>[0][number],
+>(messages: ReadonlyArray<M>): M[] | null {
+  const left = new Set(withoutWaitingPlaceholders(messages));
+  if (left.size === messages.length) return null;
+  const answered = new Set<unknown>();
+  for (const message of left)
+    if (message.role === "tool") answered.add(message.toolCallId);
+  return messages.flatMap((message) => {
+    if (left.has(message)) return [message];
+    if (message.content !== "" || answered.has(message.toolCallId)) return [];
+    answered.add(message.toolCallId);
+    return [{ ...message, content: NO_ANSWER_YET }];
+  });
 }
 
 /**

@@ -416,6 +416,36 @@ test("a grouped step answered with a sentence for the Bot says the person's", ()
   expect(drawn).not.toMatch(/The person|identical request/);
 });
 
+test("a folded run says how many of its steps only queued, and does not call them problems", () => {
+  const queued = JSON.stringify({ ok: true, queued: true, key: "k" });
+  const view = render(
+    <QueryClientProvider client={new QueryClient()}>
+      <ToolActivity
+        group={{
+          kind: "tools",
+          id: "a",
+          steps: [
+            call(
+              "read",
+              "computer_read_file",
+              { path: "a.txt" },
+              '{"ok":true}',
+            ),
+            call("save", "computer_write_file", { path: "b.txt" }, queued),
+            call("open", "computer_navigate", { url: "https://a.com" }, queued),
+          ],
+        }}
+        active={false}
+      />
+    </QueryClientProvider>,
+  );
+  expect(view.getByText("2 步已排队")).toBeDefined();
+  expect(view.getAllByText("已排队")).toHaveLength(2);
+  const drawn = view.container.textContent ?? "";
+  expect(drawn).toContain("保存文件");
+  expect(drawn).not.toMatch(/保存了文件|打开了页面|浏览了|个问题|没成功/);
+});
+
 test("the computer asking the Bot to look again after a handback never reaches the transcript", () => {
   // The turn as it ran: the first page it opened was turned away, it looked, and opened it again.
   const refusal = JSON.stringify({
