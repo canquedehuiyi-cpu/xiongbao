@@ -33,6 +33,7 @@ import {
   switchMap,
   tap,
 } from "rxjs";
+import { textOf } from "../agents/message-text";
 import {
   type LocalReceipt,
   type LocalRunTicket,
@@ -51,6 +52,7 @@ import {
   threads,
 } from "../db/schema";
 import { SYSTEM_TENANT } from "../db/schema/tenant";
+import { saidBefore } from "../delivery/line";
 import type { RunStopSignal } from "../ha/replica-coordinator";
 import { isPhoneTaskThread } from "../phone-tasks/turn-scope";
 import { isProjectWikiThread } from "../project-wiki/turn-scope";
@@ -94,7 +96,7 @@ import {
   QUEUED_CUT_REASON,
 } from "../xiongbao-account/sign-in";
 import { isModelFree } from "./model-free";
-import { WAIT_AT_MOST_MS } from "./one-at-a-time";
+import { ALREADY_AT_IT, WAIT_AT_MOST_MS } from "./one-at-a-time";
 import { openTracker } from "./open-tracker";
 import {
   FLUSH_EVERY_EVENTS,
@@ -214,10 +216,14 @@ export class ThreadUnavailableError extends Error {
  */
 export class ThreadBusyError extends Error {
   override readonly name = "ThreadBusyError";
-  constructor() {
+  /** `said`: the person's message it refused, which they are told was not taken. */
+  constructor(readonly said?: string) {
     super("A turn is already running in this conversation.");
   }
 }
+
+/** What a person sent is at work already ({@link PostgresAgentRunner.waitsBehind}): a page that lost its line sent it again. */
+class AlreadyAtItError extends Error {}
 
 /**
  * Per thread, the turns accepted here that have not reached the runtime's own `run` yet: they are
@@ -285,16 +291,45 @@ function standBack(
   threadId: string,
   runId: string,
   turn: EnteringTurn,
+  refusal = new ThreadBusyError(),
 ): Observable<BaseEvent> {
   if (!neverBegins(turn))
-    return new Observable((subscriber) =>
-      subscriber.error(new ThreadBusyError()),
-    );
+    return new Observable((subscriber) => subscriber.error(refusal));
   stopperOf(turn)?.(() => stoppedBeforeItBegan(runId));
   return from([
     { type: EventType.RUN_STARTED, threadId, runId } as BaseEvent,
     { type: EventType.RUN_FINISHED, threadId, runId } as BaseEvent,
   ]);
+}
+
+/** The messages that say a page's message is at work already, by how their ids begin: no part of the conversation. */
+const AT_IT_ID = "already-at-it:";
+
+/** What a page hears that sends again what is at work: as a turn that says so, so that nothing looks refused. */
+function saysAtIt(threadId: string, runId: string): Observable<BaseEvent> {
+  const messageId = `${AT_IT_ID}${runId}`;
+  return from([
+    { type: EventType.RUN_STARTED, threadId, runId },
+    { type: EventType.TEXT_MESSAGE_START, messageId, role: "assistant" },
+    {
+      type: EventType.TEXT_MESSAGE_CONTENT,
+      messageId,
+      delta: ALREADY_AT_IT,
+    },
+    { type: EventType.TEXT_MESSAGE_END, messageId },
+    { type: EventType.RUN_FINISHED, threadId, runId },
+  ] as BaseEvent[]);
+}
+
+/** Whether two messages are the same one, or say the same. */
+function sameWords(one: Message | undefined, other: Message): boolean {
+  const words = ({ content }: Message) =>
+    typeof content === "string" ? content.trim() : JSON.stringify(content);
+  return (
+    one?.role === "user" &&
+    other.role === "user" &&
+    (one.id === other.id || words(one) === words(other))
+  );
 }
 
 /**
@@ -578,7 +613,8 @@ function withoutRefused(request: AgentRunnerRunRequest): AgentRunnerRunRequest {
     ),
   );
   const said = ({ id }: Message) =>
-    held.has(id) || !refusedWords.has(wordsKey(threadId, id));
+    !id.startsWith(AT_IT_ID) &&
+    (held.has(id) || !refusedWords.has(wordsKey(threadId, id)));
   if (input.messages.every(said)) return request;
   agent.setMessages(agent.messages.filter(said));
   return {
@@ -927,32 +963,65 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
   }
 
   /**
-   * A person's message as it comes in: let go on once no work of theirs is under way ({@link ownWork}), and
+   * The same for what they say, which also waits for what they said before it and is still waiting itself
+   * (`delivery/line.ts`): `runId` is the turn of one that stands in that line, or of none. The line is asked
+   * first, because what leaves it is running by then.
+   */
+  async waitsBehind(
+    threadId: string,
+    runId: string,
+  ): Promise<"working" | "ending" | undefined> {
+    return (await saidBefore(this.database, threadId, runId))
+      ? "working"
+      : this.ownWork(threadId, runId);
+  }
+
+  /** The message whose work is going on here ({@link ownWork}). */
+  atWorkOn(threadId: string): Message | undefined {
+    const store = ɵGLOBAL_STORE.peek(threadId);
+    return store?.currentRunId && ownWorkOf(store.currentRunId)
+      ? store.agent?.messages.findLast(({ role }) => role === "user")
+      : undefined;
+  }
+
+  /**
+   * A person's message as it comes in: let go on once no work of theirs is before it ({@link waitsBehind}), and
    * refused ({@link ThreadBusyError}) when some still is after a moment -- enough for work that is just ending,
    * and for a stop sent side by side with the message. Refused rather than kept waiting here: until its turn
    * begins nothing of a message is written anywhere, so one that waited would be gone with the page or the
    * process that held it. A page puts a refused one back where it was typed; a chat app's has a queue.
    *
+   * One that is at work already, sent again by a page that lost its line, is not taken a second time
+   * ({@link AlreadyAtItError}).
+   *
    * What a page sends by itself (`byPage`: the result of a tool it ran) is nobody's to type again, and the
-   * page is there for as long as it waits.
+   * page is there for as long as it waits. It is part of what they asked for already, so it does not wait for
+   * what stands in line, which waits for that.
    */
   private async afterOwnWork(
     threadId: string,
     runId: string,
-    byPage: boolean,
+    message: Message | undefined,
+    /** Sent in a page, which shows one answer to one message. */
+    personChat: boolean,
     /** Its caller is gone, or it was stopped itself. */
     asked: { gone: () => boolean; stopped: () => boolean },
   ): Promise<void> {
     const since = Date.now();
+    const byPage = message?.role !== "user";
     for (;;) {
-      const going = await this.ownWork(threadId, runId);
+      const going = await (byPage
+        ? this.ownWork(threadId, runId)
+        : this.waitsBehind(threadId, runId));
       if (!going || asked.gone()) return;
       const waited = Date.now() - since;
       // Stopped by its own name, it is over; the work before it is not what was stopped.
       if (asked.stopped()) throw new ThreadBusyError();
+      if (!byPage && personChat && sameWords(this.atWorkOn(threadId), message))
+        throw new AlreadyAtItError();
       if (waited >= (byPage ? WAIT_AT_MOST_MS : OWN_WORK_GRACE_MS)) {
         if (going === "ending") return;
-        throw new ThreadBusyError();
+        throw new ThreadBusyError(textOf(message?.content));
       }
       await Bun.sleep(waited < OWN_WORK_GRACE_MS ? 100 : 1_000);
     }
@@ -1401,7 +1470,8 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
           await this.afterOwnWork(
             threadId,
             runId,
-            request.input.messages.at(-1)?.role !== "user",
+            request.input.messages.at(-1),
+            personChat,
             {
               gone: () => closed,
               stopped: () => stopperOf(arriving) !== undefined,
@@ -1517,7 +1587,8 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
         },
         (thrown: unknown) => {
           enter();
-          if (!(thrown instanceof ThreadBusyError)) {
+          const atIt = thrown instanceof AlreadyAtItError;
+          if (!atIt && !(thrown instanceof ThreadBusyError)) {
             subscriber.error(thrown);
             return;
           }
@@ -1529,7 +1600,10 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
             if (before.via) threadSignIns.set(threadId, before.via);
             else threadSignIns.delete(threadId);
           }
-          standBack(threadId, runId, arriving).subscribe(subscriber);
+          (atIt
+            ? saysAtIt(threadId, runId)
+            : standBack(threadId, runId, arriving, thrown)
+          ).subscribe(subscriber);
         },
       );
       return () => {

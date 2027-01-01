@@ -374,6 +374,7 @@ export function createWechatInbound(deps: WechatInboundDeps) {
     account: WechatAccount,
     message: IlinkMessage,
     signal: AbortSignal,
+    onWaiting?: () => void,
   ) {
     const reply = async (text: string) => {
       for (const part of splitWechatText(text)) {
@@ -458,21 +459,35 @@ export function createWechatInbound(deps: WechatInboundDeps) {
       await deps.wechat.setLastAgent(account.id, agent.id);
       // 关停已经开始、这一轮还没开：抛出去，去重记录拿掉、游标不存，重启后这条完整重来。
       signal.throwIfAborted();
-      const result = await deps.router.converse({
-        transport: "wechat",
-        realm: account.ilinkBotId,
-        identity,
-        externalId: message.id,
-        text: body,
-        signal,
-      });
+      // 前一件还没做完、这条排着等：轮询器这就去收下一条。选人提示先关好，免得做完时把后来新开的关掉。
+      let waited: Promise<void> | undefined;
+      const result = await deps.router
+        .converse({
+          transport: "wechat",
+          realm: account.ilinkBotId,
+          identity,
+          externalId: message.id,
+          text: body,
+          signal,
+          onWaiting: () => {
+            waited = closePicks()
+              .catch((error) => logFailure("wechat-picks-left-open", error))
+              .then(onWaiting);
+          },
+        })
+        .catch((error) => {
+          // 轮询器已经走了，没有谁会重来：告诉本人。
+          if (!waited) throw error;
+          logFailure("wechat-waited-turn-failed", error);
+          return { kind: "failed" as const, message: "" };
+        });
       // `converse` 返回了（不论结果）才关选人提示：它在记收件箱前抛错时提示还开着，重试这条「数字」
       // 照样按搁置的原文开一轮。之后再重试，「数字」交给刚记下的员工，`delivery_inbox` 按这条消息的 ID 挡住。
-      await closePicks();
+      await (waited ?? closePicks());
       const signed = (line: string) => `【${agent.name}】${line}`;
       switch (result.kind) {
         case "duplicate":
-        // 微信不做连发合并（轮询器逐条等上一轮）；这里是还等着前一件、服务就停了，由队列接着做、另外回。
+        // 微信不做连发合并；这里是还等着前一件的时候，服务停了（由队列接着做、另外回），或者本人叫停了（叫停的那句答他）。
         case "merged":
           return;
         case "unbound":
@@ -691,6 +706,7 @@ export function createWechatInbound(deps: WechatInboundDeps) {
     claimed: WechatAccount,
     message: IlinkMessage,
     signal?: AbortSignal,
+    onWaiting?: () => void,
   ): Promise<void> {
     // 只认本人私聊 ClawBot 的消息：别人的、群里的，交不到这个人的员工手上。
     if (!isOwnDirectMessage(claimed, message)) return;
@@ -700,7 +716,12 @@ export function createWechatInbound(deps: WechatInboundDeps) {
       const account = (await deps.wechat.account(claimed.userId)) ?? claimed;
       if (account.id !== claimed.id) return;
       await catchUp(account, message);
-      await handle(account, message, signal ?? new AbortController().signal);
+      await handle(
+        account,
+        message,
+        signal ?? new AbortController().signal,
+        onWaiting,
+      );
     } catch (error) {
       // 拿掉去重记录自己也失败时只记日志：抛出去的必须是原来的错误。
       try {

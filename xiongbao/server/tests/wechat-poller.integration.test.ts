@@ -742,6 +742,59 @@ test("shutdown：宽限期到了 inbound 还在跑，就中止它再等它收尾
   await runAsTenant(s.userId, () => store.unbind(s.userId));
 });
 
+test("排着等前一件活的一条不占着轮询：接着收下一条、下一轮照拉，它做完照旧收尾；出了错也不重来", async () => {
+  const w = await bindPerson("waits");
+  const ilink = fakeIlink();
+  ilink.script(
+    w.token,
+    {
+      messages: [ownMessage("waits", "901"), ownMessage("waits", "902")],
+      cursor: "c1",
+    },
+    { messages: [ownMessage("waits", "903")], cursor: "c2" },
+  );
+  const seen: string[] = [];
+  const over: string[] = [];
+  const earlier = Promise.withResolvers<void>();
+  const poller = pollerWith(ilink, async (_a, m, _signal, onWaiting) => {
+    seen.push(m.id);
+    if (m.id === "903") return;
+    onWaiting?.();
+    await earlier.promise;
+    over.push(m.id);
+    if (m.id === "902") throw new Error("boom");
+  });
+  const cursorIs = async (cursor: string) => {
+    for (let tries = 0; tries < 300; tries += 1) {
+      const row = await accountOf(w.userId);
+      if (row?.cursor === cursor && row.leaseOwner === null) return;
+      await Bun.sleep(10);
+    }
+    throw new Error("it was not polled on");
+  };
+  await poller.tick();
+  await cursorIs("c1");
+  await poller.tick();
+  await cursorIs("c2");
+  expect(seen).toEqual(["901", "902", "903"]);
+  expect(over).toEqual([]);
+
+  // 关停时也等它们收尾。
+  let drained = false;
+  const draining = poller.drain().then(() => {
+    drained = true;
+  });
+  await Bun.sleep(50);
+  expect(drained).toBe(false);
+  earlier.resolve();
+  await draining;
+  expect(over).toEqual(["901", "902"]);
+  await poller.tick();
+  await poller.drain();
+  expect(seen).toEqual(["901", "902", "903"]);
+  await runAsTenant(w.userId, () => store.unbind(w.userId));
+});
+
 test("别人发的、群里的消息：不改 context_token 和最近一次入站时间", async () => {
   const g = await bindPerson("foreign");
   const ilink = fakeIlink();

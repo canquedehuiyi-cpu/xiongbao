@@ -92,6 +92,7 @@ import {
   createLightModelRoutes,
   createLightModelStore,
 } from "./agents/light-model-routes";
+import { textOf } from "./agents/message-text";
 import {
   readAgentModelComputerUrl,
   readAgentModelProxyConfig,
@@ -374,6 +375,7 @@ import {
   createWeComXmlEventHandler,
   INBOUND_DRAIN_GRACE_MS,
 } from "./delivery/inbound-tasks";
+import { createInboundLine } from "./delivery/line";
 import { deliveryMessageId } from "./delivery/message-id";
 import { createDeliveryRouter, DELIVERY_WORK_KINDS } from "./delivery/router";
 import { configuredDeliveryProviders } from "./delivery/routes";
@@ -1678,6 +1680,7 @@ await startupLifecycle.run(async (startup) => {
       text: string;
       kind: "reply" | "question" | "approval";
       requestId?: string;
+      turn?: string;
     },
   ) => Promise<void> = async () => {
     throw new Error("Delivery is not initialized.");
@@ -5452,10 +5455,17 @@ await startupLifecycle.run(async (startup) => {
       : {}),
     authoriseScope: authoriseDeliveryScope,
     scopeFor: deliveryScopeFor,
-    // What a person sends while work they asked for is going on waits for it (delivery/router.ts).
-    ownWork: async ({ threadId }) =>
-      (await localThreadRunner.ownWork(threadId)) !== undefined,
-    stopWork: ({ threadId }) => localThreadRunner.stop({ threadId }),
+    // What a person sends while work they asked for is still to be done waits for it (delivery/router.ts).
+    waiting: {
+      line: createInboundLine(database),
+      goingOn: async ({ threadId }, id) =>
+        (await localThreadRunner.waitsBehind(threadId, id)) !== undefined,
+      stop: async ({ threadId }, runId) => {
+        const asked = textOf(localThreadRunner.atWorkOn(threadId)?.content);
+        const stopped = await localThreadRunner.stop({ threadId, runId });
+        return stopped ? (asked ? { asked } : {}) : undefined;
+      },
+    },
     notifyEvent: (event) => responsibilityEngine.ingest(event),
     runTurn: async (input) => {
       if (!(await authoriseDeliveryScope(input)))

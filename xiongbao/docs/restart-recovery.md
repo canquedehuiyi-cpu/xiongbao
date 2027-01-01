@@ -67,14 +67,22 @@ a goal is charged to the month only once the conversation is its own. A process 
 conversation frees it when its heartbeat is 30 seconds old.
 
 A person's own message goes ahead of such work, as before; what the turn that made way was asked and had
-written stays in the conversation. It does not cut short what the person asked for themselves
-(`PostgresAgentRunner.ownWork`). A page's message sent meanwhile is refused with a reason (`RUN_ERROR`,
-`CONVERSATION_BUSY`): held on the server it would be written nowhere, and lost with the page or the
-process. A chat app's or a text's waits until the earlier work is over, two hours at most, and then says it
-never began. While it waits it is on the work queue, under a lease the waiting process renews: after a
-restart another process does it from there, once, and answers where it was written. A chat app has no stop
-button, so a message there that says no more than 「停止」 (or 「停下」, 「别做了」) is not kept waiting: it
-stops the work first.
+written stays in the conversation. It does not cut short what the person asked for themselves, and what they
+say is done in the order they said it, wherever they wrote (`PostgresAgentRunner.waitsBehind`). A page's
+message sent while earlier work is still to be done is refused with a reason (`RUN_ERROR`,
+`CONVERSATION_BUSY`): held on the server it would be written nowhere, and lost with the page or the process.
+The very message that is at work, sent again, is answered that it is at work.
+
+A chat app's or a text's waits until the earlier work is over, two hours at most, and then says it never
+began. It is on the work queue (`delivery.inbound`, `delivery/line.ts`) from the moment it comes in until its
+turn begins. The process that took a chat app's message holds its place by pushing its due time on, not by a
+lease: what came before it must still be handed out. So a message whose process died is due within a minute;
+another process does it once, with what was sent after it in the same chat, and answers where it was written.
+A row nobody has touched for two hours holds nobody back.
+
+A chat app has no stop button, so a message there that says no more than 「停下」 (or 「停止」, 「别做了」) is
+not kept waiting: it stops the work that is going on, calls off everything said before it that has not begun,
+and is answered with what was stopped and what was not started.
 
 **Several replicas.** A turn's live stream (the events a page that is watching receives) is held in the
 memory of the process running it. Another replica can read what has been written, but not follow the

@@ -16,6 +16,7 @@ import {
 } from "@ag-ui/client";
 import { eq, inArray, sql } from "drizzle-orm";
 import { Observable } from "rxjs";
+import { textOf } from "../src/agents/message-text";
 import { createDatabase } from "../src/db/client";
 import {
   tasks,
@@ -153,6 +154,12 @@ function turnOf(threadId: string, messages: Message[]) {
 type Turn = ReturnType<typeof said>;
 
 type Start = () => Observable<BaseEvent>;
+/** 每一轮那一头听到的话。 */
+const heardSaying = new Map<string, string>();
+const answerIds = new Map<string, string>();
+const answerId = ({ input }: Turn) => answerIds.get(input.runId) ?? "";
+/** 没有开始的那几句，请回去时说的是哪一句。 */
+const sentBack: (string | undefined)[] = [];
 /** 一轮从头听到尾、也存好了；没能开始的，为什么。 */
 const heard = (
   runner: PostgresAgentRunner,
@@ -165,8 +172,21 @@ const heard = (
     const stream = await enter(() => runner.run(turn));
     return new Promise<"over" | "busy">((resolve, reject) =>
       stream.subscribe({
-        error: (error: unknown) =>
-          error instanceof ThreadBusyError ? resolve("busy") : reject(error),
+        next: (event) => {
+          if (event.type !== EventType.TEXT_MESSAGE_CONTENT) return;
+          const { delta, messageId } = event as unknown as {
+            delta: string;
+            messageId: string;
+          };
+          const { runId } = turn.input;
+          answerIds.set(runId, messageId);
+          heardSaying.set(runId, `${heardSaying.get(runId) ?? ""}${delta}`);
+        },
+        error: (error: unknown) => {
+          if (!(error instanceof ThreadBusyError)) return reject(error);
+          sentBack.push(error.said);
+          resolve("busy");
+        },
         complete: () =>
           void whenRunPersisted(turn.input.runId).then(() => resolve("over")),
       }),
@@ -225,6 +245,7 @@ beforeAll(async () => {
 });
 beforeEach(() => {
   atWork.clear();
+  sentBack.length = 0;
   deaf = false;
   external = false;
 });
@@ -319,6 +340,8 @@ describe("本人交代的活正在做，他又说了一句", () => {
 
       const second = said("再核对账单", first.threadId);
       expect(await answerTo(say(here, second), second)).toBe("busy");
+      // 请回去的时候说得出是哪一句：页面上画着好几句，回音只有一条。
+      expect(sentBack).toEqual(["再核对账单"]);
       expect(weekly.state).toBe("working");
       expect(atWork.has(second.input.runId)).toBe(false);
       expect(
@@ -381,34 +404,78 @@ describe("本人交代的活正在做，他又说了一句", () => {
     }
   });
 
-  test("网页没听到回音，把正在做的那一句又发了一次：不做第二遍，那一句照旧算说过", async () => {
+  /** 网页断过网，没听到回音：原来那条又发一次，或者又打了一遍。 */
+  for (const [how, again] of [
+    [
+      "原来那条又发了一次",
+      // 编号一样就是同一条，内容的写法不一定一样。
+      ({ input }: Turn) =>
+        input.messages.map(
+          (message): Message => ({
+            id: message.id,
+            role: "user",
+            content: [{ type: "text", text: String(message.content) }],
+          }),
+        ),
+    ],
+    [
+      "又打了一遍发出来",
+      ({ input }: Turn): Message[] => [
+        ...input.messages,
+        { id: randomUUID(), role: "user", content: " 整理周报 " },
+      ],
+    ],
+  ] as const)
+    test(`网页把正在做的那一句${how}：马上说它正在做、不用再发，不做第二遍，也不算说过两遍`, async () => {
+      const here = server();
+      const first = said("整理周报");
+      const firstOver = inPage(here, first);
+      const weekly = await begun(first);
+      const repeat = turnOf(first.threadId, again(first));
+      const asked = Date.now();
+      expect(await inPage(here, repeat)).toBe("over");
+      expect(Date.now() - asked).toBeLessThan(2_500);
+      const answer = heardSaying.get(repeat.input.runId);
+      expect(answer).toContain("它正在做，不用再发");
+      expect(atWork.has(repeat.input.runId)).toBe(false);
+      expect(weekly.state).toBe("working");
+      weekly.finish();
+      expect(await firstOver).toBe("over");
+
+      // 页面上画着这几条，再说别的时都带着来。
+      const next = turnOf(first.threadId, [
+        ...repeat.input.messages,
+        {
+          id: answerId(repeat),
+          role: "assistant",
+          content: answer ?? "",
+        },
+        { id: randomUUID(), role: "user", content: "发给老王" },
+      ]);
+      const over = inPage(here, next);
+      const sending = await begun(next);
+      expect(
+        sending.input.messages.map(({ content }) => textOf(content)),
+      ).toEqual(["整理周报", "发给老王"]);
+      sending.finish();
+      expect(await over).toBe("over");
+      expect(await kept(here, next)).toEqual([
+        "user：整理周报",
+        "assistant：在做「整理周报」，做完了",
+        "user：发给老王",
+        "assistant：在做「发给老王」，做完了",
+      ]);
+    });
+
+  test("聊天软件里把正在做的那一句又说了一遍：照旧等着，不当成断了网", async () => {
     const here = server();
     const first = said("整理周报");
-    const firstOver = inPage(here, first);
+    const firstOver = inChatApp(here, first);
     const weekly = await begun(first);
-    const repeat = turnOf(first.threadId, first.input.messages);
-    expect(await inPage(here, repeat)).toBe("busy");
+    const second = said("整理周报", first.threadId);
+    expect(await answerTo(inChatApp(here, second), second)).toBe("busy");
     weekly.finish();
     expect(await firstOver).toBe("over");
-
-    const next = turnOf(first.threadId, [
-      ...first.input.messages,
-      { id: randomUUID(), role: "user", content: "发给老王" },
-    ]);
-    const over = inPage(here, next);
-    const sending = await begun(next);
-    expect(sending.input.messages.map(({ content }) => content)).toEqual([
-      "整理周报",
-      "发给老王",
-    ]);
-    sending.finish();
-    expect(await over).toBe("over");
-    expect(await kept(here, next)).toEqual([
-      "user：整理周报",
-      "assistant：在做「整理周报」，做完了",
-      "user：发给老王",
-      "assistant：在做「发给老王」，做完了",
-    ]);
   });
 
   test("没有开始的那一句，原样再发一次就照做", async () => {

@@ -14,7 +14,7 @@ import { LegalConsentRequiredError } from "../legal/gate";
 import { ModelNotConnectedError } from "../models/model-not-connected";
 import { runAsTenant } from "../tenant/context";
 import { avatarAgentId } from "../tenant/provisioning";
-import { conversationBusy, STILL_AT_WORK } from "../threads/one-at-a-time";
+import { conversationBusy, stillAtWork } from "../threads/one-at-a-time";
 import { runErrorCode } from "../wire-codes";
 
 /**
@@ -202,7 +202,7 @@ export function quotaRefusalAsRunError(
       if (conversationBusy(error))
         return of({
           type: EventType.RUN_ERROR,
-          message: STILL_AT_WORK,
+          message: stillAtWork((error as { said?: string }).said),
           code: runErrorCode("CONVERSATION_BUSY"),
         } as BaseEvent);
       if (error instanceof QuotaExceeded) return of(quotaRunError(error));

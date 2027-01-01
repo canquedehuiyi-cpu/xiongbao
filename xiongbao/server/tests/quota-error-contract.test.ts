@@ -165,20 +165,30 @@ describe("a chat turn refused for quota says so on its stream", () => {
     ]);
   });
 
-  test("a message that came while earlier work was going on is told so in Chinese, and ends normally", async () => {
-    const wrapped = withQuotaRunErrors({
-      run: (_turn: unknown) => throwError(() => new ThreadBusyError()),
-    });
-    const { events, failure } = await drained(wrapped.run(turn));
-    expect(failure).toBeUndefined();
-    expect(events).toEqual([
-      {
-        type: EventType.RUN_ERROR,
-        message:
-          "这位员工还在忙，这句话没有交给它。等它做完再发，或者先让它停下。",
-        code: "XIONGBAO_CONVERSATION_BUSY",
-      } as BaseEvent,
-    ]);
+  test("a message that came while earlier work was going on is told so in Chinese, by its first words, and ends normally", async () => {
+    const rest =
+      "没有交给它：你前面交代的它还没做完。等它做完再发；要让它停下，请刷新页面，再按停止。";
+    for (const [said, named] of [
+      ["顺便查下库存", "「顺便查下库存」"],
+      [
+        "把上个月的\n报销单按部门分开，再各自合计一遍发给我",
+        "「把上个月的 报销单按部门分开，再各自合计…」",
+      ],
+      [undefined, "这句话"],
+    ] as const) {
+      const wrapped = withQuotaRunErrors({
+        run: (_turn: unknown) => throwError(() => new ThreadBusyError(said)),
+      });
+      const { events, failure } = await drained(wrapped.run(turn));
+      expect(failure).toBeUndefined();
+      expect(events).toEqual([
+        {
+          type: EventType.RUN_ERROR,
+          message: `${named}${rest}`,
+          code: "XIONGBAO_CONVERSATION_BUSY",
+        } as BaseEvent,
+      ]);
+    }
   });
 
   test("any other failure still fails the stream, untouched", async () => {
