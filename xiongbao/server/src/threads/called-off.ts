@@ -89,6 +89,8 @@ export type Work = {
    * then, and what had arranged it switched off before then, are not about what they came back for.
    */
   cameBackAt?: Moment | undefined;
+  /** When this employee was sent it by another one: a pause of theirs from before then is not about it. */
+  sentAt?: Moment | undefined;
   /** The computer it would run on, where that is known. */
   deviceId?: string | undefined;
 };
@@ -471,8 +473,11 @@ export async function momentAgo(handle: Handle, ago: number): Promise<string> {
   return (then as { at: string }).at;
 }
 
-/** When the work of a colleague's turn was asked for: a finished row of the work queue, by that turn. */
-const HANDED_ON = "work.handed-on";
+/**
+ * When the work of a colleague's turn was asked for, and when they were sent it: a finished row of the work
+ * queue, by that turn. Dropped with the hop itself, only much later (`reap` in agents/handoff-runner.ts).
+ */
+export const HANDED_ON = "work.handed-on";
 
 /** What tells when a step was asked for, as it goes along with the step (`QueuedOrigin` in `devices/queue.ts`). */
 type Asked = {
@@ -504,12 +509,28 @@ export async function askedAt(
   return (asked as { at: string }).at;
 }
 
+/** When a colleague was sent what this turn of theirs does. In the frame of the person it is for. */
+export async function sentAt(
+  handle: Handle,
+  { runId, turn }: Asked,
+): Promise<string | undefined> {
+  const [sent] = await handle.execute<{ at: string | null }>(sql`
+    select max(payload->>'sentAt') as at from ${workItems}
+    where kind = ${HANDED_ON} and key in (${runId ?? ""}, ${turn ?? ""})`);
+  return sent?.at ?? undefined;
+}
+
 /** A colleague takes on, with the turn `runId`, what this turn handed them. In the person's own frame. */
 export async function handedOn(
   handle: Handle,
   tenantId: string,
   runId: string,
-  by: { runId: string; resumed?: Resumed | undefined },
+  by: {
+    runId: string;
+    resumed?: Resumed | undefined;
+    /** When they were sent it, which may be long after the turn that did began. */
+    sentAt?: Date | undefined;
+  },
 ): Promise<void> {
   const asked = await askedAt(handle, {
     runId: by.runId,
@@ -518,7 +539,8 @@ export async function handedOn(
   });
   await handle.execute(sql`
     insert into ${workItems} (tenant_id, kind, key, finished_at, payload)
-    values (${tenantId}, ${HANDED_ON}, ${runId}, ${moment(asked)}, '{}'::jsonb)
+    values (${tenantId}, ${HANDED_ON}, ${runId}, ${moment(asked)},
+      ${JSON.stringify(by.sentAt ? { sentAt: by.sentAt.toISOString() } : {})}::text::jsonb)
     on conflict (kind, key) do nothing`);
 }
 
@@ -661,6 +683,7 @@ export async function calledOff(
     by,
     decidedAt,
     cameBackAt,
+    sentAt: sent,
     deviceId,
   } = work;
   const cases: SQL[] = [];
@@ -697,6 +720,10 @@ export async function calledOff(
   const pauseOver = cameBackAt
     ? sql`and not (mark.payload->>'why' = 'paused' and mark.finished_at < ${moment(cameBackAt)})`
     : sql``;
+  // In the middle of the turn that sent it to them they may have been paused, and back at work by then.
+  const sentSince = sent
+    ? sql`and not (mark.key = ${keyOf(tenantId, `bot:${agentId}`)} and mark.finished_at < ${moment(sent)})`
+    : sql``;
   const sinceBack = cameBackAt
     ? sql` and mark.finished_at >= ${moment(cameBackAt)}`
     : sql``;
@@ -713,7 +740,7 @@ export async function calledOff(
       -- Everybody's are in this table: by their keys, each a value or a whole query, or the index goes unused.
       and mark.key in (${sql.join(arranged ? [...keys, arranged.key] : keys, sql`, `)}) and (
       (mark.key in (${sql.join(keys, sql`, `)}) and mark.finished_at >= ${moment(marksSince)} and (${elsewhere})
-        and not ${next} ${pauseOver})
+        and not ${next} ${pauseOver} ${sentSince})
       ${
         arranged
           ? sql`or (mark.key = ${arranged.key} and (mark.finished_at >= ${moment(marksSince)}${offStill})${sinceBack})`

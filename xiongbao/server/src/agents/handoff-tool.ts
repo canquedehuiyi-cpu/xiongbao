@@ -16,12 +16,19 @@ import { HANDED_OVER } from "@xiongbao/shared/handoff-markers";
 import type { GrantedTool } from "@xiongbao/toolkit/granted-tool";
 import { and, eq, isNull, sql } from "drizzle-orm";
 import { z } from "zod";
+import { approvedDecisionUnderway } from "../approvals/service";
 import {
   type ApprovalGate,
   ApprovalRefusedError,
   currentApprovalContext,
 } from "../approvals/types";
-import { type AuditStore, PERSON_INITIATOR, recordAuditEvent } from "../audit";
+import {
+  type AuditStore,
+  carriedOnBy,
+  goesOn,
+  PERSON_INITIATOR,
+  recordAuditEvent,
+} from "../audit";
 import type { Database } from "../db/client";
 import { workItems } from "../db/schema";
 import { REFUSAL_MARKER } from "../plugins/tools";
@@ -175,6 +182,8 @@ export function handoffTool(options: {
       // A Bot naming itself is the one being asked. Told so before anybody is asked to approve it.
       const self = await desk.addressesSelf?.(from, parsed.data.bot);
       if (self) return self;
+      /** When the person allowed this hop, where they were asked: from then on they want what it does. */
+      let decidedAt = approvedDecisionUnderway()?.decidedAt;
       if (approvalGate) {
         try {
           const approval = await approvalGate({
@@ -200,6 +209,7 @@ export function handoffTool(options: {
             return typeof approval.replay === "string"
               ? approval.replay
               : JSON.stringify(approval.replay);
+          decidedAt ??= approval?.decidedAt;
         } catch (error) {
           if (error instanceof ApprovalRefusedError)
             return `That handoff was not sent: ${error.message}`;
@@ -228,7 +238,15 @@ export function handoffTool(options: {
         if (held) return held;
       }
       const outcome = await desk.send({
-        from,
+        from: decidedAt
+          ? {
+              ...from,
+              initiator: carriedOnBy(
+                from.initiator,
+                goesOn(from, { at: decidedAt.toISOString() }),
+              ),
+            }
+          : from,
         target: parsed.data.bot,
         envelope: {
           task: parsed.data.task,

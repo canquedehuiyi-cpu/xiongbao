@@ -2,7 +2,7 @@ import { afterAll, beforeEach, describe, expect, test } from "bun:test";
 import { randomUUID } from "node:crypto";
 import { and, eq, inArray, sql } from "drizzle-orm";
 import { mintRunAssertion } from "../src/agents/callback-token";
-import { createHandoffDesk } from "../src/agents/handoff";
+import { createHandoffDesk, HANDOFF_KIND } from "../src/agents/handoff";
 import {
   createHandoffRunner,
   type HandoffWork,
@@ -33,6 +33,7 @@ import {
   runAsTenant,
   TenantContextError,
 } from "../src/tenant/context";
+import { HANDED_ON } from "../src/threads/called-off";
 import { createWorkQueue } from "../src/work/queue";
 import { TEST_POOL, testDatabaseUrl } from "./support/database";
 import { testEnvironment } from "./support/environment";
@@ -183,15 +184,19 @@ describe("a hop, from the tool call to the delivery", () => {
     expect(said).toContain("Target");
 
     // A different process entirely, sharing nothing but the row.
-    const delivered: Array<{ work: HandoffWork; message: string }> = [];
+    const delivered: Array<{
+      work: HandoffWork;
+      message: string;
+      sentAt?: Date;
+    }> = [];
     const runner = createHandoffRunner({
       queue: createWorkQueue(database),
       owner: `replica-${suite}`,
       sign: () => "signed",
       auditStore,
       delivery: {
-        deliver: async ({ work, message }) => {
-          delivered.push({ work, message });
+        deliver: async ({ work, message, sentAt }) => {
+          delivered.push({ work, message, ...(sentAt ? { sentAt } : {}) });
           return { answer: null };
         },
       },
@@ -201,6 +206,14 @@ describe("a hop, from the tool call to the delivery", () => {
 
     expect(report.delivered).toContain(TARGET);
     const seen = delivered.find((entry) => entry.work.toBotId === TARGET);
+    // When it was handed on, however late it is delivered.
+    const [hop] = await runAsTenant(ACTOR, () =>
+      database
+        .select({ createdAt: workItems.createdAt })
+        .from(workItems)
+        .where(eq(workItems.kind, HANDOFF_KIND)),
+    );
+    expect(seen?.sentAt).toEqual(hop?.createdAt);
     expect(seen?.work).toMatchObject({
       fromBotId: ASKER,
       actorId: ACTOR,
@@ -262,6 +275,40 @@ describe("a hop, from the tool call to the delivery", () => {
     expect(first.seen).toEqual([TARGET]);
     // The row is finished rather than deleted, so re-offering the same hop collides too.
     expect(second.seen).toEqual([]);
+  });
+
+  test("when work was handed on is kept for months after the hop itself is dropped, and not for ever", async () => {
+    const days = (count: number) =>
+      new Date(Date.now() - count * 24 * 60 * 60 * 1_000);
+    await runAsTenant(ACTOR, () =>
+      database.insert(workItems).values(
+        [
+          [HANDOFF_KIND, 2],
+          [HANDED_ON, 2],
+          [HANDED_ON, 89],
+          [HANDED_ON, 91],
+        ].map(([kind, age]) => ({
+          kind: String(kind),
+          key: `${suite}:${kind}:${age}`,
+          finishedAt: days(Number(age)),
+          payload: { actorId: ACTOR },
+        })),
+      ),
+    );
+    await createHandoffRunner({
+      queue: createWorkQueue(database),
+      owner: `reaper-${suite}`,
+      sign: () => "",
+      auditStore,
+      delivery: { deliver: async () => ({ answer: null }) },
+    }).reap();
+    const left = await runAsTenant(ACTOR, () =>
+      database.select({ key: workItems.key }).from(workItems),
+    );
+    expect(left.map(({ key }) => key).sort()).toEqual([
+      `${suite}:${HANDED_ON}:2`,
+      `${suite}:${HANDED_ON}:89`,
+    ]);
   });
 
   test("the whole path leaves a trail somebody can follow", async () => {

@@ -7,7 +7,7 @@ import {
   type Message,
   type RunAgentInput,
 } from "@ag-ui/client";
-import type { AuditInitiator, Resumed } from "@xiongbao/toolkit/initiator";
+import type { AuditInitiator } from "@xiongbao/toolkit/initiator";
 import { eq, like, type SQL, sql } from "drizzle-orm";
 import { Observable } from "rxjs";
 import { createActivityStore } from "../src/activity/activity";
@@ -2125,7 +2125,7 @@ test("another computer picked in one conversation: what waited there for the old
 async function handedOver(
   { as, beside, tenant, threadId, turn }: World,
   to = beside.botId,
-  by?: { runId: string; resumed?: Resumed },
+  by?: Parameters<typeof board.opened>[0]["handedOnBy"],
 ) {
   const scratch = { botId: to, threadId: randomUUID() };
   await as(() =>
@@ -2251,6 +2251,49 @@ for (const how of ["「暂不」", "a pause, over by then,"])
       "echo handed on",
       "echo afterwards",
     ]);
+  });
+
+for (const whose of ["their own", "somebody else's, who did that"])
+  test(`a colleague, ${whose}, paused and back at work before they are sent something, in the middle of the turn that sends it: it is done`, async () => {
+    const shared = whose !== "their own";
+    const here = await world(`paused-before-${shared}`);
+    const theirs = shared ? await world("pauses-before") : here;
+    if (shared)
+      await theirs.as(() =>
+        database
+          .update(agentProfiles)
+          .set({ visibility: "public" })
+          .where(eq(agentProfiles.agentId, theirs.beside.botId)),
+      );
+    const { botId } = theirs.beside;
+    const turn = await here.turn();
+    const pauses = async () => {
+      const lifecycle = createBotLifecycleStore(database);
+      await theirs.as(() => lifecycle.pause(theirs.tenant, botId));
+      await theirs.as(() => lifecycle.resume(theirs.tenant, botId));
+    };
+    const sent = async () =>
+      new Date(await here.as(() => momentAgo(database, 0)));
+    const begins = async (sentAt: Date) => {
+      const { runId, ...colleague } = await handedOver(here, botId, {
+        runId: turn,
+        sentAt,
+      });
+      return { in: colleague, runId, person: here.tenant };
+    };
+    theirs.comesOnline();
+    await pauses();
+    await settle(2);
+    const asked = await begins(await sent());
+    await theirs.asks("echo sent after", asked);
+    // And one from after they were sent it is about it, also where it is over when they begin.
+    const before = await sent();
+    await settle(2);
+    await pauses();
+    expect(
+      await outcome(theirs.asks("echo sent before", await begins(before))),
+    ).toBe(notDone(shared ? "withdrawn" : "paused"));
+    expect(theirs.ran).toEqual(["echo sent after"]);
   });
 
 for (const how of ["answered before it", "nobody came back to"])

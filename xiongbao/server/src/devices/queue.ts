@@ -35,6 +35,7 @@ import {
   type Moment,
   momentAgo,
   removedComputers,
+  sentAt,
   sentFrom,
   writeTakenBack,
 } from "../threads/called-off";
@@ -107,6 +108,8 @@ export type QueuedOrigin = {
   approvedAt?: string;
   /** When they came back to that turn while it waited for them on the spot, and went on as the same turn. */
   cameBackAt?: string;
+  /** When a colleague was sent it (`sentAt`), written by the queue. */
+  sentAt?: string;
   /** When it was asked for (`askedAt`), written by the queue. */
   askedAt?: string;
 };
@@ -166,6 +169,7 @@ function originOf(value: unknown): QueuedOrigin | null {
     "decidedAt",
     "approvedAt",
     "cameBackAt",
+    "sentAt",
     "askedAt",
   ] as const) {
     const value = field(name);
@@ -695,10 +699,11 @@ export function createDeviceQueue(
   ): Promise<QueuedOrigin | undefined> => {
     const origin = originOf(value);
     if (!origin) return undefined;
-    const at = await runAsTenant(origin.actorId, () =>
-      askedAt(database, origin),
-    );
-    return { ...origin, askedAt: at };
+    const [at, sent] = await runAsTenant(origin.actorId, async () => [
+      await askedAt(database, origin),
+      await sentAt(database, origin),
+    ]);
+    return { ...origin, askedAt: at, ...(sent ? { sentAt: sent } : {}) };
   };
   /**
    * Whether this very step was approved before the computer was removed or was another account's, and was
@@ -734,6 +739,7 @@ export function createDeviceQueue(
       unsaid: !origin.askedAt,
       decidedAt: origin.decidedAt,
       cameBackAt,
+      sentAt: origin.sentAt,
       deviceId,
     };
     if (await outlivesComputer(tx, { tenantId, deviceId }, origin))
@@ -754,7 +760,7 @@ export function createDeviceQueue(
     const owners = await calledOff(
       tx,
       tenantId,
-      { agentId, threadId, cameBackAt, deviceId },
+      { agentId, threadId, cameBackAt, sentAt: origin.sentAt, deviceId },
       since,
       about,
     );
