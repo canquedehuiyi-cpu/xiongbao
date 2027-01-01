@@ -709,6 +709,7 @@ import { createServerResponsibilityEngine } from "./responsibilities/wiring";
 import { createRoleGenerator } from "./roles/generator";
 import { createRoleTemplateRoutes } from "./roles/routes";
 import { createRoleTemplateStore, officialTemplatesFrom } from "./roles/store";
+import { startRoutineClock } from "./routines/clock";
 import {
   createGroupTurnRunner,
   createTurnRunner,
@@ -4503,6 +4504,22 @@ await startupLifecycle.run(async (startup) => {
       ),
     (resource) => resource.stop(),
   );
+  /*
+   * Due routines, noticed and fired here (`routines/clock.ts`), so a deployment that is one container runs
+   * them with nothing beside it. Off on Kubernetes, where the chart's CronJob does the same pass and
+   * `routines.enabled` and `routines.suspend` are its switches.
+   */
+  if (config.routineSweep)
+    startup.acquireSync(
+      () =>
+        startRoutineClock({
+          routineStore,
+          queue: createWorkQueue(database),
+          owner: workOwner("routines"),
+          runner: routineRunner,
+        }),
+      (clock) => clock.stop(),
+    );
 
   /*
    * 重活分流（`agents/heavy-task.ts`，期 4）：大型编码任务的建议要用到的事实，每一轮按员工查一次：这位员工设置里的

@@ -552,10 +552,15 @@ export type DeploymentConfig = {
    * The secret the worker presents when it hands a routine run back to this server.
    *
    * Absent means the internal routines endpoint refuses everything, which is the correct state of a
-   * deployment with no worker — a deployment that has not asked for scheduled turns should not have a
-   * door for them standing open.
+   * deployment with no worker: the routines the server fires itself do not come in by that door, so it
+   * should not stand open.
    */
   workerSharedSecret?: string;
+  /**
+   * Whether this server fires due routines itself (`routines/clock.ts`): on unless
+   * `XIONGBAO_ROUTINE_SWEEP=off`. The Helm chart sets that, because its CronJob does the same pass.
+   */
+  routineSweep: boolean;
 };
 
 type Environment = Record<string, string | undefined>;
@@ -1757,6 +1762,18 @@ function chatServerComputerToolsEnabled(environment: Environment): boolean {
 }
 
 /**
+ * XIONGBAO_ROUTINE_SWEEP: `on` or `off`, on when unset. Refused rather than coerced: a typo that quietly
+ * meant off would leave every routine with a next run time and none of them run.
+ */
+function routineSweepEnabled(environment: Environment): boolean {
+  const name = "XIONGBAO_ROUTINE_SWEEP";
+  const value = optional(environment, name)?.toLowerCase();
+  if (value === undefined || value === "on") return true;
+  if (value === "off") return false;
+  throw new Error(`${name} must be "on" or "off"`);
+}
+
+/**
  * The content origin settings. Refused rather than coerced, like the switches around it: a port that
  * quietly collided with the API's, or a domain with a scheme on it, would fail far from where it was
  * written.
@@ -2063,6 +2080,7 @@ export function loadConfig(
       ? { agentToolToken: optional(environment, "AGENT_TOOL_TOKEN") as string }
       : {}),
     ...(workerSecret ? { workerSharedSecret: workerSecret } : {}),
+    routineSweep: routineSweepEnabled(environment),
   };
   // Read once the rest has been, so a deployment missing something more basic is told that first.
   const config: DeploymentConfig = {

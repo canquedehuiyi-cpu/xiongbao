@@ -55,7 +55,6 @@ const hex = () => randomBytes(32).toString("hex");
 const serviceKey = hex();
 const phoneKey = hex();
 const authSecret = hex();
-const clockSecret = hex();
 const encryptionKey = randomBytes(32).toString("base64");
 const password = `rehearsal-${randomBytes(12).toString("hex")}`;
 /** 不许出现在日志里的东西，票据发一张记一张。 */
@@ -63,7 +62,6 @@ const secrets = new Set([
   serviceKey,
   phoneKey,
   authSecret,
-  clockSecret,
   encryptionKey,
   password,
 ]);
@@ -236,7 +234,6 @@ const fixed = {
   INITIAL_ADMIN_EMAILS: "admin@example.test",
   BETTER_AUTH_SECRET: authSecret,
   KEY_ENCRYPTION_KEY: encryptionKey,
-  WORKER_SHARED_SECRET: clockSecret,
   OPENAI_BASE_URL: `${standInUrl}/v1`,
   OPENAI_API_KEY: "fake",
   BOT_MODEL: "fake-model",
@@ -339,15 +336,19 @@ const sql = (
     { input: statements },
   );
 
-/** 到点的定时任务由容器外面定时来催，镜像自己不会跑（docs/deployment.md「The routines schedule」）。这里催一次。 */
-const clock = () =>
-  docker([
-    "exec",
-    BOX,
-    "sh",
-    "-c",
-    `export PATH="/command:$PATH"; cd /app/server; exec with-contenv sh -c 'unset MIGRATION_DATABASE_URL; HOME=/home/apiuser SERVER_INTERNAL_URL=http://127.0.0.1:3001 exec s6-setuidgid apiuser bun scripts/fire-routines.ts'`,
-  ]);
+/** 到点的定时任务由镜像自己催，半分钟看一次，这里不替它催。等它从现在起又看完一遍，再留几秒给它开工。 */
+const lookedAgain = async () => {
+  const from = sql("SELECT now();");
+  await until(
+    "镜像又看过一遍有没有到点的定时任务",
+    90,
+    async () =>
+      sql(`SET app.tenant_id = 'platform';
+SELECT swept_at > '${from}' FROM routine_sweeps WHERE id = 'routines';`),
+    (later) => later === "t",
+  );
+  await Bun.sleep(5_000);
+};
 
 const tableNames = () =>
   sql(
@@ -770,13 +771,22 @@ async function rehearse() {
     newColumns.map((name) => name.split(".")[1] ?? ""),
   );
   say(`老用户有数据的表：${Object.keys(before).join("、")}`);
+  // routine_sweeps 不算老用户的：只有一行，记服务端上次看有没有到点的定时任务是什么时候。v0.2.28 从来不看，
+  // 新版一启动就看一遍。
   same(
-    "升级前后，老用户在每张表里的行一个字没变（不算新加的空列）",
+    "升级前后，老用户在每张表里的行一个字没变（不算新加的空列，和服务端自己记的 routine_sweeps）",
     [...new Set([...Object.keys(before), ...Object.keys(after)])].filter(
-      (name) => before[name] !== after[name],
+      (name) => name !== "routine_sweeps" && before[name] !== after[name],
     ),
     [],
   );
+  await until(
+    "没有人催，新版自己看过有没有到点的定时任务",
+    60,
+    async () => sql("SELECT count(*) FROM routine_sweeps;"),
+    (rows) => rows === "1",
+  );
+  say("ok - 没有人催，新版自己看过有没有到点的定时任务");
   same(
     "应用身份仍受行级隔离",
     sql(
@@ -1069,7 +1079,6 @@ async function rehearse() {
     `SET app.tenant_id = 'platform'; SELECT name FROM agents WHERE id = 'avatar-${li.id}';`,
   )}的心跳`;
   for (const each of daily) each.due(5);
-  clock();
   const errands: string[] = [];
   for (const each of [late, solo])
     errands.push(
@@ -1168,7 +1177,7 @@ async function rehearse() {
   const cutWeekly = await stopped("绑定的老用户用熊宝账号安排的", weekly);
   same("升级前就有、看不出是谁安排的，也关掉了", oldDaily.now(), ["f"]);
   for (const each of daily) each.due(0);
-  clock();
+  await lookedAgain();
   await until(
     "又到点了，绑定的老用户用邮箱安排的照常跑",
     180,
@@ -1192,15 +1201,13 @@ async function rehearse() {
     [[...stillPaused, "慢慢写一段周报 xiongbao"].sort(), false],
   );
   await reviewPaused(li, "慢慢写一段周报", weekly?.id ?? "");
-  clock();
-  await Bun.sleep(5_000);
+  await lookedAgain();
   same(
     "复核后恢复了，停着时错过的没有补跑；没恢复的还停着",
     [weekly?.now(), oldDaily.now(), await pausedOf(li)],
     [["t", ...cutWeekly.slice(1)], ["f"], stillPaused.sort()],
   );
   weekly?.due(0);
-  clock();
   await until(
     "恢复以后再到点，照常跑完",
     180,

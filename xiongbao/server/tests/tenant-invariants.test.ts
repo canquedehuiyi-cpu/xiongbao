@@ -357,6 +357,9 @@ const SRC_DOORS: Record<string, Record<string, number>> = {
   "src/responsibilities/github.ts": { 'runAsTenant("platform"': 1 },
   "src/responsibilities/slack.ts": { 'runAsTenant("platform"': 1 },
   "src/responsibilities/trigger-routes.ts": { 'runAsTenant("platform"': 1 },
+  // The server's own routine clock looks for due routines once as it starts, in the frame every later pass
+  // has from `repeatAfterEach`; each is offered in its owner's frame, taken from its row (`sweep.ts`).
+  "src/routines/clock.ts": { 'runAsTenant("platform"': 1 },
   "src/routines/runner.ts": { 'runAsTenant("platform"': 1 },
   "src/routines/store.ts": { 'runAsTenant("platform"': 6 },
   // 开工 / 收工清点 (spec 2026-11-15-delivery-loop §10): the minute pass asks as `platform` who has

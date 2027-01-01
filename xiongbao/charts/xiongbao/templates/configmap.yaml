@@ -12,6 +12,11 @@ metadata:
 {{ include "xiongbao.labels" . | indent 4 }}
 data:
   XIONGBAO_DEPLOYMENT: kubernetes
+  {{- /*
+    The routines CronJob fires due routines here, and `routines.enabled` and `routines.suspend` are its
+    switches. A server that also fired them by itself, as a single container does, would go on through both.
+  */}}
+  XIONGBAO_ROUTINE_SWEEP: "off"
   {{- if .Values.config.publicUrl }}
   TRUSTED_ORIGINS: {{ .Values.config.publicUrl | quote }}
   {{- end }}

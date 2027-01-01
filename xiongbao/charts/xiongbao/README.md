@@ -619,7 +619,10 @@ decision is re-checked at the moment of acting, because somebody may have come b
 A second CronJob shares that same mechanism for a different job: it fires the standing instructions
 a Bot was asked to carry out on a schedule, every five minutes (`routines.schedule`). It is on by
 default (`routines.enabled`), because every Bot can be asked for a routine, and without the sweep a
-routine is stored, scheduled and shown with a next run time, and never runs.
+routine is stored, scheduled and shown with a next run time, and never runs. A server outside Kubernetes
+looks for due routines itself; the chart turns that off (`XIONGBAO_ROUTINE_SWEEP=off`), so that
+`routines.enabled` and `routines.suspend` decide. Upgrade the chart together with the image: a chart from
+before that setting does not pass it, and a newer image under it fires due routines whatever those two say.
 
 The sweep hands each firing to the API server, and a shared secret, `WORKER_SHARED_SECRET`, is what
 tells the server the request came from the worker rather than an arbitrary caller. Both pods read it

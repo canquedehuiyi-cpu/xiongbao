@@ -913,6 +913,7 @@ tests/self-skill-fingerprint.integration.test.ts
 tests/self-skill-injection.test.ts
 tests/self-skill-match.test.ts
 tests/server-dockerfile-agent-computer.test.ts
+tests/server-fires-routines.integration.test.ts
 tests/server-readiness-gates.test.ts
 tests/server-row-recorded-values.integration.test.ts
 tests/server-row-shape.integration.test.ts
