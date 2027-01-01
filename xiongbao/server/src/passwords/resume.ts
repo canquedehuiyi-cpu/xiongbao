@@ -545,6 +545,7 @@ export const createWaitStanding =
     // Handed on by a coworker, it is still a part of the work that asked first.
     const asked = initiator?.kind === "handoff" ? initiator.origin : initiator;
     const arranged = await arrangedBy(database, ownerUserId, asked);
+    const by = arrangementOf(asked);
     const channelId =
       threadId === null
         ? undefined
@@ -560,8 +561,9 @@ export const createWaitStanding =
       cardId,
       handedOver:
         !cardId && (await cardIsAnothers(database, request, answered.cardId)),
-      // Stopped, or the employee paused, resumed or not. Not by what had arranged it, which is asked above:
-      // switched off and on again, its person wants what they had seen to.
+      // Stopped, the employee paused, resumed or not, or its heartbeat switched off. Not by what else had
+      // arranged it: a routine or an automation is asked about above, for switched off and on again its
+      // person wants what they had seen to, and a goal ends its run itself.
       takenBack:
         threadId !== null && request.resolvedAt
           ? await calledOff(
@@ -571,6 +573,7 @@ export const createWaitStanding =
                 agentId: request.botId,
                 threadId,
                 runId: turn.cardRef ?? turn.runId,
+                by: by?.startsWith("heartbeat:") ? by : undefined,
               },
               request.resolvedAt,
               "answered",
