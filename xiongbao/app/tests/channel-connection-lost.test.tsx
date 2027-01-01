@@ -19,7 +19,7 @@ import { stashFirstMessage } from "@/components/channels/transcript-messages";
 import { authKeys } from "@/lib/auth/queries";
 import type { AgentChannel } from "@/lib/channels/queries";
 import { turnFinishedAway } from "@/lib/channels/turns-finished-away";
-import { unsentAt } from "@/lib/channels/unsent";
+import { forgetUnsentAt, unsentAt } from "@/lib/channels/unsent";
 import * as voiceCall from "@/lib/voice/use-voice-call";
 import { queryClient } from "@/query-client";
 import { fillStorage } from "./full-storage";
@@ -48,11 +48,12 @@ const opening = {
 let runs: RunAgentInput[] = [];
 let stored: Message[] = [];
 let answerRun: (input: RunAgentInput) => Response | Promise<Response>;
-let taken: (ids: string[]) => {
+type Taken = {
   running?: boolean;
   taken?: string[];
   arriving?: string[];
 } | null;
+let taken: (ids: string[]) => Taken | Promise<Taken>;
 let stops: string[] = [];
 let originalFetch: typeof fetch;
 
@@ -81,6 +82,24 @@ const cutOff = (input: RunAgentInput, quietly = false) =>
     }),
     { headers: { "content-type": "text/event-stream" } },
   );
+
+/** 开跑了，一直没完，直到 `cut`：网络断了。 */
+function held() {
+  let broken: () => void = () => undefined;
+  return {
+    answer: (input: RunAgentInput) =>
+      new NativeResponse(
+        new ReadableStream({
+          start(controller) {
+            controller.enqueue(new TextEncoder().encode(frame(started(input))));
+            broken = () => controller.error(new TypeError("network error"));
+          },
+        }),
+        { headers: { "content-type": "text/event-stream" } },
+      ),
+    cut: () => broken(),
+  };
+}
 
 beforeAll(() => {
   GlobalRegistrator.register({ url: "http://localhost/" });
@@ -128,7 +147,7 @@ beforeAll(() => {
       }
       if (pathname.endsWith("/taken")) {
         const { ids } = JSON.parse(String(init?.body)) as { ids: string[] };
-        const said = taken(ids);
+        const said = await taken(ids);
         if (said === null) throw new TypeError("Failed to fetch");
         return NativeResponse.json({
           running: false,
@@ -305,12 +324,32 @@ test("断线以后员工还在做：有停止按钮，按下就叫服务器停�
   expect(runs).toHaveLength(1);
 }, 15_000);
 
-for (const begun of [true, false])
-  test(`服务器说这一轮出错了，${begun ? "员工已经开始了：说先看看做到哪了" : "员工什么都没说没做：只说原因"}`, async () => {
+for (const begun of ["一句一句说的", "一次给全的", false])
+  test(`服务器说这一轮出错了，${begun ? `员工已经开始了（${begun}）：说先看看做到哪了` : "员工什么都没说没做：只说原因"}`, async () => {
     answerRun = (input) =>
       sse([
         started(input),
-        ...(begun
+        // 自己接进来的员工，有的只在最后给一份完整的对话。没说话的一份和原来的一样。
+        ...(begun === "一句一句说的"
+          ? []
+          : [
+              {
+                type: "MESSAGES_SNAPSHOT",
+                messages: [
+                  ...input.messages,
+                  ...(begun
+                    ? [
+                        {
+                          id: "m-1",
+                          role: "assistant",
+                          content: "华东三家已经发了",
+                        },
+                      ]
+                    : []),
+                ],
+              },
+            ]),
+        ...(begun === "一句一句说的"
           ? [
               {
                 type: "TEXT_MESSAGE_START",
@@ -429,6 +468,26 @@ test("浏览器存不下：排着队的那一句也说关掉就没了", async ()
   }
 });
 
+test("浏览器存不下、网也断了、问不到服务器：发出去的那一句说关掉就没了", async () => {
+  const restore = fillStorage();
+  try {
+    answerRun = () => {
+      throw new TypeError("Failed to fetch");
+    };
+    taken = () => null;
+    const page = open();
+    await page.findByText(opening.content);
+    await say(page, "把报价发给客户");
+    await page.findByText(/浏览器存不下它/);
+    expect(
+      unsentAt({ accountId: "user-a", channelId: channel.id }),
+    ).toMatchObject([{ text: "把报价发给客户", status: "checking" }]);
+  } finally {
+    forgetUnsentAt({ accountId: "user-a", channelId: channel.id });
+    restore();
+  }
+});
+
 /** 通话里替本人交代一件活，和语音那一头按下去是同一个函数。 */
 function onTheCall() {
   const real = voiceCall.useVoiceCall;
@@ -473,6 +532,108 @@ test("通话里交代的断了线、员工还在做：再交代一件先等它�
     call.over();
   }
 }, 15_000);
+
+for (const from of ["新对话的第一句", "通话里交代的"])
+  test(`${from}断了线、员工还在做：排着的下一句等它做完，不会一断线就自己发出去`, async () => {
+    const call = onTheCall();
+    try {
+      const line = held();
+      answerRun = line.answer;
+      let running = true;
+      taken = async (ids) => {
+        await new Promise((resolve) => setTimeout(resolve, 200));
+        return { running, taken: ids };
+      };
+      const first = "给全部客户发报价";
+      if (from === "新对话的第一句") {
+        stored = [];
+        stashFirstMessage(channel.id, first);
+      }
+      const page = open();
+      if (from === "通话里交代的") {
+        await page.findByText(opening.content);
+        void call.asks(first);
+      }
+      await waitFor(() => expect(runs).toHaveLength(1));
+      await say(page, "发完告诉我", "排队发送");
+      await page.findByText("排队中");
+
+      answerRun = finished;
+      line.cut();
+      await page.findByText(/收到了，还在做/);
+      await settleReactWork();
+      expect(runs).toHaveLength(1);
+
+      running = false;
+      await waitFor(() => expect(runs).toHaveLength(2), { timeout: 8_000 });
+      expect(said(runs[1])?.at(-1)).toBe("发完告诉我");
+    } finally {
+      call.over();
+    }
+  }, 15_000);
+
+test("断了线、也问不到服务器：排着的下一句不发；连上以后知道上一句做完了才发", async () => {
+  const line = held();
+  answerRun = line.answer;
+  taken = () => null;
+  const page = open();
+  await page.findByText(opening.content);
+  await say(page, "给全部客户发报价");
+  await waitFor(() => expect(runs).toHaveLength(1));
+  answerRun = finished;
+  line.cut();
+  await page.findByText(/网络断了/);
+  // 这时打的也先排着，不顶掉说不定还在做的那一轮。
+  await say(page, "发完告诉我", "排队发送");
+  await new Promise((resolve) => setTimeout(resolve, 3_500));
+  expect(runs).toHaveLength(1);
+  expect(page.queryByRole("button", { name: "停止员工" })).toBeNull();
+
+  taken = (ids) => ({ taken: ids });
+  window.dispatchEvent(new Event("online"));
+  await waitFor(() => expect(runs).toHaveLength(2), { timeout: 8_000 });
+  expect(said(runs[1])?.at(-1)).toBe("发完告诉我");
+}, 20_000);
+
+for (const from of ["输入框里发的", "新对话的第一句"])
+  test(`${from}先说在路上、后来没有收下：排着的下一句不会丢下它自己先发，重发了它才跟着发`, async () => {
+    const line = held();
+    answerRun = line.answer;
+    let arriving = true;
+    taken = (ids) => (arriving ? { running: true, arriving: ids } : {});
+    const first = "把报价发给客户";
+    if (from === "新对话的第一句") {
+      stored = [];
+      stashFirstMessage(channel.id, first);
+    }
+    const page = open();
+    if (from === "输入框里发的") {
+      await page.findByText(opening.content);
+      await say(page, first);
+    }
+    await waitFor(() => expect(runs).toHaveLength(1));
+    await say(page, "发完告诉我", "排队发送");
+    line.cut();
+    await page.findByText(/正在确认/);
+    arriving = false;
+    answerRun = finished;
+    const retry = await page.findByRole(
+      "button",
+      { name: /重试发送/ },
+      { timeout: 8_000 },
+    );
+    // 隔一会儿问一次的那一问也答过了。
+    await new Promise((resolve) => setTimeout(resolve, 4_500));
+    expect(runs).toHaveLength(1);
+    await page.findByText("排队中");
+
+    retry.click();
+    await waitFor(() => expect(runs).toHaveLength(3));
+    expect(runs.slice(1).map((run) => said(run)?.at(-1))).toEqual([
+      first,
+      "发完告诉我",
+    ]);
+  }, 25_000);
 
 for (const hungUp of [true, false])
   test(`通话里交代的，服务器太忙没收下${hungUp ? "，这时已经挂断：留在未发送里" : "：交还给通话那一头，不留两份"}`, async () => {

@@ -475,9 +475,16 @@ export type Settled = {
   missing: string[];
   /** 送到了的、还在确认的，有一轮正在服务器上跑，多半就是它。 */
   running: boolean;
+  /** 服务器上这段对话什么都没在跑。在跑的是别的一轮时，两样都是 false。 */
+  idle: boolean;
 };
 
-const NOTHING: Settled = { taken: [], missing: [], running: false };
+const NOTHING: Settled = {
+  taken: [],
+  missing: [],
+  running: false,
+  idle: false,
+};
 
 /**
  * 问一遍，把结果写回去。`only` 只问这几条；不给就是这段对话里没人拿着的全部。问不到时抛出，由调用的人决定怎么说。
@@ -512,7 +519,12 @@ export async function settleUnsent(
   // 不答这一项的（升级时旧的进程），有一轮在跑就当它正在路上：宁可多等一会儿，不能请人再发一遍。答了又不在里面的，在跑的
   // 是别的一轮：不用等它，更不该请人去停它。
   const arriving = new Set(answer.arriving ?? (answer.running ? ids : []));
-  const settled: Settled = { taken: [], missing: [], running: false };
+  const settled: Settled = {
+    taken: [],
+    missing: [],
+    running: false,
+    idle: !answer.running,
+  };
   for (const message of asking) {
     // 问的这一会儿，本人可能已经删掉它，别的窗口可能已经在重发。
     const now = read(keyOf(place, message.id));
@@ -637,6 +649,15 @@ export type Sending = {
   as(id: string): void;
 };
 
+/** 每段对话最近一次发的是哪几条，从哪儿发的都算：输入框、通话、卡片上的按钮、新对话的第一句。 */
+const lastSent = new Map<string, ReadonlySet<string>>();
+
+/**
+ * 最近一次发的那几条里的：它没送到、说不准的时候，排在它后面的不自己先走，等它送到了、删掉了，或者又发了别的一轮。
+ */
+export const isLastSent = (place: UnsentPlace, id: string): boolean =>
+  lastSent.get(place.channelId)?.has(id) === true;
+
 /**
  * 把话发出去，从按下到有结果都记着。
  *
@@ -656,6 +677,7 @@ export async function sendUnsent(
     tell?: (settled: Settled) => void;
   } = {},
 ): Promise<"sent" | "kept"> {
+  lastSent.set(place.channelId, new Set(parts.map((part) => part.id)));
   let sending: readonly UnsentMessage[] = parts;
   const mark = (as: string) => {
     sending = parts.map((part) => ({

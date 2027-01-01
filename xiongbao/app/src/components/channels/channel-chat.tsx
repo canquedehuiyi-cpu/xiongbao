@@ -145,6 +145,7 @@ import {
   type UnsentPlace,
 } from "@/lib/channels/unsent";
 import { useTurnArtifactEvents } from "@/lib/channels/use-turn-artifact-events";
+import { RequestError } from "@/lib/client";
 import { useConversationActivity } from "@/lib/computers/activity";
 import {
   createStreamActivity,
@@ -1354,11 +1355,20 @@ export function ChannelChat({
    * A TURN THIS SCREEN LOST SIGHT OF, STILL GOING ON THE SERVER. The connection went while it ran, and
    * the server said the message had arrived. The conversation goes on counting as busy until that turn
    * is over, so what is typed meanwhile waits for it rather than cutting it off, and then what it wrote
-   * is read.
+   * is read. `lost` from the moment the connection goes until the server has answered: nothing is said of
+   * it yet, and nothing else is sent in between.
    */
-  const [following, setFollowing] = useState<"taken" | "asking" | null>(null);
+  const [following, setFollowing] = useState<
+    "taken" | "asking" | "lost" | null
+  >(null);
   const followingRef = useRef(following);
   followingRef.current = following;
+  /** The message whose turn was lost: that one alone, found not to have arrived, ends the wait for it. */
+  const lostMessage = useRef<string | null>(null);
+  const follow = useCallback((next: typeof following) => {
+    followingRef.current = next;
+    setFollowing(next);
+  }, []);
   const readAgain = useCallback(() => {
     pullHistoryRef.current?.();
     void queryClient.invalidateQueries({
@@ -1375,23 +1385,38 @@ export function ChannelChat({
       const answer = await askTaken(channel.id, {
         ids: [],
         since: Date.now(),
-      }).catch(() => undefined);
+        // The conversation is gone, or not this person's to read: nothing of it is waited for.
+      }).catch((error) =>
+        error instanceof RequestError && error.status === 404
+          ? { running: false }
+          : undefined,
+      );
       asking = false;
       if (answer?.running !== false) return;
-      setFollowing(null);
+      follow(null);
       readAgain();
     }, FOLLOW_EVERY_MS);
     return () => clearInterval(timer);
-  }, [following, channel.id, readAgain]);
+  }, [following, channel.id, follow, readAgain]);
   /** The first message, drawn before the agent has it, turned out never to have arrived. */
   const [seedMissing, setSeedMissing] = useState(false);
   /** What the server said of messages nobody had heard back about: see `lib/channels/unsent.ts`. */
   const onSettled = useCallback(
     (settled: Settled) => {
+      const now = followingRef.current;
       if (settled.running)
-        setFollowing((now) =>
-          settled.taken.length > 0 ? "taken" : (now ?? "asking"),
+        follow(
+          settled.taken.length > 0 || now === "taken" ? "taken" : "asking",
         );
+      else if (
+        now !== null &&
+        (settled.idle ||
+          // It never arrived: what runs there is another turn, which is not this screen's to wait for.
+          (now !== "taken" &&
+            lostMessage.current !== null &&
+            settled.missing.includes(lostMessage.current)))
+      )
+        follow(null);
       if (settled.missing.length > 0) {
         // Not part of the conversation: they are on the list of what was not sent instead.
         const missing = new Set(settled.missing);
@@ -1400,14 +1425,15 @@ export function ChannelChat({
         if (kept.length < current.messages.length) current.setMessages(kept);
         setSeedMissing(true);
       }
-      if (settled.taken.length > 0 && !settled.running) readAgain();
+      if (settled.idle && (now !== null || settled.taken.length > 0))
+        readAgain();
       if (settled.taken.length + settled.missing.length === 0) return;
       const unheard = unheardError.current;
       unheardError.current = null;
       if (unheard !== null)
         setRunError((shown) => (shown === unheard ? null : shown));
     },
-    [readAgain],
+    [follow, readAgain],
   );
   const place = useMemo<UnsentPlace | null>(
     () => (accountId ? { accountId, channelId: channel.id } : null),
@@ -1569,7 +1595,8 @@ export function ChannelChat({
         ),
       );
 
-    target.addMessage(sent ?? userMessage(newId(), trimmed, attachments));
+    const message = sent ?? userMessage(newId(), trimmed, attachments);
+    target.addMessage(message);
     report(trimmed || describeAttachments(attachments), null);
 
     // Providers reject later turns if prior tool calls have no result; repair before sending.
@@ -1603,6 +1630,16 @@ export function ChannelChat({
       },
       onToolCallStartEvent: () => {
         begun = true;
+      },
+      // A customer's own Bot may hand over the whole conversation at once, and say nothing before that.
+      onMessagesSnapshotEvent: ({ event }) => {
+        begun ||= event.messages.some(
+          (message) =>
+            message.role === "assistant" &&
+            !existingMessageIds.has(message.id) &&
+            (messageText(message) !== "" ||
+              (message.toolCalls?.length ?? 0) > 0),
+        );
       },
       onRunInitialized: () => {
         started = true;
@@ -1657,6 +1694,12 @@ export function ChannelChat({
 
     const broke = turnFailure.current as SendFailureError | null;
     if (broke !== null) {
+      // Nobody heard its end: it may be going on there. Before this turn stops counting as busy here, or
+      // what waits behind it would go out at once and cut it off.
+      if (!broke.ended && broke.outcome === "unknown") {
+        lostMessage.current = message.id;
+        follow(followingRef.current ?? "lost");
+      }
       /*
        * The words of a turn the server ended with an error go back to where they were sent from, as if
        * they had never left. When the Bot had begun on them, sending them again does the same work
@@ -2185,6 +2228,8 @@ export function ChannelChat({
   const composerFill = useRef<ComposerFill>(null);
   const working =
     agent.isRunning || turnsInFlight > 0 || carryingOn || following !== null;
+  /** What the server has said so far of the turn that was lost is drawn; before that there is nothing to draw. */
+  const followed = following === "taken" || following === "asking";
   const lastMessageId = agent.messages.at(-1)?.id ?? "";
   if (!working && !composerEmpty && typedAfter !== lastMessageId)
     setTypedAfter(lastMessageId);
@@ -2443,13 +2488,11 @@ export function ChannelChat({
             /*
              * THE TURN, not the run. `say` waits for the runtime agent and the join before a run starts,
              * and `agent.isRunning` alone leaves that gap unmarked — which is the one moment the
-             * "Thinking" line exists for. Same value as `pending`, deliberately.
+             * "Thinking" line exists for. Same value as `pending`, deliberately, but for a turn nobody has
+             * heard of since the connection went (`lost`): that waits, and nothing is known to be going on.
              */
             busy={
-              agent.isRunning ||
-              turnsInFlight > 0 ||
-              carryingOn ||
-              following !== null
+              agent.isRunning || turnsInFlight > 0 || carryingOn || followed
             }
             // Named in the default skin's 「<员工名> 正在输入」 while that turn waits on the model.
             typist={{ name: botName, agentId: runtimeAgentId }}
@@ -2684,12 +2727,7 @@ export function ChannelChat({
              * middle of an answer: a second turn racing the first on one thread, with a fabricated
              * result stitched over a tool call that is still executing.
              */
-            pending={
-              agent.isRunning ||
-              turnsInFlight > 0 ||
-              carryingOn ||
-              following !== null
-            }
+            pending={working}
             /*
              * A channel outlives its turns, so it is the screen where waiting is worth offering. A
              * correction typed mid-answer is held here, in this tab, and runs as one follow-up turn the
@@ -2709,11 +2747,10 @@ export function ChannelChat({
              * person whose connection dropped could only queue "stop" behind the work they wanted stopped.
              *
              * Not while the server carries the conversation on after an approval: this tab has no
-             * run of its own for Stop to reach then, and a Stop that does nothing is worse than none.
+             * run of its own for Stop to reach then, and a Stop that does nothing is worse than none. Nor
+             * before the server has answered (`lost`).
              */
-            stoppable={
-              agent.isRunning || runsInFlight > 0 || following !== null
-            }
+            stoppable={agent.isRunning || runsInFlight > 0 || followed}
             /*
              * At the END OF THE TRANSCRIPT rather than above the composer, which is where this used to
              * be. A turn that ends without an answer leaves a gap exactly where the reply was going to
@@ -2740,12 +2777,12 @@ export function ChannelChat({
               agent.isRunning ||
               turnsInFlight > 0 ||
               (!readingAnswer &&
-                !following &&
+                !followed &&
                 !channel.work?.some(
                   (entry) => entry.kind !== "turn",
                 )) ? null : (
                 <>
-                  {following ? (
+                  {followed ? (
                     <p
                       className="m-0 text-muted-foreground text-sm"
                       role="status"

@@ -42,6 +42,7 @@ import {
   forgetUnsent,
   heldHere,
   isHereOnly,
+  isLastSent,
   keepAsking,
   keepUnsent,
   leaveUnsent,
@@ -361,12 +362,6 @@ export function ConversationView({
     };
   }, []);
 
-  /**
-   * What the last send left unsent or unheard of. What was typed behind it waits until it is gone from
-   * the queue: found to have arrived after all, or removed; or until another turn has gone out.
-   */
-  const heldBack = useRef<ReadonlySet<string>>(new Set());
-
   /** Read through a ref so an inline `onSubmit` from the route does not re-run the drain effect. */
   const submitRef = useRef(onSubmit);
   submitRef.current = onSubmit;
@@ -396,7 +391,6 @@ export function ConversationView({
           },
         );
       } finally {
-        heldBack.current = new Set(parts.map((part) => part.id));
         setRunning(false);
       }
     },
@@ -476,13 +470,12 @@ export function ConversationView({
   );
 
   useEffect(() => {
-    if (inFlight) {
-      heldBack.current = new Set();
-      return;
-    }
-    if (disabled || !queued.some((message) => !isHeldMessage(message))) return;
+    if (inFlight || disabled) return;
+    if (!queued.some((message) => !isHeldMessage(message))) return;
     mirror();
-    if (queuedRef.current.some((message) => heldBack.current.has(message.id)))
+    // What the last turn here left unsent or unheard of, wherever it was sent from: what was typed behind
+    // it waits until it is gone from the queue, or until another turn has gone out.
+    if (queuedRef.current.some(({ id }) => isLastSent(placeRef.current, id)))
       return;
     const next = apply({ type: "settle" });
     if (!next.run) {
@@ -497,12 +490,14 @@ export function ConversationView({
   );
   /*
    * One being asked after that the transcript already shows is not drawn twice: where it stands is said
-   * under the transcript until the answer comes.
+   * under the transcript until the answer comes. But one the browser could not store: that it goes with
+   * this page is said nowhere else.
    */
   const waiting = queued
     .filter(
       (message) =>
         message.status !== "checking" ||
+        isHereOnly(place, message.id) ||
         !(message as UnsentMessage).sentAs.some((id) => drawn.has(id)),
     )
     // One still in line goes with this page too, when the browser could not store it.
