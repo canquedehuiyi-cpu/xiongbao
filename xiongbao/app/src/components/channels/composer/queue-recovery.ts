@@ -17,6 +17,8 @@ export type ClassifiedSendFailure = {
   ended: boolean;
   /** 不还给输入框，留成一条「没发出去」：没听到回音的，和账号断开的。 */
   keep: boolean;
+  /** 员工还忙着，没有接：这句话没有离开过这一页。 */
+  notNow: boolean;
 };
 
 /**
@@ -28,6 +30,7 @@ export class SendFailureError extends Error {
   readonly accountCut: boolean;
   readonly ended: boolean;
   readonly httpStatus: number | undefined;
+  readonly notNow: boolean;
 
   constructor(
     message: string,
@@ -36,6 +39,7 @@ export class SendFailureError extends Error {
       accountCut?: boolean;
       ended?: boolean;
       httpStatus?: number;
+      notNow?: boolean;
     },
   ) {
     super(message);
@@ -43,6 +47,7 @@ export class SendFailureError extends Error {
     this.accountCut = options.accountCut ?? false;
     this.ended = options.ended ?? false;
     this.httpStatus = options.httpStatus;
+    this.notNow = options.notNow ?? false;
   }
 }
 
@@ -105,6 +110,7 @@ export function classifySendFailure(error: unknown): ClassifiedSendFailure {
       accountCut: error.accountCut,
       ended: error.ended,
       keep: error.accountCut || !error.ended,
+      notNow: error.notNow,
     };
   }
   const message =
@@ -121,6 +127,7 @@ export function classifySendFailure(error: unknown): ClassifiedSendFailure {
       accountCut: true,
       ended: true,
       keep: true,
+      notNow: false,
     };
   }
   if (httpStatusOfError(error) === 401) {
@@ -130,6 +137,7 @@ export function classifySendFailure(error: unknown): ClassifiedSendFailure {
       accountCut: true,
       ended: true,
       keep: true,
+      notNow: false,
     };
   }
   const unheard = isUnheard(error);
@@ -140,6 +148,7 @@ export function classifySendFailure(error: unknown): ClassifiedSendFailure {
     accountCut: false,
     ended: !unheard,
     keep: unheard,
+    notNow: false,
   };
 }
 

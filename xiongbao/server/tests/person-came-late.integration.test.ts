@@ -74,7 +74,7 @@ import { CALLED_OFF_REASONS, runCalledOff } from "../src/pipeline/parked";
 import { createPipelineStore } from "../src/pipeline/store";
 import { createPipelineStepRunner } from "../src/pipeline/turn-channel";
 import { createTurnRunner } from "../src/routines/run-turn";
-import { ANSWER_ASKED } from "../src/tasks/answer-only";
+import { ANSWER_ASKED, ANSWERED_IN_FULL } from "../src/tasks/answer-only";
 import { createDelivery } from "../src/tasks/delivery";
 import { deliveryTools } from "../src/tasks/delivery-tools";
 import { NUDGE_RUN_PREFIX } from "../src/tasks/initiator";
@@ -166,12 +166,13 @@ const SAYS = {
   说没做成: "没有登录上，报价没有发",
   说发好了: "不用登录了，报价我改用邮件发出去了",
   说出答案: "查到了：公开网页上写着，明天北京晴，最高 8 度，最低零下 3 度。",
-  交出答复:
-    "没等到你，我查了公开的。\n结论：明天北京晴，最高 8 度，最低零下 3 度。\n自查：看了中国天气网的公开页面。",
+  交出答复: `没等到你，我查了公开的：明天北京晴，最高 8 度。\n自查：看了中国天气网的公开页面。\n${ANSWERED_IN_FULL}`,
+  结论是没做完:
+    "结论：未完成，天气要你登录后台后再查。\n自查：打开过后台，停在登录页。",
   问一句: "用哪一版报价？",
   不说话: "",
-  说到一半:
-    "结论：明天北京晴，最高 8 度，最低零下 3 度。\n自查：看了中国天气网，另外",
+  // 正好断在那一句上：后面本来还有话。
+  说到一半: `明天北京晴。\n自查：看了中国天气网。\n${ANSWERED_IN_FULL}`,
 };
 type Says = keyof typeof SAYS;
 type Calls =
@@ -1294,19 +1295,15 @@ describe("本人没来，员工用一段话作答", () => {
   const ANSWERED = { ...DONE, 交了: false };
   test.each([
     [
-      "要的就是答复，写明答全了、怎么查的：待查收",
+      "要的就是答复，写死答全了、怎么查的：待查收",
       ASK,
       ["看一眼", "交出答复"],
       ANSWERED,
     ],
     // 服务器不猜话里答上了没有。
-    [
-      "只说了一段话，没写明是完整答复：没做完",
-      ASK,
-      ["看一眼", "说出答案"],
-      FAILED,
-    ],
+    ["只说了一段话，没写明答全了：没做完", ASK, ["看一眼", "说出答案"], FAILED],
     ["要的是答复，没做成：没做完", ASK, ["看一眼", "说没做成"], FAILED],
+    ["写了结论，结论是没做完：没做完", ASK, ["看一眼", "结论是没做完"], FAILED],
     ["要的是答复，又问他一句：还没做完", ASK, ["问一句"], FAILED],
     [
       "还要一份文件，只给了答复：没做完",

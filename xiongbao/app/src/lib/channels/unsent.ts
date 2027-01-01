@@ -473,6 +473,8 @@ export type Settled = {
   taken: string[];
   /** 确定没有送到的，和说不准的：对话页上不该再当作说过的话画着。 */
   missing: string[];
+  /** 还在确认的，和那句话是什么时候发的。 */
+  waiting: { id: string; since: number }[];
   /** 送到了的、还在确认的，有一轮正在服务器上跑，多半就是它。 */
   running: boolean;
   /** 服务器上这段对话什么都没在跑。在跑的是别的一轮时，两样都是 false。 */
@@ -482,9 +484,58 @@ export type Settled = {
 const NOTHING: Settled = {
   taken: [],
   missing: [],
+  waiting: [],
   running: false,
   idle: false,
 };
+
+/** 这段对话服务器上已经没有了，或者不再给这个人看：什么都不用等了。 */
+export const CONVERSATION_GONE: Settled = { ...NOTHING, idle: true };
+
+/**
+ * 服务器这一次怎么说这几个编号。不答 `arriving` 的（升级时旧的进程），有一轮在跑就当它正在路上：宁可多等一会儿，
+ * 不能请人再发一遍。答了又不在里面的，在跑的是别的一轮：不用等它，更不该请人去停它。
+ */
+function standing(answer: Taken, ids: readonly string[]) {
+  const arriving = answer.arriving ?? (answer.running ? ids : []);
+  return {
+    taken: ids.some((id) => answer.taken.includes(id)),
+    arriving: ids.some((id) => arriving.includes(id)),
+    /** 没有送到，说得准。 */
+    missing:
+      !answer.unclear && (!answer.running || answer.arriving !== undefined),
+  };
+}
+
+/**
+ * 对话页正等着的那几条，直接问服务器。不看也不改存着的那几行：另一个窗口先问到了、本人把那一行移除了，行就没了，
+ * 那一轮可能还在做。
+ */
+export async function askAfter(
+  channelId: string,
+  awaited: ReadonlyMap<string, number>,
+): Promise<Settled> {
+  const answer = await askTaken(channelId, {
+    ids: [...awaited.keys()],
+    since: Math.min(Date.now(), ...awaited.values()),
+  });
+  const settled: Settled = {
+    taken: [],
+    missing: [],
+    waiting: [],
+    running: false,
+    idle: !answer.running,
+  };
+  for (const [id, since] of awaited) {
+    const found = standing(answer, [id]);
+    if (found.taken) settled.taken.push(id);
+    else if (found.arriving) settled.waiting.push({ id, since });
+    else if (found.missing) settled.missing.push(id);
+  }
+  settled.running =
+    answer.running && settled.taken.length + settled.waiting.length > 0;
+  return settled;
+}
 
 /**
  * 问一遍，把结果写回去。`only` 只问这几条；不给就是这段对话里没人拿着的全部。问不到时抛出，由调用的人决定怎么说。
@@ -514,14 +565,11 @@ export async function settleUnsent(
       message.attachments.flatMap((file) => attachmentRow(file) ?? []),
     ),
   });
-  const taken = new Set(answer.taken);
   const gone = new Set(answer.gone);
-  // 不答这一项的（升级时旧的进程），有一轮在跑就当它正在路上：宁可多等一会儿，不能请人再发一遍。答了又不在里面的，在跑的
-  // 是别的一轮：不用等它，更不该请人去停它。
-  const arriving = new Set(answer.arriving ?? (answer.running ? ids : []));
   const settled: Settled = {
     taken: [],
     missing: [],
+    waiting: [],
     running: false,
     idle: !answer.running,
   };
@@ -529,7 +577,8 @@ export async function settleUnsent(
     // 问的这一会儿，本人可能已经删掉它，别的窗口可能已经在重发。
     const now = read(keyOf(place, message.id));
     if (!now || (!only && isHeld(now))) continue;
-    if (message.sentAs.some((id) => taken.has(id))) {
+    const found = standing(answer, message.sentAs);
+    if (found.taken) {
       settled.taken.push(...message.sentAs);
       settled.running = answer.running;
       forgetUnsent(place, message.id);
@@ -546,18 +595,21 @@ export async function settleUnsent(
     ];
     const { status, reason } = message;
     // 确定没送到的，只有服务器说「在路上」才改口；别的一轮在跑，不算。
-    const verdict: Pick<UnsentMessage, "status" | "reason"> =
-      message.sentAs.some((id) => arriving.has(id))
-        ? { status: "checking", reason: ASKING_REASON }
-        : status === "unsent" || message.untraceable
-          ? { status, reason }
-          : !answer.unclear && (!answer.running || answer.arriving)
-            ? { status: "unsent", reason: NOT_TAKEN_REASON }
-            : !answer.running || status === "unknown"
-              ? { status: "unknown", reason: UNCLEAR_REASON }
-              : { status: "checking", reason: ASKING_REASON };
-    if (verdict.status === "checking") settled.running = true;
-    else settled.missing.push(...message.sentAs);
+    const verdict: Pick<UnsentMessage, "status" | "reason"> = found.arriving
+      ? { status: "checking", reason: ASKING_REASON }
+      : status === "unsent" || message.untraceable
+        ? { status, reason }
+        : found.missing
+          ? { status: "unsent", reason: NOT_TAKEN_REASON }
+          : !answer.running || status === "unknown"
+            ? { status: "unknown", reason: UNCLEAR_REASON }
+            : { status: "checking", reason: ASKING_REASON };
+    if (verdict.status === "checking") {
+      settled.running = true;
+      settled.waiting.push(
+        ...message.sentAs.map((id) => ({ id, since: message.at })),
+      );
+    } else settled.missing.push(...message.sentAs);
     keepUnsent(place, {
       ...message,
       ...verdict,
@@ -649,14 +701,34 @@ export type Sending = {
   as(id: string): void;
 };
 
-/** 每段对话最近一次发的是哪几条，从哪儿发的都算：输入框、通话、卡片上的按钮、新对话的第一句。 */
-const lastSent = new Map<string, ReadonlySet<string>>();
+/**
+ * 每段对话里从这一页发出去、还不知道送到的是哪几条，各用的哪个编号。从哪儿发的都算：输入框、通话、卡片上的按钮、
+ * 新对话的第一句。
+ */
+const sentFromHere = new Map<string, Map<string, string>>();
+
+/** 员工接着做的是这个编号的一句（不忙，放行了）：以前没送到的那些，不再拦着它后面的。 */
+export function turnBegins(channelId: string, sentAs: string): void {
+  const sent = sentFromHere.get(channelId);
+  for (const [id, as] of sent ?? []) if (as !== sentAs) sent?.delete(id);
+}
 
 /**
- * 最近一次发的那几条里的：它没送到、说不准的时候，排在它后面的不自己先走，等它送到了、删掉了，或者又发了别的一轮。
+ * 排着的这一句还不能自己走：比它先打的一句没送到，或者说不准。等那一句送到了、删掉了，或者又开始了别的一轮。
  */
-export const isLastSent = (place: UnsentPlace, id: string): boolean =>
-  lastSent.get(place.channelId)?.has(id) === true;
+export function waitsBehind(place: UnsentPlace, id: string): boolean {
+  const sent = sentFromHere.get(place.channelId);
+  if (!sent?.size) return false;
+  const at = read(keyOf(place, id))?.message.at ?? Number.POSITIVE_INFINITY;
+  return unsentAt(place).some(
+    (message) => sent.has(message.id) && message.at <= at,
+  );
+}
+
+/** 刚断的、服务器说没做成的，正在问它收到没有：这一会儿不接着发别的。 */
+const beingAsked = new Map<string, number>();
+export const isBeingAsked = (channelId: string): boolean =>
+  (beingAsked.get(channelId) ?? 0) > 0;
 
 /**
  * 把话发出去，从按下到有结果都记着。
@@ -677,7 +749,8 @@ export async function sendUnsent(
     tell?: (settled: Settled) => void;
   } = {},
 ): Promise<"sent" | "kept"> {
-  lastSent.set(place.channelId, new Set(parts.map((part) => part.id)));
+  const sent = sentFromHere.get(place.channelId) ?? new Map<string, string>();
+  sentFromHere.set(place.channelId, sent);
   let sending: readonly UnsentMessage[] = parts;
   const mark = (as: string) => {
     sending = parts.map((part) => ({
@@ -687,7 +760,10 @@ export async function sendUnsent(
         ? []
         : [...part.sentAs.filter((known) => known !== as), as],
     }));
-    for (const part of sending) keepUnsent(place, part);
+    for (const part of sending) {
+      sent.set(part.id, as);
+      keepUnsent(place, part);
+    }
   };
   const before = parts.flatMap((part) => part.sentAs);
   const last = before.at(-1);
@@ -698,6 +774,8 @@ export async function sendUnsent(
     await send({ id, before, as: mark });
   } catch (error) {
     const failure = classifySendFailure(error);
+    // 员工还忙着，没有接：它没有发过，不排在别的前面。
+    if (failure.notNow) for (const part of parts) sent.delete(part.id);
     const box = failure.keep && !place.pageOnly ? undefined : options.box?.();
     if (box !== undefined) forgetUnsent(place, box);
     const kept = sending.filter((part) => part.id !== box);
@@ -718,7 +796,10 @@ export async function sendUnsent(
     if (box !== undefined) throw error;
     return "kept";
   }
-  for (const part of sending) forgetUnsent(place, part.id);
+  for (const part of sending) {
+    sent.delete(part.id);
+    forgetUnsent(place, part.id);
+  }
   return "sent";
 }
 
@@ -731,17 +812,23 @@ async function ask(
   tell: ((settled: Settled) => void) | undefined,
 ): Promise<void> {
   const ids = parts.map((part) => part.id);
+  const { channelId } = place;
   let unreachable = false;
-  await Promise.race([
-    settleUnsent(place, ids).then(
-      // 答得慢、这里已经不等了，也要说。
-      (settled) => tell?.(settled),
-      () => {
-        unreachable = true;
-      },
-    ),
-    new Promise((resolve) => setTimeout(resolve, 3_000)),
-  ]);
+  beingAsked.set(channelId, (beingAsked.get(channelId) ?? 0) + 1);
+  try {
+    await Promise.race([
+      settleUnsent(place, ids).then(
+        // 答得慢、这里已经不等了，也要说。
+        (settled) => tell?.(settled),
+        () => {
+          unreachable = true;
+        },
+      ),
+      new Promise((resolve) => setTimeout(resolve, 3_000)),
+    ]);
+  } finally {
+    beingAsked.set(channelId, (beingAsked.get(channelId) ?? 1) - 1);
+  }
   for (const id of ids) {
     const stored = read(keyOf(place, id));
     if (stored?.message.status === "sending") {

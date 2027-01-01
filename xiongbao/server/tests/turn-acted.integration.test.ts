@@ -17,6 +17,7 @@ import {
 } from "@xiongbao/shared/approval-outcomes";
 import { NO_ANSWER_CAME } from "@xiongbao/shared/bot-prompt";
 import { PUT_TO } from "@xiongbao/shared/handoff-markers";
+import { frameFiring } from "@xiongbao/shared/routine-firing";
 import {
   INTERRUPTED_NOTICE,
   SEGMENTS_NOTICE,
@@ -320,6 +321,91 @@ test.each([
   [
     "问他的时候又说了一句，也是同一件活",
     ["人", "mail_send", `ask_person:${PUT_TO}本人`, "说", "人", "look"],
+    true,
+  ],
+  ...[
+    "可以",
+    "好的。",
+    "发吧",
+    "嗯",
+    "用第二版",
+    "对，就这样",
+    "乙先不发，丙按原价发，抬头写公司名",
+  ].map((words): [string, string[], boolean] => [
+    `发过一家，话里问他别的发不发，他答「${words}」`,
+    [
+      "人",
+      "mail_send",
+      "说:甲已经发了。乙、丙也用这一版发吗？",
+      `人说:${words}`,
+      "look",
+    ],
+    true,
+  ]),
+  ...["可以。", "行，发吧", "没问题", "OK", "就这么办"].map(
+    (words): [string, string[], boolean] => [
+      `发过一家，没带问号，他短短地答应「${words}」`,
+      [
+        "人",
+        "mail_send",
+        "说:甲已经发了，乙、丙打算用这一版。",
+        `人说:${words}`,
+        "look",
+      ],
+      true,
+    ],
+  ),
+  [
+    "发过一家，说等他定了再发别的",
+    [
+      "人",
+      "mail_send",
+      "说:甲已经发了，等你定了用哪一版再发乙、丙。",
+      "人",
+      "look",
+    ],
+    true,
+  ],
+  [
+    "发完了，客套一句「需要的话告诉我」：他再说的是新的一件",
+    ["人", "mail_send", "说:都发了，别的需要的话告诉我。", "人", "look"],
+    false,
+  ],
+  [
+    "先答应一声，接着另外交代一件长的",
+    [
+      "人",
+      "mail_send",
+      "说",
+      "人说:好的，再帮我看看明天去上海的高铁最早几点",
+      "look",
+    ],
+    false,
+  ],
+  [
+    "每天同一条自动任务：昨天发过、说完了，今天的是新的一件",
+    [
+      `人说:${frameFiring("把昨天的报表发给老板")}`,
+      "mail_send",
+      "说:发好了。还要抄送别人吗？",
+      `人说:${frameFiring("把昨天的报表发给老板")}`,
+      "look",
+    ],
+    false,
+  ],
+  [
+    "心跳每次的话都一样：上次发过，这次的是新的一件",
+    ["人:heartbeat", "mail_send", "说", "人:heartbeat", "look"],
+    false,
+  ],
+  [
+    "自动任务发过以后没说完就断了，又来一遍：还是那一件",
+    [
+      `人说:${frameFiring("把昨天的报表发给老板")}`,
+      "mail_send",
+      `人说:${frameFiring("把昨天的报表发给老板")}`,
+      "look",
+    ],
     true,
   ],
   [

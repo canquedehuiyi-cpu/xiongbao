@@ -37,11 +37,17 @@ export async function askChannelAgent(
   signal: AbortSignal,
   channel: {
     busy(): boolean;
+    /** It is not known yet whether the last message arrived; `busy` is true then, with no Stop to press. */
+    unsure?(): boolean;
     /** `failed`: nobody heard what became of it, and the chat keeps it and is asking. A refusal throws. */
     send(request: string): Promise<{ reply: string; failed?: unknown }>;
   },
 ): Promise<string> {
   signal.throwIfAborted();
+  if (channel.unsure?.())
+    throw new Error(
+      "This was not sent: it is not known yet whether the agent received the previous request. The chat is checking. Ask the caller to look at the chat, and do not ask again until it is settled there.",
+    );
   if (channel.busy())
     throw new Error(
       "The agent is still working. Wait for its result or use the stop button in chat before asking it to do something else.",

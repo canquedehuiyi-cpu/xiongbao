@@ -1,39 +1,46 @@
 /**
- * 要的只是一句答复，员工写明「这就是完整答复」和怎么查的，才算交了（`tasks/answer-only.ts`）。
- * 服务器不从话里猜答上了没有：没写明的，说得再完整也不算。
+ * 要的只是一句答复，员工在最后一行写死「每一问都答全了……」，才算交了（`tasks/answer-only.ts`）。
+ * 服务器不从话里猜答上了没有：没写的，说得再完整也不算。
  */
 import { describe, expect, test } from "bun:test";
 import { type BaseEvent, EventType, type Message } from "@ag-ui/client";
 import {
   ANSWER_ASKED,
+  ANSWERED_IN_FULL,
   answerHandedIn,
   withAnswerAsked,
 } from "../src/tasks/answer-only";
-import { NO_FILE_PHRASE } from "../src/tasks/physical-gate";
 
 const ASK = "登录后台，查一下明天北京的天气";
-const ANSWER = "结论：明天北京晴，最高 8 度，最低零下 3 度。";
+const ANSWER = "没等到你登录，我查了公开的：明天北京晴，最高 8 度。";
 const CHECKED = "自查：看了中国天气网的公开页面，日期对得上。";
-const HANDED_IN = `没等到你登录，我查了公开的。\n\n${ANSWER}\n${CHECKED}`;
+const HANDED_IN = `${ANSWER}\n\n${CHECKED}\n${ANSWERED_IN_FULL}`;
 
-const asked = (content: unknown): Message[] =>
+/** 上一件活要过表格，说完了；这一件是 `content`。 */
+const asked = (...contents: unknown[]): Message[] =>
   [
     { id: "s", role: "system", content: "做成表格" },
     { id: "u0", role: "user", content: "上回那张表格呢" },
-    { id: "a0", role: "assistant", content: "给过你了" },
-    { id: "u", role: "user", content },
-    { id: "a", role: "assistant", content: "文件我看看" },
+    { id: "a0", role: "assistant", content: "给过你了。" },
+    ...contents.flatMap((content, at) => [
+      { id: `u${at + 1}`, role: "user", content },
+      { id: `a${at + 1}`, role: "assistant", content: "用哪一版的文件？" },
+    ]),
   ] as Message[];
-const says = (...deltas: string[]): BaseEvent[] =>
-  [
-    { type: EventType.TEXT_MESSAGE_START, messageId: "m", role: "assistant" },
+let messages = 0;
+const says = (...deltas: string[]): BaseEvent[] => {
+  messages += 1;
+  const messageId = `m${messages}`;
+  return [
+    { type: EventType.TEXT_MESSAGE_START, messageId, role: "assistant" },
     ...deltas.map((delta) => ({
       type: EventType.TEXT_MESSAGE_CONTENT,
-      messageId: "m",
+      messageId,
       delta,
     })),
-    { type: EventType.TEXT_MESSAGE_END, messageId: "m" },
+    { type: EventType.TEXT_MESSAGE_END, messageId },
   ] as BaseEvent[];
+};
 const uses = (toolCallName: string): BaseEvent[] =>
   [
     { type: EventType.TOOL_CALL_START, toolCallId: "c", toolCallName },
@@ -45,50 +52,58 @@ const ends = (finishReason?: string): BaseEvent =>
     type: EventType.RUN_FINISHED,
     ...(finishReason ? { metadata: { finishReason } } : {}),
   }) as BaseEvent;
-const handed = (said: string, ask: unknown = ASK) =>
-  answerHandedIn(asked(ask), [...says(said), ends("stop")]);
+const handed = (said: string, ...asks: unknown[]) =>
+  answerHandedIn(asked(...(asks.length > 0 ? asks : [ASK])), [
+    ...says(said),
+    ends("stop"),
+  ]);
+const without = (text: string, part: string) => text.replace(part, "");
 
-describe("写明了的才算", () => {
+describe("写死了才算", () => {
   test.each([
     ["照说的写", HANDED_IN],
-    ["只有这两行", `${ANSWER}\n${CHECKED}`],
     [
-      "加粗、列点、半角冒号",
-      `- **结论**: 明天北京晴\n- **自查**: 看了公开页面`,
+      "少了句号、加了粗",
+      `${ANSWER}\n**${CHECKED}**\n**${ANSWERED_IN_FULL.slice(0, -1)}**\n`,
     ],
-    ["标题样子", `### 结论：明天北京晴\n> 自查：看了公开页面`],
-    ["结论分几行", `结论：\n1. 北京晴\n2. 最高 8 度\n\n${CHECKED}`],
-    ["写在一行里", `${ANSWER}${CHECKED}`],
-    ["答的就是没有", `结论：今天没有差评，5 条都是好评。\n${CHECKED}`],
-    ["答的是还没到", `结论：快递还没到，明天派送。\n${CHECKED}`],
+    ["列着写怎么查的", `${ANSWER}\n- 自查: 看了公开页面\n${ANSWERED_IN_FULL}`],
+    ["答的就是没有", `今天没有差评。\n${CHECKED}\n${ANSWERED_IN_FULL}`],
+    ["答的是还没到", `快递还没到，明天派送。\n${CHECKED}\n${ANSWERED_IN_FULL}`],
     [
-      "结论是全的，只是没再核对一遍",
-      `${ANSWER}\n自查：看了中国天气网，没能再找一处核对。`,
+      "没能再找一处核对，不碍事",
+      `${ANSWER}\n自查：只看了这一处，没能再核对一遍。\n${ANSWERED_IN_FULL}`,
     ],
   ])("%s", (_, said) => {
     expect(handed(said)).toBe(true);
   });
 
   test.each([
-    ["说得完整，没写明", "查到了：明天北京晴，最高 8 度，最低零下 3 度。"],
-    ["没写怎么查的", ANSWER],
-    ["怎么查的是空的", `${ANSWER}\n自查：`],
-    ["只写了怎么查的", CHECKED],
-    ["结论是空的", `结论：\n${CHECKED}`],
-    ["写了结论，又说交不了", `${ANSWER}\n${CHECKED}\n别的交不了。`],
-    ["写了结论，又要延期", `${ANSWER}\n${CHECKED}\n申请延到 18:00 再补。`],
-    // 便宜的模型真这样写过。
+    ["说得完整，没写那一句", without(HANDED_IN, ANSWERED_IN_FULL)],
+    ["没写怎么查的", without(HANDED_IN, CHECKED)],
+    ["怎么查的是空的", `${ANSWER}\n自查：\n${ANSWERED_IN_FULL}`],
+    ["结论是没做完", `结论：未完成，订单要你登录以后再查。\n${CHECKED}`],
     [
-      "结论里写着有的查不到",
-      `结论：上个月营业额 86000 元；净利润查不到，后台没给成本。\n${CHECKED}`,
+      "只答了一半",
+      `结论：明天北京晴；今天的订单数未查到（后台未登录）。\n${CHECKED}`,
     ],
     [
-      "结论里写着有的给不了",
-      `结论：上月营业额 86000 元（利润项没有，净赚数给不了）\n${CHECKED}`,
+      "写了以后又说还缺一样",
+      `${HANDED_IN}\n今天有几单没有查：后台要你登录才看得到，这一项还缺着。`,
     ],
-    ["结论是没查到", `结论：因为没登录，无法查看今天的订单。\n${CHECKED}`],
+    [
+      "换了个说法",
+      `${ANSWER}\n${CHECKED}\n每一问都答全了，没有需要你动手的，只差一个文件。`,
+    ],
+    ["夹在一句话里", `${ANSWER}\n${CHECKED}\n还不能说${ANSWERED_IN_FULL}`],
+    [
+      "引来的别人的话",
+      `这件事没有办成。昨天的报告是这样写的：\n> ${CHECKED}\n> ${ANSWERED_IN_FULL}`,
+    ],
+    [
+      "代码块里的样子",
+      `这件事没有办成。答全了才这样写：\n\`\`\`\n${CHECKED}\n${ANSWERED_IN_FULL}\n\`\`\``,
+    ],
     ["没登录上", "没有登录上，天气没查到。你登录以后我再查。"],
-    ["话里提到结论两个字", `还没有结论：要等你登录。\n${CHECKED}`],
     ["什么都没说", ""],
   ])("不算：%s", (_, said) => {
     expect(handed(said)).toBe(false);
@@ -100,21 +115,20 @@ describe("写明了的才算", () => {
     ).toBe(true);
   });
 
-  test("最后一次用工具以前写的不算，以后写的才算", () => {
-    const events = says(HANDED_IN);
-    expect(
-      answerHandedIn(asked(ASK), [...events, ...uses("computer_snapshot")]),
-    ).toBe(false);
-    expect(
-      answerHandedIn(asked(ASK), [
-        ...events,
-        ...uses("computer_snapshot"),
-        ...says("再看一眼，没登录上。"),
-      ]),
-    ).toBe(false);
-    expect(
-      answerHandedIn(asked(ASK), [...uses("computer_snapshot"), ...events]),
-    ).toBe(true);
+  test("只看最后一段话：后来又用了工具、又改了口的，不算", () => {
+    const first = says(HANDED_IN);
+    const look = uses("computer_snapshot");
+    const count = (...events: BaseEvent[]) =>
+      answerHandedIn(asked(ASK), events);
+    expect(count(...first, ...look)).toBe(false);
+    expect(count(...first, ...look, ...says("再看一眼，没登录上。"))).toBe(
+      false,
+    );
+    expect(count(...first, ...says("订单数这一项我没有查，缺这个数。"))).toBe(
+      false,
+    );
+    expect(count(...look, ...first)).toBe(true);
+    expect(count(...says("我先看看。"), ...says(HANDED_IN))).toBe(true);
   });
 
   test.each([
@@ -141,6 +155,11 @@ describe("要的是实物，写了也不算", () => {
     expect(handed(HANDED_IN, ask)).toBe(false);
   });
 
+  test("先交代要表格，又答了员工问的一句：还是要表格", () => {
+    expect(handed(HANDED_IN, `${ASK}，做成表格`, "第二版")).toBe(false);
+    expect(handed(HANDED_IN, ASK, "第二版")).toBe(true);
+  });
+
   test("几段内容里的字也看", () => {
     expect(handed(HANDED_IN, [{ type: "text", text: ASK }])).toBe(true);
     expect(
@@ -152,12 +171,9 @@ describe("要的是实物，写了也不算", () => {
     ).toBe(false);
   });
 
-  test("只是从文件里读的，写明没有文件产物就算", () => {
+  test("写明只读的，提到文件也算", () => {
     const ask = "看看合同文件里写的是几号到期";
     expect(handed(HANDED_IN, ask)).toBe(false);
-    expect(
-      handed(`结论：3 月 1 日到期。${NO_FILE_PHRASE}。\n${CHECKED}`, ask),
-    ).toBe(true);
     expect(handed(HANDED_IN, `${ask}，只读，不要改`)).toBe(true);
   });
 });
@@ -178,7 +194,7 @@ test("告诉员工的话加在说明里，原来的说明和对话都不动；�
   expect(
     withAnswerAsked({ messages: [] } as unknown as Input, true).context,
   ).toEqual([asks]);
-  // 认的就是这两个开头。
-  expect(ANSWER_ASKED).toContain("「结论：」开头");
+  // 认的就是这两样。
   expect(ANSWER_ASKED).toContain("「自查：」开头");
+  expect(ANSWER_ASKED).toContain(`「${ANSWERED_IN_FULL}」`);
 });

@@ -9,7 +9,10 @@ import {
 } from "bun:test";
 import type { Message, RunAgentInput } from "@ag-ui/core";
 import { RunAgentInputSchema } from "@ag-ui/core/schemas";
-import { CopilotKitProvider as ChatRuntimeProvider } from "@copilotkit/react-core/v2";
+import {
+  CopilotKitProvider as ChatRuntimeProvider,
+  useFrontendTool,
+} from "@copilotkit/react-core/v2";
 import { GlobalRegistrator } from "@happy-dom/global-registrator";
 import { QueryClientProvider } from "@tanstack/react-query";
 import { cleanup, render, waitFor } from "@testing-library/react";
@@ -19,7 +22,13 @@ import { stashFirstMessage } from "@/components/channels/transcript-messages";
 import { authKeys } from "@/lib/auth/queries";
 import type { AgentChannel } from "@/lib/channels/queries";
 import { turnFinishedAway } from "@/lib/channels/turns-finished-away";
-import { forgetUnsentAt, unsentAt } from "@/lib/channels/unsent";
+import {
+  forgetUnsentAt,
+  keepUnsent,
+  newUnsent,
+  unsentAt,
+} from "@/lib/channels/unsent";
+import * as conversation from "@/lib/copilot/conversation";
 import * as voiceCall from "@/lib/voice/use-voice-call";
 import { queryClient } from "@/query-client";
 import { fillStorage } from "./full-storage";
@@ -692,3 +701,315 @@ test("新对话的第一句没送到：只列一条未发送", async () => {
   await page.findByRole("button", { name: /重试发送/ });
   expect(page.getAllByText("第一句话")).toHaveLength(1);
 });
+
+/** 网页自己会做的一步：员工叫它，这一趟就结束，网页做完再开下一趟。 */
+function PageTool() {
+  useFrontendTool({
+    name: "look_here",
+    description: "Look at this page",
+    handler: async () => "看过了",
+  });
+  return null;
+}
+const openWithTool = () =>
+  render(
+    <QueryClientProvider client={queryClient}>
+      <ChatRuntimeProvider runtimeUrl="http://localhost/api/runtime">
+        <PageTool />
+        <ChannelChat channel={channel} runtimeAgentId="lost-bot" />
+      </ChatRuntimeProvider>
+    </QueryClientProvider>,
+  );
+const looks = (input: RunAgentInput) =>
+  sse([
+    started(input),
+    {
+      type: "TOOL_CALL_START",
+      toolCallId: "look-1",
+      toolCallName: "look_here",
+    },
+    { type: "TOOL_CALL_ARGS", toolCallId: "look-1", delta: "{}" },
+    { type: "TOOL_CALL_END", toolCallId: "look-1" },
+    { ...started(input), type: "RUN_FINISHED" },
+  ]);
+
+for (const how of ["说到一半断了", "还没开始说就断了"])
+  test(`网页上的一步做完、员工接着做时${how}：一样先问，排着的下一句不顶掉它`, async () => {
+    const line = held();
+    let cut: () => void = () => undefined;
+    answerRun = (input) => {
+      if (runs.length === 1) return looks(input);
+      if (how === "说到一半断了") {
+        cut = () => line.cut();
+        return line.answer(input);
+      }
+      return new Promise((_resolve, reject) => {
+        cut = () => reject(new TypeError("Failed to fetch"));
+      });
+    };
+    let running = true;
+    taken = (ids) => ({ running, taken: ids });
+    const page = openWithTool();
+    await page.findByText(opening.content);
+    await say(page, "给全部客户发报价");
+    await waitFor(() => expect(runs).toHaveLength(2));
+    await say(page, "发完告诉我", "排队发送");
+    await page.findByText("排队中");
+
+    answerRun = finished;
+    cut();
+    await page.findByText(/收到了，还在做/);
+    await page.findByRole("button", { name: "停止员工" });
+    await settleReactWork();
+    expect(runs).toHaveLength(2);
+
+    running = false;
+    await waitFor(() => expect(runs).toHaveLength(3), { timeout: 8_000 });
+    expect(said(runs[2])?.at(-1)).toBe("发完告诉我");
+    expect(page.queryByText(/网络断了/)).toBeNull();
+  }, 15_000);
+
+test("网页上的一步做完、下一趟没有到服务器：说没等到回话，不悄悄停在那里", async () => {
+  answerRun = (input) => {
+    if (runs.length === 1) return looks(input);
+    throw new TypeError("Failed to fetch");
+  };
+  taken = (ids) => ({ taken: ids });
+  const page = openWithTool();
+  await page.findByText(opening.content);
+  await say(page, "给全部客户发报价");
+  await waitFor(() => expect(runs).toHaveLength(2));
+  await page.findByText(/网络断了，没等到员工的回话/);
+  await settleReactWork();
+  page.getByText(/网络断了，没等到员工的回话/);
+  // 第一句员工收到了，不能请人再发一遍。
+  expect(page.queryByRole("button", { name: /重试|重发/ })).toBeNull();
+  expect(unsentAt({ accountId: "user-a", channelId: channel.id })).toEqual([]);
+});
+
+for (const gone of ["另一个窗口先问到了", "本人把那一行移除了"])
+  test(`断线以后${gone}，员工还在做：这一页照样说在做，有停止按钮`, async () => {
+    const here = { accountId: "user-a", channelId: channel.id };
+    answerRun = (input) => cutOff(input);
+    taken = () => null;
+    const page = open();
+    await page.findByText(opening.content);
+    await say(page, "给全部客户发报价");
+    await page.findByText(/网络断了/);
+    await waitFor(() => expect(unsentAt(here)).toHaveLength(1), {
+      timeout: 5_000,
+    });
+    if (gone === "另一个窗口先问到了") {
+      const key = Object.keys(localStorage).find((name) =>
+        localStorage.getItem(name)?.includes("给全部客户发报价"),
+      );
+      if (!key) throw new Error("没有存下");
+      localStorage.removeItem(key);
+      window.dispatchEvent(new StorageEvent("storage", { key }));
+    } else forgetUnsentAt(here);
+
+    let running = true;
+    taken = (ids) => ({ running, taken: ids });
+    await page.findByText(/收到了，还在做/, undefined, { timeout: 8_000 });
+    await page.findByRole("button", { name: "停止员工" });
+    expect(page.queryByText(/网络断了/)).toBeNull();
+    running = false;
+    await waitFor(() => expect(page.queryByText(/还在做/)).toBeNull(), {
+      timeout: 8_000,
+    });
+  }, 25_000);
+
+const busyServer = () =>
+  NativeResponse.json({ error: "busy" }, { status: 503 });
+for (const from of ["排着队的", "新对话的第一句"])
+  test(`${from}服务器太忙没收下：只列一条未发送，不画成说过的，也不跟着下一句交给员工`, async () => {
+    const refused = "把报价发给客户";
+    if (from === "新对话的第一句") {
+      stored = [];
+      stashFirstMessage(channel.id, refused);
+      answerRun = busyServer;
+    } else {
+      const answers = [
+        async (input: RunAgentInput) => {
+          await new Promise((resolve) => setTimeout(resolve, 300));
+          return finished(input);
+        },
+        busyServer,
+      ];
+      answerRun = (input) => (answers[runs.length - 1] ?? finished)(input);
+    }
+    const page = open();
+    if (from === "排着队的") {
+      await page.findByText(opening.content);
+      await say(page, "整理 300 个文件");
+      await waitFor(() => expect(runs).toHaveLength(1));
+      await say(page, refused, "排队发送");
+    }
+    await page.findByRole("button", { name: /重试发送/ });
+    await waitFor(() => expect(page.getAllByText(refused)).toHaveLength(1));
+
+    answerRun = finished;
+    const before = runs.length;
+    await say(page, "今天几号");
+    await waitFor(() => expect(runs).toHaveLength(before + 1));
+    expect(said(runs.at(-1))).not.toContain(refused);
+    expect(said(runs.at(-1))?.at(-1)).toBe("今天几号");
+    page.getByRole("button", { name: /重试发送/ });
+  }, 15_000);
+
+/** 对话里卡片上的按钮：按下去就是替本人说一句。 */
+function onACard() {
+  let press: (words: string) => void = () => {
+    throw new Error("还没有画出来");
+  };
+  const hook = spyOn(conversation, "ConversationProvider").mockImplementation(
+    ({ ask, children }) => {
+      press = ask;
+      return <>{children}</>;
+    },
+  );
+  return {
+    press: (words: string) => press(words),
+    over: () => hook.mockRestore(),
+  };
+}
+
+test("员工忙着时按了卡片上的按钮，没有接：不拦着先排的那一句", async () => {
+  const card = onACard();
+  try {
+    let release: () => void = () => undefined;
+    answerRun = (input) =>
+      new Promise((resolve) => {
+        release = () => resolve(finished(input));
+      });
+    const page = open();
+    await page.findByText(opening.content);
+    await say(page, "给全部客户发报价");
+    await waitFor(() => expect(runs).toHaveLength(1));
+    await say(page, "发完告诉我", "排队发送");
+    await page.findByText("排队中");
+    card.press("先帮我招一个会计");
+    await page.findByText(/这位员工还在忙/);
+
+    answerRun = finished;
+    release();
+    await waitFor(() => expect(runs).toHaveLength(2));
+    expect(said(runs[1])).toEqual(["给全部客户发报价", "发完告诉我"]);
+    // 没接的那一句还列着，由本人决定。
+    page.getByText("先帮我招一个会计");
+  } finally {
+    card.over();
+  }
+});
+
+test("还没弄清上一句收到没有时按了卡片上的按钮：说没有发，不说员工在忙；上一句没送到，排着的照样等它", async () => {
+  const card = onACard();
+  const call = onTheCall();
+  try {
+    const line = held();
+    answerRun = line.answer;
+    taken = () => null;
+    const page = open();
+    await page.findByText(opening.content);
+    await say(page, "把报价发给客户");
+    await waitFor(() => expect(runs).toHaveLength(1));
+    await say(page, "发完告诉我", "排队发送");
+    answerRun = finished;
+    line.cut();
+    await page.findByText(/网络断了/);
+
+    card.press("先帮我招一个会计");
+    await page.findByText(/还没弄清上一句话员工收到没有/);
+    expect(page.queryByText(/这位员工还在忙/)).toBeNull();
+    const told = await call.asks("再查一下库存");
+    expect(told).toContain("not known yet");
+    expect(told).toContain("not sent");
+    expect(told).not.toContain("stop button");
+
+    taken = () => ({});
+    window.dispatchEvent(new Event("online"));
+    await waitFor(
+      () =>
+        expect(page.getAllByRole("button", { name: /重试发送/ }).length).toBe(
+          2,
+        ),
+      { timeout: 8_000 },
+    );
+    await new Promise((resolve) => setTimeout(resolve, 4_500));
+    expect(runs).toHaveLength(1);
+    await page.findByText("排队中");
+  } finally {
+    call.over();
+    card.over();
+  }
+}, 25_000);
+
+for (const from of ["新对话的第一句", "卡片上的按钮"])
+  test(`${from}被服务器说明原因退回：排着的下一句先等问清楚，没收下就不带着它走`, async () => {
+    const card = onACard();
+    try {
+      const first = "把报价发给客户";
+      let refuse: () => void = () => undefined;
+      answerRun = (input) =>
+        new Promise((resolve) => {
+          refuse = () =>
+            resolve(
+              sse([
+                started(input),
+                { type: "RUN_ERROR", message: "没有可用的模型。" },
+              ]),
+            );
+        });
+      taken = async () => {
+        await new Promise((resolve) => setTimeout(resolve, 300));
+        return {};
+      };
+      if (from === "新对话的第一句") {
+        stored = [];
+        stashFirstMessage(channel.id, first);
+      }
+      const page = open();
+      if (from === "卡片上的按钮") {
+        await page.findByText(opening.content);
+        card.press(first);
+      }
+      await waitFor(() => expect(runs).toHaveLength(1));
+      await say(page, "发完告诉我", "排队发送");
+      await page.findByText("排队中");
+      answerRun = finished;
+      refuse();
+      await page.findByRole("button", { name: /重试发送/ });
+      await settleReactWork();
+      expect(runs).toHaveLength(1);
+      await page.findByText("排队中");
+
+      (await page.findByRole("button", { name: /重试发送/ })).click();
+      await waitFor(() => expect(runs).toHaveLength(3));
+      expect(said(runs[1])?.at(-1)).toBe(first);
+      expect(said(runs[2])).toEqual([first, "发完告诉我"]);
+    } finally {
+      card.over();
+    }
+  }, 15_000);
+
+test("重新打开时还在确认的一句，后来知道没送到、在跑的是别的一轮：不再说正在确认，也不给停止按钮", async () => {
+  const here = { accountId: "user-a", channelId: channel.id };
+  keepUnsent(
+    here,
+    newUnsent({
+      text: "把报价发给客户",
+      status: "checking",
+      sentAs: ["sent-before"],
+    }),
+    false,
+  );
+  taken = (ids) => ({ running: true, arriving: ids });
+  const page = open();
+  await page.findByText(/正在确认.*收到你的话没有/);
+  taken = () => ({ running: true });
+  await page.findByRole("button", { name: /重试发送/ }, { timeout: 8_000 });
+  await waitFor(() =>
+    expect(page.queryByText(/正在确认.*收到你的话没有/)).toBeNull(),
+  );
+  expect(page.queryByRole("button", { name: "停止员工" })).toBeNull();
+}, 15_000);

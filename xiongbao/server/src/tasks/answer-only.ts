@@ -5,9 +5,9 @@
  * 也没有做过可能改动了什么的事。这时说的是「没登录上」还是答案，从事件里看不出来。
  *
  * 由员工明说，服务器不猜。靠认字去猜「这句话答上了没有」试过几遍，每一遍都把没答上的、答的是别的事的算成做完了。所以
- * 接着做以前告诉它（{@link ANSWER_ASKED}）：要的只是一句答复、也答全了，才写「结论：」和「自查：」，别的都直接说没做成。
- * 认法和外部员工只交文字结论时的一样（`agents/acp/delivery.ts`）。没写的照旧按实际结果记没做完，话仍然在对话里；写了
- * 的也只是待查收，由本人看过才算完。
+ * 接着做以前告诉它（{@link ANSWER_ASKED}）：要的只是一句答复、也答全了，最后一行才写 {@link ANSWERED_IN_FULL}。这一句得
+ * 一字不差，写在最后：「结论：还没查到」也是结论，写了「结论」不等于答全了。没写的照旧按实际结果记没做完，话仍然在对话里；
+ * 写了的也只是待查收，由本人看过才算完。
  */
 import {
   type BaseEvent,
@@ -15,12 +15,16 @@ import {
   type Message,
   type RunAgentInput,
 } from "@ag-ui/client";
-import { conclusionOf, selfChecksOf } from "../agents/acp/delivery";
+import { textOf } from "../agents/message-text";
+import { whereWorkBegan } from "./delivery-stream";
 import { uncheckedPhysical } from "./physical-gate";
 
-/** 本人没来、没同意以后，接着做的那一轮听到的话。 */
-export const ANSWER_ASKED =
-  "这一轮是接着做：你停下来等本人（批准、到电脑前、登录网站），他没来、取消了，或者不同意。所以这件活默认记成没做完。只有一种情形例外：对方要的从头到尾只是一句答复，而你没靠他也查到了，每一问都答全了。这时在回复最后单独写一行，用「结论：」开头，写出完整的答复；再单独写一行，用「自查：」开头，写你从哪里查到、怎么核对的。写这两行，等于说他交代的每一件事都办完了，一点不欠。所以只要有一件没查到、只查到一部分或者说不准，或者他还要你动手（点、发、回复、付、改、补货、下单、每天提醒等）、要文件，就都不要写这两行，别的答上了也不写：直接说没做成、缺什么。";
+/** 员工写在最后一行的话：三样都得当着本人的面说死，没答全的、还要动手的、要文件的都说不出口。 */
+export const ANSWERED_IN_FULL =
+  "每一问都答全了，没有要动手的，也没有要交的文件。";
+
+/** 等本人的那一步没成以后，接着做的那一轮听到的话。 */
+export const ANSWER_ASKED = `这一轮是接着做：你停下来等本人（批准、到电脑前、登录网站），他没来、取消了、不同意，或者那一步没做成。所以这件活默认记成没做完。只有一种情形例外：对方要的从头到尾只是一句答复，而你没靠那一步也查到了，每一问都答全了。这时回复的最后两行这样写：先单独一行，用「自查：」开头，写你从哪里查到、怎么核对的；再单独一行，一字不差地写「${ANSWERED_IN_FULL}」，后面不要再写别的。只要有一件没查到、只查到一部分或者说不准，或者他还要你动手（点、发、回复、付、改、补货、下单、每天提醒等）、要文件，就不要写这最后一行，别的答上了也不写：直接说没做成、缺什么。`;
 
 const ABOUT = "接着做";
 
@@ -43,37 +47,39 @@ export function withAnswerAsked(
   };
 }
 
-/** 交代的原话：对话里最后一句人话。 */
-function askOf(messages: readonly Message[]): string {
-  const content = messages.findLast(({ role }) => role === "user")?.content;
-  if (typeof content === "string") return content;
-  if (!Array.isArray(content)) return "";
-  return content
-    .map((part) => (part as { text?: unknown }).text)
-    .filter((part) => typeof part === "string")
+/** 交代的原话：这件活从头到现在，本人说过的每一句。答一句「用第二版」不等于换了一件。 */
+const askOf = (messages: readonly Message[]): string =>
+  messages
+    .slice(whereWorkBegan(messages))
+    .filter(({ role }) => role === "user")
+    .map(({ content }) => textOf(content))
     .join("\n");
-}
 
-/** 员工最后说的话：最后一次用工具以后说的，前面「我先看看」不算。 */
+/** 员工最后说的那一段话：最后一次用工具以后、分几段说的只看最后一段。前面写过、后来又改口的不算。 */
 function lastWordsOf(events: readonly BaseEvent[]): string {
-  const from = events.findLastIndex(
-    ({ type }) =>
+  let said = "";
+  let speaking: unknown;
+  for (const event of events) {
+    const { type, delta, messageId } = event as BaseEvent & {
+      delta?: unknown;
+      messageId?: unknown;
+    };
+    if (
       type === EventType.TOOL_CALL_START ||
       type === EventType.TOOL_CALL_CHUNK ||
-      type === EventType.TOOL_CALL_RESULT,
-  );
-  let said = "";
-  for (const event of events.slice(from + 1)) {
-    const { type, delta } = event as BaseEvent & { delta?: unknown };
-    if (
+      type === EventType.TOOL_CALL_RESULT
+    )
+      said = "";
+    else if (
       (type === EventType.TEXT_MESSAGE_CONTENT ||
         type === EventType.TEXT_MESSAGE_CHUNK) &&
       typeof delta === "string"
-    )
-      said += delta;
-    else if (type === EventType.TEXT_MESSAGE_END) said += "\n";
+    ) {
+      said = messageId === speaking ? said + delta : delta;
+      speaking = messageId;
+    }
   }
-  return said.trim();
+  return said;
 }
 
 /** 模型不是自己说完的：到了长度上限、被拦下、出了岔子（`RUN_FINISHED` 带的 `finishReason`，不是每种员工都带）。 */
@@ -85,12 +91,17 @@ const cutShort = (events: readonly BaseEvent[]): boolean =>
     return reason != null && reason !== "stop" && reason !== "tool-calls";
   });
 
-/** 结论里自己写着有的没查到、给不了：答复不全，不是交成果。只看结论，查的经过里说「没能再核对一遍」不碍事。 */
-const ADMITS_A_GAP =
-  /[查看找拿取给答算核]不(?:了|到|出|全)|没(?:有)?(?:能|法|查到|查全|找到|看到|拿到)|无法|不(?:清楚|知道|确定)|说不准|待(?:查|确认|核实)/;
+/** 去掉加粗。引用（`>`）和代码块的记号留着：引来的、举例的不是它自己说的。 */
+const linesOf = (said: string): string[] =>
+  said
+    .split("\n")
+    .map((line) => line.replaceAll("**", "").trim())
+    .filter((line) => line !== "");
+
+const withoutStop = (line: string) => line.replace(/[。.！!]+$/, "");
 
 /**
- * 员工把答复当成果交了：话说完了，写了结论和怎么查的，结论里没有说还缺什么。交代里说要表格、文件这类实物的不算（和
+ * 员工把答复当成果交了：话说完了，写了怎么查的，最后一行就是那一句。交代里说要表格、文件这类实物的不算（和
  * `deliver_task` 只交文字时同一条规矩，`physical-gate.ts`），员工写了也不算。
  */
 export function answerHandedIn(
@@ -98,15 +109,12 @@ export function answerHandedIn(
   events: readonly BaseEvent[],
 ): boolean {
   if (cutShort(events)) return false;
-  // 加粗、标题不影响认。
-  const said = lastWordsOf(events).replace(/[*_#>`]+/g, "");
-  const conclusion = conclusionOf(said);
+  const lines = linesOf(lastWordsOf(events));
   return (
-    conclusion !== undefined &&
-    !ADMITS_A_GAP.test(conclusion) &&
-    selfChecksOf(said).some((check) => /^自查\s*[：:]\s*\S/.test(check)) &&
+    withoutStop(lines.at(-1) ?? "") === withoutStop(ANSWERED_IN_FULL) &&
+    lines.some((line) => /^(?:[-*•]\s*)?自查\s*[：:]\s*\S/.test(line)) &&
     !uncheckedPhysical({
-      items: [{ kind: "note", ref: conclusion }],
+      items: [{ kind: "note", ref: "" }],
       criteria: null,
       title: askOf(messages),
       messages: [],

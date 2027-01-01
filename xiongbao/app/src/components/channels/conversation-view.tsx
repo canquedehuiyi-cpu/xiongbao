@@ -42,7 +42,6 @@ import {
   forgetUnsent,
   heldHere,
   isHereOnly,
-  isLastSent,
   keepAsking,
   keepUnsent,
   leaveUnsent,
@@ -55,6 +54,7 @@ import {
   type UnsentMessage,
   type UnsentPlace,
   unsentAt,
+  waitsBehind,
   watchUnsent,
 } from "@/lib/channels/unsent";
 import { newId } from "../../lib/new-id";
@@ -473,9 +473,14 @@ export function ConversationView({
     if (inFlight || disabled) return;
     if (!queued.some((message) => !isHeldMessage(message))) return;
     mirror();
-    // What the last turn here left unsent or unheard of, wherever it was sent from: what was typed behind
-    // it waits until it is gone from the queue, or until another turn has gone out.
-    if (queuedRef.current.some(({ id }) => isLastSent(placeRef.current, id)))
+    // What was sent from here and did not arrive, wherever from: what was typed behind it waits until it
+    // is gone from the queue, or until another turn has begun.
+    if (
+      queuedRef.current.some(
+        (message) =>
+          !isHeldMessage(message) && waitsBehind(placeRef.current, message.id),
+      )
+    )
       return;
     const next = apply({ type: "settle" });
     if (!next.run) {

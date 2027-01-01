@@ -135,12 +135,15 @@ import {
   turnFinishedAway,
 } from "@/lib/channels/turns-finished-away";
 import {
-  askTaken,
+  askAfter,
+  CONVERSATION_GONE,
   holdUnsent,
+  isBeingAsked,
   newUnsent,
   type Sending,
   type Settled,
   sendUnsent,
+  turnBegins,
   type UnsentMessage,
   type UnsentPlace,
 } from "@/lib/channels/unsent";
@@ -1296,8 +1299,12 @@ export function ChannelChat({
    */
   const turnFailure = useRef<SendFailureError | null>(null);
   const runStartedOnServer = useRef(false);
-  /** The sentence on screen for a turn nobody heard the end of, until the server says what became of it. */
-  const unheardError = useRef<string | null>(null);
+  /**
+   * The sentence on screen for a turn nobody heard the end of, until the server says what became of it.
+   * `stranded`: the turn broke between two of its runs, so unless the server is still on it nothing more
+   * comes, and the sentence stays.
+   */
+  const unheardError = useRef<{ text: string; stranded: boolean } | null>(null);
   /**
    * 下一步提示（输入框里的灰字和上方的按钮）欠这一轮一次：本标签页的一轮有了结果（它自己的 RUN_FINISHED），
    * 或者出错收尾。真正去要是在整轮走完、`say` 收尾的时候（见 `offerNextSteps`）：RUN_FINISHED 到的那一刻
@@ -1363,9 +1370,13 @@ export function ChannelChat({
   >(null);
   const followingRef = useRef(following);
   followingRef.current = following;
-  /** The message whose turn was lost: that one alone, found not to have arrived, ends the wait for it. */
-  const lostMessage = useRef<string | null>(null);
+  /**
+   * The messages that are waited for, and when each was sent. Once none is left that may have arrived, what
+   * runs there is another turn, which is not this screen's to wait for or to stop.
+   */
+  const awaited = useRef(new Map<string, number>());
   const follow = useCallback((next: typeof following) => {
+    if (next === null) awaited.current.clear();
     followingRef.current = next;
     setFollowing(next);
   }, []);
@@ -1376,65 +1387,73 @@ export function ChannelChat({
     });
     void queryClient.invalidateQueries({ queryKey: channelKeys.list() });
   }, [channel.id]);
-  useEffect(() => {
-    if (!following) return;
-    let asking = false;
-    const timer = setInterval(async () => {
-      if (asking) return;
-      asking = true;
-      const answer = await askTaken(channel.id, {
-        ids: [],
-        since: Date.now(),
-        // The conversation is gone, or not this person's to read: nothing of it is waited for.
-      }).catch((error) =>
-        error instanceof RequestError && error.status === 404
-          ? { running: false }
-          : undefined,
-      );
-      asking = false;
-      if (answer?.running !== false) return;
-      follow(null);
-      readAgain();
-    }, FOLLOW_EVERY_MS);
-    return () => clearInterval(timer);
-  }, [following, channel.id, follow, readAgain]);
   /** The first message, drawn before the agent has it, turned out never to have arrived. */
   const [seedMissing, setSeedMissing] = useState(false);
+  /** A message that is not part of the conversation after all: it is on the list of what was not sent. */
+  const takeOut = useCallback((ids: readonly string[]) => {
+    const gone = new Set(ids);
+    const current = agentRef.current;
+    const kept = current.messages.filter(({ id }) => !gone.has(id));
+    if (kept.length < current.messages.length) current.setMessages(kept);
+    setSeedMissing(true);
+  }, []);
   /** What the server said of messages nobody had heard back about: see `lib/channels/unsent.ts`. */
   const onSettled = useCallback(
     (settled: Settled) => {
       const now = followingRef.current;
+      const answered = [...settled.taken, ...settled.missing];
+      const ours =
+        awaited.current.size === 0 ||
+        answered.some((id) => awaited.current.has(id));
+      for (const id of settled.missing) awaited.current.delete(id);
+      for (const { id, since } of settled.waiting)
+        awaited.current.set(id, since);
       if (settled.running)
         follow(
           settled.taken.length > 0 || now === "taken" ? "taken" : "asking",
         );
       else if (
         now !== null &&
-        (settled.idle ||
-          // It never arrived: what runs there is another turn, which is not this screen's to wait for.
-          (now !== "taken" &&
-            lostMessage.current !== null &&
-            settled.missing.includes(lostMessage.current)))
+        (settled.idle || (now !== "taken" && awaited.current.size === 0))
       )
         follow(null);
-      if (settled.missing.length > 0) {
-        // Not part of the conversation: they are on the list of what was not sent instead.
-        const missing = new Set(settled.missing);
-        const current = agentRef.current;
-        const kept = current.messages.filter(({ id }) => !missing.has(id));
-        if (kept.length < current.messages.length) current.setMessages(kept);
-        setSeedMissing(true);
-      }
+      if (settled.missing.length > 0) takeOut(settled.missing);
       if (settled.idle && (now !== null || settled.taken.length > 0))
         readAgain();
-      if (settled.taken.length + settled.missing.length === 0) return;
       const unheard = unheardError.current;
+      if (unheard === null || answered.length === 0 || !ours) return;
       unheardError.current = null;
-      if (unheard !== null)
-        setRunError((shown) => (shown === unheard ? null : shown));
+      if (unheard.stranded && settled.idle && now === "lost") return;
+      setRunError((shown) => (shown === unheard.text ? null : shown));
     },
-    [follow, readAgain],
+    [follow, readAgain, takeOut],
   );
+  /*
+   * Asked by the messages themselves, not read off what is kept of them: another window may have heard first,
+   * or the person taken the row away, and their turn goes on all the same, to be shown and stopped here.
+   */
+  useEffect(() => {
+    if (!following) return;
+    let over = false;
+    let asking = false;
+    const timer = setInterval(async () => {
+      if (asking) return;
+      asking = true;
+      const answer = await askAfter(channel.id, awaited.current).catch(
+        (error) =>
+          // The conversation is gone, or not this person's to read: nothing of it is waited for.
+          error instanceof RequestError && error.status === 404
+            ? CONVERSATION_GONE
+            : undefined,
+      );
+      asking = false;
+      if (answer && !over) onSettled(answer);
+    }, FOLLOW_EVERY_MS);
+    return () => {
+      over = true;
+      clearInterval(timer);
+    };
+  }, [following, channel.id, onSettled]);
   const place = useMemo<UnsentPlace | null>(
     () => (accountId ? { accountId, channelId: channel.id } : null),
     [accountId, channel.id],
@@ -1596,6 +1615,7 @@ export function ChannelChat({
       );
 
     const message = sent ?? userMessage(newId(), trimmed, attachments);
+    const sentAt = Date.now();
     target.addMessage(message);
     report(trimmed || describeAttachments(attachments), null);
 
@@ -1621,6 +1641,7 @@ export function ChannelChat({
      */
     let onServer = false;
     let over = true;
+    let stranded = false;
     let missed: SendFailureError | null = null;
     /** The Bot said or did something in this turn. Not read off the messages: others' arrive meanwhile. */
     let begun = false;
@@ -1656,6 +1677,8 @@ export function ChannelChat({
         missed = turnFailed(runErrorReason(event), event, onServer, true);
       },
       onRunFailed: ({ error }) => {
+        // A later run of the turn, gone before the server had begun it.
+        stranded = over && onServer;
         over = true;
         missed ??= turnFailed(stoppedReason(error), error, onServer, false);
       },
@@ -1682,24 +1705,37 @@ export function ChannelChat({
       setRunError(NOT_SENT);
     }
     // The stream closed with the run still going, and nothing said so: the server, or a proxy, hung up.
-    if (!over && turnFailure.current === null && !stoppedByPerson.current) {
+    if (!over) missed = turnFailed(CONNECTION_LOST, undefined, onServer, false);
+    /*
+     * `fail` below hears a connection go in the first run of a turn only, and only while this screen is open.
+     * A turn that breaks off later has broken off all the same, unless the person stopped it.
+     */
+    const unnoticed = missed as SendFailureError | null;
+    if (
+      unnoticed !== null &&
+      turnFailure.current === null &&
+      !stoppedByPerson.current
+    ) {
       awaitingReply.current = false;
-      missed = turnFailed(CONNECTION_LOST, undefined, onServer, false);
-      turnFailure.current = missed;
-      unheardError.current = CONNECTION_LOST;
-      setRunError(CONNECTION_LOST);
+      runErrored.current = true;
+      turnFailure.current = unnoticed;
+      unheardError.current = unnoticed.ended
+        ? null
+        : { text: unnoticed.message, stranded };
+      setRunError(unnoticed.message);
+      if (unnoticed.httpStatus === 401) void checkSession();
     }
-    if (!onScreen.current && !stoppedByPerson.current)
-      turnFailure.current ??= missed;
 
     const broke = turnFailure.current as SendFailureError | null;
     if (broke !== null) {
       // Nobody heard its end: it may be going on there. Before this turn stops counting as busy here, or
       // what waits behind it would go out at once and cut it off.
       if (!broke.ended && broke.outcome === "unknown") {
-        lostMessage.current = message.id;
+        awaited.current.set(message.id, sentAt);
         follow(followingRef.current ?? "lost");
       }
+      // Refused outright: the next turn must not hand it over while the person is told it never went.
+      if (broke.outcome === "unsent") takeOut([message.id]);
       /*
        * The words of a turn the server ended with an error go back to where they were sent from, as if
        * they had never left. When the Bot had begun on them, sending them again does the same work
@@ -1720,11 +1756,20 @@ export function ChannelChat({
       .join("\n\n");
   };
 
+  /**
+   * What became of the last message is not known yet. Nothing else is sent until it is: it may be in the
+   * middle of being done, and would be handed over a second time with the next one if it is not.
+   */
+  const isUnsure = () =>
+    followingRef.current === "lost" ||
+    followingRef.current === "asking" ||
+    isBeingAsked(channel.id);
   /** A turn of this conversation is going: here, or on the server after this screen lost sight of it. */
   const isBusy = () =>
     turnsRef.current > 0 ||
     agentRef.current.isRunning ||
-    followingRef.current !== null;
+    followingRef.current !== null ||
+    isUnsure();
 
   /**
    * Send a user turn through the channel, including activity reporting and history repair.
@@ -1748,11 +1793,14 @@ export function ChannelChat({
 
     // Voice and typed requests share this turn boundary, including gaps between frontend tools.
     if (isBusy()) {
-      throw new SendFailureError("这位员工还在忙。等它做完，或者先让它停下。", {
-        outcome: "unsent",
-        ended: true,
-      });
+      throw new SendFailureError(
+        isUnsure()
+          ? "还没弄清上一句话员工收到没有，这一句先没有发。"
+          : "这位员工还在忙。等它做完，或者先让它停下。",
+        { outcome: "unsent", ended: true, notNow: true },
+      );
     }
+    if (sent) turnBegins(channel.id, sent.id);
 
     turnsRef.current += 1;
     turnsInFlightForStage.current = turnsRef.current;
@@ -1829,7 +1877,9 @@ export function ChannelChat({
       );
       if (failure.httpStatus === 401) void checkSession();
       turnFailure.current = failure;
-      unheardError.current = failure.ended ? null : failure.message;
+      unheardError.current = failure.ended
+        ? null
+        : { text: failure.message, stranded: false };
       setRunError(failure.message);
     };
     const subscription = agent.subscribe?.({
@@ -2080,6 +2130,22 @@ export function ChannelChat({
 
   const sayRef = useRef(say);
   sayRef.current = say;
+  /*
+   * Words sent from outside the composer, until it is known what became of them: its own sends are counted
+   * in the conversation view. What is typed behind them waits, also while the server is only being asked.
+   */
+  const [keptInFlight, setKeptInFlight] = useState(0);
+  const sendKept = useCallback(
+    async (...args: Parameters<typeof sendUnsent>) => {
+      setKeptInFlight((count) => count + 1);
+      try {
+        return await sendUnsent(...args);
+      } finally {
+        setKeptInFlight((count) => count - 1);
+      }
+    },
+    [],
+  );
   /**
    * `say`, for words that came from somewhere other than the composer: kept until they are known to have
    * arrived, as the composer's are, and listed as not sent when they did not. What `say` came to is
@@ -2112,7 +2178,7 @@ export function ChannelChat({
       if (place === null) await send();
       else {
         const message = kept ?? newUnsent({ text, attachments });
-        await sendUnsent(place, [message], send, {
+        await sendKept(place, [message], send, {
           ...(back
             ? {
                 box: () =>
@@ -2124,7 +2190,7 @@ export function ChannelChat({
       }
       return came;
     },
-    [onSettled, place],
+    [onSettled, place, sendKept],
   );
   const stopEpoch = useRef(0);
 
@@ -2143,6 +2209,7 @@ export function ChannelChat({
       const started = stopEpoch.current;
       const answer = await askChannelAgent(request, signal, {
         busy: isBusy,
+        unsure: isUnsure,
         // Kept as typed words are: a connection that drops takes nothing the person asked for with it.
         // Refused, they go back to the one on the call; once it has hung up nobody would offer them again.
         send: (text) =>
@@ -2227,7 +2294,11 @@ export function ChannelChat({
   const [typedAfter, setTypedAfter] = useState<string | null>(null);
   const composerFill = useRef<ComposerFill>(null);
   const working =
-    agent.isRunning || turnsInFlight > 0 || carryingOn || following !== null;
+    agent.isRunning ||
+    turnsInFlight > 0 ||
+    keptInFlight > 0 ||
+    carryingOn ||
+    following !== null;
   /** What the server has said so far of the turn that was lost is drawn; before that there is nothing to draw. */
   const followed = following === "taken" || following === "asking";
   const lastMessageId = agent.messages.at(-1)?.id ?? "";
@@ -2538,7 +2609,7 @@ export function ChannelChat({
                   onAnswered={async (text) => {
                     if (place === null) return answerTo(text, question);
                     const kept = newUnsent({ text });
-                    await sendUnsent(
+                    await sendKept(
                       place,
                       [kept],
                       (sending) => answerTo(text, question, sending),
