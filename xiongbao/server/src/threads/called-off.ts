@@ -53,16 +53,15 @@ export const CALLED_OFF = {
 } as const;
 export type CalledOff = keyof typeof CALLED_OFF;
 
-/**
- * What is said of a turn that was to go on once its person had answered, and does not begin. An aborted run
- * and a deleted conversation do not say when, either.
- */
+/** {@link CALLED_OFF}, of a turn that was to go on. An aborted run and a deleted conversation do not say when. */
+export const offBeforeItsTurn = (why: CalledOff) =>
+  why === "run" || why === "gone"
+    ? CALLED_OFF[why].replace("就", "已经")
+    : CALLED_OFF[why];
+
+/** What is said of a turn that was to go on once its person had answered, and does not begin. */
 export const notGoneOn = (why: CalledOff) =>
-  `还没轮到接着做，${
-    why === "run" || why === "gone"
-      ? CALLED_OFF[why].replace("就", "已经")
-      : CALLED_OFF[why]
-  }，所以没有接着做。还要做的话，再发一条消息说一声就行。`;
+  `还没轮到接着做，${offBeforeItsTurn(why)}，所以没有接着做。还要做的话，再发一条消息说一声就行。`;
 
 /** A piece of work, as whoever is about to carry it on knows it. */
 export type Work = {

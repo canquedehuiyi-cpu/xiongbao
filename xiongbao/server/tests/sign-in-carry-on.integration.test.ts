@@ -22,6 +22,7 @@ import {
   automationTriggers,
   channelAgents,
   channels,
+  groupTaskRuns,
   heartbeatRuns,
   responsibilities,
   responsibilityRuns,
@@ -30,6 +31,9 @@ import {
   signInRequests,
   tasks,
   users,
+  wakerFlowRequests,
+  wakerFlows,
+  wakerGroups,
   workItems,
   xiongbaoAccountLinks,
 } from "../src/db/schema";
@@ -55,6 +59,7 @@ import {
 } from "../src/passwords/resume";
 import { createSignInService } from "../src/passwords/service";
 import { createPasswordStore } from "../src/passwords/store";
+import { GROUP_RUN_PREFIX } from "../src/pipeline/initiator";
 import { restoreTenant, suspendTenant } from "../src/platform/store";
 import { createResponsibilityStore } from "../src/responsibilities/store";
 import { createRoutineStore } from "../src/routines/store";
@@ -1149,6 +1154,93 @@ test("等的时候本人关掉了员工的心跳：那次醒来的活不再做�
   const here = server();
   const task = await answered(here, () => by);
   await beating(false);
+  // 登录处理完的时间只记到毫秒。
+  await Bun.sleep(2);
+  await task.answer();
+  await here.sweep();
+  expect(place.told).toHaveLength(1);
+});
+
+/** 一个自动任务跑了一次流程，`by`：流程里的一步。 */
+async function flowOfAutomation() {
+  const { id: automationId, firingId } = await automation({});
+  return asAlice(async () => {
+    const [group] = await database
+      .insert(wakerGroups)
+      .values({ name: `组-${randomUUID()}` } as typeof wakerGroups.$inferInsert)
+      .returning({ id: wakerGroups.id });
+    const [run] = await database
+      .insert(groupTaskRuns)
+      .values({
+        groupId: group?.id,
+        steps: [],
+      } as unknown as typeof groupTaskRuns.$inferInsert)
+      .returning({ id: groupTaskRuns.id });
+    const [flow] = await database
+      .insert(wakerFlows)
+      .values({
+        createdBy: alice.id,
+        ownerUserId: alice.id,
+        idea: "整理",
+        name: "整理",
+      } as typeof wakerFlows.$inferInsert)
+      .returning({ id: wakerFlows.id });
+    await database.insert(wakerFlowRequests).values({
+      requestId: firingId,
+      flowId: flow?.id,
+      kind: "run",
+      fingerprint: "seed",
+      runId: run?.id,
+    } as typeof wakerFlowRequests.$inferInsert);
+    return {
+      automationId,
+      runId: run?.id as string,
+      by: {
+        kind: "routine" as const,
+        id: `${GROUP_RUN_PREFIX}${run?.id}`,
+      },
+    };
+  });
+}
+
+test("等的时候本人停掉了跑流程的自动任务，或者中止了这次流程：流程的一步和转交给同事的都不再做，又打开也一样；处理登录以前就停了的照做", async () => {
+  const enabled = (automationId: string, on: boolean) =>
+    asAlice(() => createAutomationStore(database).setEnabled(automationId, on));
+  const switchedOff = failedFor(
+    "还没轮到，这个自动任务就停用或删除了。还要做的话，再发一条消息说一声就行。",
+  );
+  for (const handed of [false, true]) {
+    const waitingStep = async () => {
+      said = [];
+      place.told = [];
+      const flow = await flowOfAutomation();
+      const turn = await waiting(() =>
+        handed ? { kind: "handoff", id: "someone", origin: flow.by } : flow.by,
+      );
+      return { ...flow, ...turn };
+    };
+    for (const openedAgain of [false, true]) {
+      const { automationId, task, itsTurn } = await waitingStep();
+      await enabled(automationId, false);
+      if (openedAgain) await enabled(automationId, true);
+      await itsTurn();
+      expect([place.told, said]).toEqual([[], switchedOff]);
+      expect(await task.card()).toBe("failed");
+    }
+    const aborted = await waitingStep();
+    await asAlice(() =>
+      database
+        .update(groupTaskRuns)
+        .set({ status: "aborted" })
+        .where(eq(groupTaskRuns.id, aborted.runId)),
+    );
+    await aborted.itsTurn();
+    expect(place.told).toEqual([]);
+  }
+  const { automationId, by } = await flowOfAutomation();
+  const here = server();
+  const task = await answered(here, () => by);
+  await enabled(automationId, false);
   // 登录处理完的时间只记到毫秒。
   await Bun.sleep(2);
   await task.answer();
