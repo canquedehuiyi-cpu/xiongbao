@@ -53,6 +53,7 @@ import {
   verifications,
   workItems,
 } from "../src/db/schema";
+import { endAskedElsewhere } from "../src/devices/asked-elsewhere";
 import { restoreTenant, suspendTenant } from "../src/platform/store";
 import { createQuotaService } from "../src/quota/limits";
 import { createTurnRunner } from "../src/routines/run-turn";
@@ -632,34 +633,49 @@ test("恢复以后过了很久电脑才上线，记着停用过的那一笔已�
   expect(await statusOf(turn)).toBe("cancelled");
 }, 30_000);
 
-test("没人跟的卡：收掉，写不提账号的原因，退回没用掉的次数", async () => {
-  const { asker, turn, card, hirer } = await room({ followed: false });
-  expect((await card()).quotaUnits).toBe(1);
-  const used = async () =>
-    (
-      await asPlatform(() =>
-        database
-          .select({ value: sql<number>`${usageCounters.value}::int` })
-          .from(usageCounters)
-          .where(
-            and(
-              eq(usageCounters.tenantId, hirer.id),
-              eq(usageCounters.metric, "tasks"),
+test.each([
+  ["管理员停用", false],
+  ["只有熊宝账号的人，熊宝账号停用", true],
+])(
+  "%s，没人跟的卡：收掉，写不提账号的原因，退回没用掉的次数，群里只说一次",
+  async (_how, byAccount) => {
+    const { asker, turn, card, hirer, saidInGroup } = await room({
+      followed: false,
+    });
+    expect((await card()).quotaUnits).toBe(1);
+    const used = async () =>
+      (
+        await asPlatform(() =>
+          database
+            .select({ value: sql<number>`${usageCounters.value}::int` })
+            .from(usageCounters)
+            .where(
+              and(
+                eq(usageCounters.tenantId, hirer.id),
+                eq(usageCounters.metric, "tasks"),
+              ),
             ),
-          ),
-      )
-    )[0]?.value ?? 0;
-  const before = await used();
-  await disable(asker);
-  await letIn(asker);
-  const closed = await card(turn);
-  expect([closed.status, closed.lastError, closed.quotaUnits]).toEqual([
-    "failed",
-    NEUTRAL,
-    0,
-  ]);
-  expect(await used()).toBe(before - 1);
-}, 30_000);
+        )
+      )[0]?.value ?? 0;
+    const before = await used();
+    await disable(asker);
+    // 熊宝账号停用的人整个停着，停下他的活时也会来收请同事做的（`index.ts` 的 `stopAccountWork`）。
+    if (byAccount)
+      expect(
+        await endAskedElsewhere(database, asker.id, { keepOwn: true }),
+      ).toEqual([]);
+    await letIn(asker);
+    const closed = await card(turn);
+    expect([closed.status, closed.lastError, closed.quotaUnits]).toEqual([
+      "failed",
+      NEUTRAL,
+      0,
+    ]);
+    expect(await used()).toBe(before - 1);
+    expect(await saidInGroup()).toEqual([VOIDED_IN_GROUP]);
+  },
+  30_000,
+);
 
 test("正在电脑上做着，派活的同事停用：停下它，群里说一句，做了一半的不当成答复，卡不自动催", async () => {
   const { asker, begins, cancelled, runningHere, card, saidInGroup, hirer } =

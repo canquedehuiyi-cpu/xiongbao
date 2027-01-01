@@ -8,6 +8,7 @@ import { and, eq, inArray, isNull, ne, sql } from "drizzle-orm";
 import { CUT_MARKS, cutMark, promptMarked } from "../agents/acp/turns";
 import type { Database } from "../db/client";
 import { acpTurns, groupBotThreads, workItems } from "../db/schema";
+import { isAccessRevoked } from "../tenant/access";
 import { asPlatform } from "../tenant/context";
 import { deviceLock } from "./queue";
 
@@ -32,6 +33,9 @@ const askedInGroups = (handle: Pick<Database, "select">, userId: string) =>
 /**
  * 在平台帧的一笔事务里调。`keepOwn`：凭他原来的登录请的照做，看不出的不做；群里问的从来不记是凭哪种登录，都算看不出
  * （和他自己排着队的群聊一样，`stopQueuedTurns`）。重复调用没有副作用。
+ *
+ * 整个人停着时，排着的外部员工那一轮不在这里收（和 `agents/acp/account-cut.ts` 一样）：停着时不会开始，恢复那一刻或者轮到它时
+ * 作废，群里说一次，招聘人没用掉的次数也在那里退（`tenant/void-asked.ts`）。在这里先收了，那边就不再退。
  */
 export async function takeBackAskedElsewhere(
   transaction: Handle,
@@ -76,6 +80,7 @@ export async function takeBackAskedElsewhere(
           ),
         ),
       );
+  if (await isAccessRevoked(transaction, userId)) return;
   await transaction
     .update(acpTurns)
     .set({
