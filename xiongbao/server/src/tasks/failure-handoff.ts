@@ -46,6 +46,13 @@ export type FailureHandoff = {
 
 /** 固定的最后一句。 */
 const NEXT_STEP = "先看上面的进度和文件，从断点接着做，别从头再来";
+const LEAD = "【失败交接】上一轮没做完就停了，下面是它停下时的样子。";
+/** `text` 开头的那段交接（{@link renderFailureHandoff}），后面拼着本人的话；没有就是 null。 */
+export function failureHandoffIn(text: string): string | null {
+  const end = `\n下一步：${NEXT_STEP}\n\n`;
+  const at = text.startsWith(LEAD) ? text.indexOf(end) : -1;
+  return at < 0 ? null : text.slice(0, at + end.length);
+}
 /** 一句参数摘要最多多少字。 */
 const SUMMARY_CHARS = 100;
 /** 「出错了：」后面的错误首句最多多少字。 */
@@ -210,7 +217,7 @@ export function failureHandoffOf(input: {
 export function renderFailureHandoff(handoff: FailureHandoff): string {
   const tail = `下一步：${NEXT_STEP}`;
   const lines = [
-    "【失败交接】上一轮没做完就停了，下面是它停下时的样子。",
+    LEAD,
     `停在哪：${handoff.stoppedAt}`,
     `做到哪：${handoff.progress ?? "（卡上没有进度记录）"}`,
     ...(handoff.steps.length

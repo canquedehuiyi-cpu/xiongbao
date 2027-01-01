@@ -62,6 +62,7 @@ import {
   clearPersonChat,
   suppressRunnerCard,
 } from "../threads/unattended-card";
+import { sinceTheStop } from "./since-the-stop";
 
 export type { DrawnComponent, IntelligenceLike, RunnerLike, TurnRunner };
 export { frameFiring };
@@ -184,6 +185,7 @@ export function createTurnRunner(
     // 交付以后才被停下的也一样。
     handedIn: acceptedDelivery,
     answered: serverTurnAnswered,
+    sinceTheStop,
     scope: serverTurnScope,
     observeTurn: serverTurnObserved,
     timedByItself: isTimedByItself,

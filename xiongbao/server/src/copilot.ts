@@ -246,6 +246,7 @@ import { isProjectWikiInitiator } from "./project-wiki/turn-scope";
 import { type ProjectForPrompt, projectGuidance } from "./projects/context";
 import { withQuotaRunErrors } from "./quota/limits";
 import { corsOrigin } from "./request-trust";
+import { toldSinceTheStop } from "./routines/since-the-stop";
 import { acceptedDelivery, deliverEndsTurnOn } from "./tasks/delivery-end";
 import { deliveryProtocolGuidance } from "./tasks/delivery-tools";
 import { noteAttachedFastPath } from "./tasks/fastpath-gate";
@@ -3701,6 +3702,8 @@ function remoteAgentWithStandingRole(
              * closing it.
              */
             ...promptSection("routine_checklist", routineChecklistOf(messages)),
+            // 停下以后对话里又做过的（`sinceTheStop`）：在别处运行的员工大多不读 `context`，在这里说。
+            ...promptSection("since_the_stop", toldSinceTheStop(input.context)),
             ...promptSection(
               "model_and_date",
               [

@@ -499,6 +499,57 @@ function withStoredSteps(
   return results.length ? [...whole, ...results] : whole;
 }
 
+/** `context` 里 {@link SinceTheStop} 那一段的名字。后面跟着从哪一步停下算起（工具调用 id）。 */
+const SINCE_THE_STOP =
+  "Said and done in this conversation since the step that waited";
+
+export const isSinceTheStop = ({ description }: { description: string }) =>
+  description.startsWith(SINCE_THE_STOP);
+
+/**
+ * 从哪一步停下算起。接着说的那一轮又停下来等本人，快照里带着上一次说的那一段：从那一段算起的地方重新算，原来那一段换掉。
+ * 接着往后添的话，前一段说「还在等」的一步后来做完了，两段就对不上。
+ */
+function firstStop({
+  context,
+  toolCallId,
+}: {
+  context: RunAgentInput["context"];
+  toolCallId: string;
+}): string {
+  const told = context.find(isSinceTheStop)?.description;
+  return told?.slice(SINCE_THE_STOP.length + 2, -1) || toolCallId;
+}
+
+/**
+ * 停在 `toolCallId` 以后又存进这段对话的：本人接着说的话、员工另一轮做过的事。这一轮手上的 `messages` 里有的不算，那几步
+ * 自己的结果也不算，它们由 `withStoredSteps` 带进来。存着的对话里找不到停在哪里，就从两边都有的最后一条算起。
+ */
+function storedSince(
+  { messages, toolCallId }: { messages: Message[]; toolCallId: string },
+  stored: readonly Message[],
+): Message[] {
+  const callsOf = (message: Message): string[] =>
+    message.role === "assistant"
+      ? (message.toolCalls ?? []).map(({ id }) => id)
+      : [];
+  const ids = new Set(messages.map(({ id }) => id));
+  const calls = new Set([toolCallId, ...messages.flatMap(callsOf)]);
+  const asked = stored.findLastIndex((message) =>
+    callsOf(message).includes(toolCallId),
+  );
+  const stop =
+    asked === -1 ? stored.findLastIndex(({ id }) => ids.has(id)) : asked;
+  if (stop === -1) return [];
+  return stored
+    .slice(stop + 1)
+    .filter(
+      (message) =>
+        !ids.has(message.id) &&
+        !(message.role === "tool" && calls.has(message.toolCallId)),
+    );
+}
+
 /** `messages`，每一步的结果都在它的位置上；没有结果的，问 `ask`（`withAnswersInPlace`）。问不到就叫员工别重复，这一轮照跑。 */
 async function withStepAnswers(
   messages: Message[],
@@ -557,6 +608,23 @@ function notRunBeside(
     }));
 }
 
+/**
+ * 停下以后这段对话里又说过、做过的（`since`），写成给员工看的一段话。没有什么可说的，就不说。
+ *
+ * 接着说的那一轮读的是停下时的那一份。等本人批准的时候，对话没有停：本人可能先让员工把别的做了，同一条消息里另一步批准
+ * 以后也可能接着做完了剩下的。不说这些，员工会把做过的再做一遍，也不知道本人后来改了主意。
+ *
+ * 放在 `context` 里，不放进消息：员工这边有好几处按「本人最后一句话以后」算这一轮（交付、计划、步数），那条线不能动；
+ * 它也不是谁说的话，不存进对话。又停下来等批准，再接着说时从头一次停下的地方重新写（`firstStop`）。
+ */
+export type SinceTheStop = (told: {
+  since: Message[];
+  /** 存着的整段对话，`since` 是它的后一截。 */
+  stored: readonly Message[];
+  /** 这一轮停在哪一步：工具名。 */
+  stoppedAt: string;
+}) => string | undefined;
+
 /** The run's input: this run's id, the conversation, the tools it is offered, and any resume. */
 /**
  * The `forwardedProps` key a headless turn names the skill the person picked under. The server's
@@ -572,10 +640,20 @@ export function turnInput(input: {
   state: unknown;
   tools: readonly HeadlessTool[];
   continuation?: Parameters<TurnRunner>[0]["continuation"];
+  /** What is said of the conversation since the turn stopped, instead of what was said before. See {@link SinceTheStop}. */
+  since?: RunAgentInput["context"][number];
   skill?: string;
 }): RunAgentInput {
-  const { threadId, runId, messages, state, tools, continuation, skill } =
-    input;
+  const {
+    threadId,
+    runId,
+    messages,
+    state,
+    tools,
+    continuation,
+    since,
+    skill,
+  } = input;
   const carried = continuation?.snapshot.forwardedProps;
   return {
     threadId,
@@ -583,7 +661,14 @@ export function turnInput(input: {
     messages,
     state,
     tools: tools.filter((tool) => !tool.hidden).map((tool) => tool.definition),
-    context: continuation?.snapshot.context ?? [],
+    context: since
+      ? [
+          ...(continuation?.snapshot.context ?? []).filter(
+            (entry) => !isSinceTheStop(entry),
+          ),
+          since,
+        ]
+      : (continuation?.snapshot.context ?? []),
     // An approval's resume carries what the run it continues was sent, the picked skill with it.
     forwardedProps: skill
       ? {
@@ -978,6 +1063,8 @@ export function createTurnRunner(options: {
    * is always {@link EmptyTurnError}.
    */
   handedIn?: (toolName: string, result: string) => boolean;
+  /** Absent, a carried-on turn is told nothing of what happened since it stopped. */
+  sinceTheStop?: SinceTheStop;
   /**
    * Looks at the whole stream of a turn that runs tools between the model's steps. The model's steps
    * are separate runs of the agent and the tools run between them, outside any one step's stream, so
@@ -995,6 +1082,7 @@ export function createTurnRunner(options: {
     admission,
     buildAgentFor,
     toolsForTurn,
+    sinceTheStop,
     components,
     turnTimeoutMs: lightTurnTimeoutMs = TURN_LIMITS.turnTimeoutMs,
     maxToolSegments: lightMaxToolSegments = TURN_LIMITS.toolSegments,
@@ -1105,12 +1193,33 @@ export function createTurnRunner(options: {
      * 批准了、做成了，结果却没进对话的，照真的说；还没做完的，叫员工别重复。正接着的这一步自己带着结果。
      */
     const stored = history.messages.map(toAgentMessage);
+    const stepAnswers = (calls: readonly string[]) =>
+      intelligence.stepAnswers?.({ threadId, userId: ownerUserId, calls });
+    const known = continuation
+      ? withStoredSteps(continuation.snapshot, stored)
+      : stored;
     const recalled = await withStepAnswers(
-      continuation ? withStoredSteps(continuation.snapshot, stored) : stored,
+      known,
       continuation?.snapshot.toolCallId,
-      (calls) =>
-        intelligence.stepAnswers?.({ threadId, userId: ownerUserId, calls }),
+      stepAnswers,
     );
+    const stop = continuation && firstStop(continuation.snapshot);
+    const later =
+      stop && sinceTheStop
+        ? storedSince({ messages: known, toolCallId: stop }, stored)
+        : [];
+    const told =
+      continuation && later.length > 0
+        ? sinceTheStop?.({
+            since: await withStepAnswers(later, undefined, stepAnswers),
+            stored,
+            stoppedAt: continuation.snapshot.toolName,
+          })
+        : undefined;
+    const since = told && {
+      description: `${SINCE_THE_STOP} (${stop})`,
+      value: told,
+    };
     const seeded = continuation ? [] : sanitizeSeededHistory(recalled);
     /*
      * This turn's own message — and the ONLY message that is framed. See {@link frameFiring} for the
@@ -1235,6 +1344,7 @@ export function createTurnRunner(options: {
       state: agent.state,
       tools: headlessTools,
       ...(continuation ? { continuation } : {}),
+      ...(since ? { since } : {}),
       ...(skill ? { skill } : {}),
     });
 

@@ -257,6 +257,7 @@ tests/bundled-approval-context.test.ts
 tests/bunfig-preload.test.ts
 tests/capability-activity-events.test.ts
 tests/card-autonomy.test.ts
+tests/carry-on-sees-since.integration.test.ts
 tests/catalogue-bot-grants.integration.test.ts
 tests/channel-activity-input.test.ts
 tests/channel-activity.integration.test.ts
@@ -934,6 +935,7 @@ tests/shared-use.test.ts
 tests/shipped-bot-instructions.test.ts
 tests/sign-in-carry-on.integration.test.ts
 tests/sign-up-closed.integration.test.ts
+tests/since-the-stop.test.ts
 tests/single-user-identity-store.integration.test.ts
 tests/single-user-identity.integration.test.ts
 tests/single-user.test.ts
