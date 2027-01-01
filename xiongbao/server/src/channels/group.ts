@@ -3185,15 +3185,17 @@ export function createGroupConversations(deps: {
      * One fixed line of this server's, in a Bot's voice, in the group whose thread this is: why work
      * asked there stopped. False for a thread that is not that Bot's in a group, or a group nobody is in.
      * Said as the one who asked; they may have left since, or the Bot's hirer whose frame this is, which
-     * then sees nothing of the group: as another of its people.
+     * then sees nothing of the group: as another of its people. Not a round that somebody who has left it
+     * started on their own card (`ownRoundOf`): nobody in the group asked for that.
      */
     async sayFixed(input: {
       threadId: string;
       agentId: string;
       id: string;
       text: string;
+      ownRoundOf?: string;
     }): Promise<boolean> {
-      const { id, ...line } = input;
+      const { id, ownRoundOf, ...line } = input;
       const found = await asPlatform(async () => {
         const thread = await deps.store.threadRow(input.threadId);
         return (
@@ -3205,6 +3207,8 @@ export function createGroupConversations(deps: {
       });
       if (!found || found.thread.agentId !== input.agentId) return false;
       const { thread, people } = found;
+      if (ownRoundOf && !people.some(({ userId }) => userId === ownRoundOf))
+        return false;
       const member = (
         people.find(({ userId }) => userId === thread.ownerUserId) ?? people[0]
       )?.userId;

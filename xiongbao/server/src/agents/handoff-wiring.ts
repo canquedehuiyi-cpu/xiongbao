@@ -96,6 +96,7 @@ type Line = {
   threadId: string;
   id: string;
   text: string;
+  ownRoundOf?: string;
 };
 
 /**
@@ -147,8 +148,15 @@ const HANDED_OVER = /^(?:之前排队|转交出去)的这件活/;
 export const sayWhereTurnWasAsked =
   (database: Database, say: (line: Line) => Promise<boolean>) =>
   async (turn: DroppedTurn): Promise<boolean> => {
-    const { tenantId, agentId, threadId, turnId, runRef, text } = turn;
-    const line = { tenantId, agentId, id: `acp-dropped-${turnId}`, text };
+    const { tenantId, agentId, threadId, turnId, runRef, text, ownRoundOf } =
+      turn;
+    const line = {
+      tenantId,
+      agentId,
+      id: `acp-dropped-${turnId}`,
+      text,
+      ...(ownRoundOf ? { ownRoundOf } : {}),
+    };
     const asked =
       runRef &&
       (await runAsTenant(tenantId, async () => {

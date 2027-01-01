@@ -475,24 +475,15 @@ test("what colleagues had waiting for it is given up, and said where each was as
   await tellDropped(teammate.id);
   expect(await dropTurnsOfOthers(database)).not.toContain(teammate.id);
 
-  const lastIn = (threadId: string) =>
-    runAsTenant(teammate.id, async () => {
-      const [row] = await database
-        .select({ messages: threads.messagesSnapshot })
-        .from(threads)
-        .where(eq(threads.id, threadId));
-      const messages = row?.messages as { content?: unknown }[];
-      return messages.at(-1)?.content;
-    });
   const named = TURN_OF_ANOTHERS_EMPLOYEE.replace(
     "之前排队的这件活",
     "交给小码的这件活",
   );
-  expect(await lastIn(direct)).toBe(TURN_OF_ANOTHERS_EMPLOYEE);
-  expect(await lastIn(mentioned)).toBe(named);
-  expect(await lastIn(handedOver)).toBe(TURN_OF_ANOTHERS_EMPLOYEE);
-  expect(await lastIn(askedIn)).toBe(named);
-  expect(await lastIn(scratch)).toBe("把发票导出做完");
+  expect(await lastIn(teammate, direct)).toBe(TURN_OF_ANOTHERS_EMPLOYEE);
+  expect(await lastIn(teammate, mentioned)).toBe(named);
+  expect(await lastIn(teammate, handedOver)).toBe(TURN_OF_ANOTHERS_EMPLOYEE);
+  expect(await lastIn(teammate, askedIn)).toBe(named);
+  expect(await lastIn(teammate, scratch)).toBe("把发票导出做完");
 
   const cards = await runAsTenant(teammate.id, () =>
     database
@@ -687,6 +678,16 @@ const inGroup = async (owner: AgentActor, channelId: string) => {
   return { said: messages.map(({ text }) => text), cards: cards.flat() };
 };
 /** Somebody writes to an employee there, and everyone who is asked has answered. */
+/** The last that was said in a conversation of theirs. */
+const lastIn = (who: AgentActor, threadId: string) =>
+  runAsTenant(who.id, async () => {
+    const [row] = await database
+      .select({ messages: threads.messagesSnapshot })
+      .from(threads)
+      .where(eq(threads.id, threadId));
+    const messages = row?.messages as { content?: unknown }[];
+    return messages.at(-1)?.content;
+  });
 const writes = async (
   who: AgentActor,
   channelId: string,
@@ -809,6 +810,12 @@ const serverStarts = async () => {
   await atStart();
   for (const id of await dropTurnsOfOthers(database)) await tellDropped(id);
 };
+const computerRemoved = async (hirer: AgentActor) => {
+  await runAsTenant(hirer.id, () =>
+    dropAcpTurnsOf(database, { tenantId: hirer.id, deviceId: "laptop" }),
+  );
+  await tellDropped(hirer.id);
+};
 /** Its hirer presses 再催 on the card; the computer is off. */
 const nudged = async (hirer: AgentActor, agentId: string) => {
   const [card] = await runAsTenant(hirer.id, () =>
@@ -896,7 +903,7 @@ for (const first of ["running", "done"] as const)
     expect((await here.said()).at(-1)).toBe(TURN_WITHOUT_ITS_HIRER);
   });
 
-test("its hirer has left the group and nudges their own card: that round is theirs, and stays", async () => {
+test("its hirer has left the group and nudges their own card: that round is theirs, and stays; given up later, only they are told", async () => {
   const here = await brought();
   await here.asks("@小码 修构建");
   const turn = await here.begins();
@@ -908,6 +915,11 @@ test("its hirer has left the group and nudges their own card: that round is thei
   await serverStarts();
   expect(await here.statuses()).toEqual(["done", "queued"]);
   expect(await here.cards()).toMatchObject([{ status: "running", why: null }]);
+  await computerRemoved(here.hirer);
+  expect(await here.statuses()).toEqual(["done", "cancelled"]);
+  expect(await lastIn(here.hirer, turn.threadId)).toBe(
+    TURN_OF_REMOVED_COMPUTER,
+  );
   expect(await here.said()).toEqual(before);
 });
 
@@ -919,17 +931,18 @@ test("the same where the work never began: what was asked in the group is given 
   await serverStarts();
   expect(await here.statuses()).toEqual(["cancelled", "queued"]);
   expect((await here.cards()).map(({ status }) => status)).toEqual(["running"]);
-  expect((await here.said()).at(-1)).toBe(TURN_WITHOUT_ITS_HIRER);
+  const said = await here.said();
+  expect(said.at(-1)).toBe(TURN_WITHOUT_ITS_HIRER);
+  await computerRemoved(here.hirer);
+  expect(await here.statuses()).toEqual(["cancelled", "cancelled"]);
+  expect(await here.said()).toEqual(said);
 });
 
 test("its hirer has left the group, and removes the computer: the group is told that it is given up", async () => {
   const here = await brought();
   await here.asks("@小码 修构建");
   await here.hirerLeaves();
-  await runAsTenant(here.hirer.id, () =>
-    dropAcpTurnsOf(database, { tenantId: here.hirer.id, deviceId: "laptop" }),
-  );
-  await tellDropped(here.hirer.id);
+  await computerRemoved(here.hirer);
   expect((await here.said()).at(-1)).toBe(
     forEveryone(TURN_OF_REMOVED_COMPUTER),
   );

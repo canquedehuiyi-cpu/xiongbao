@@ -191,6 +191,8 @@ export type DroppedTurn = {
   runRef?: string;
   /** 在对话里说的那一句。 */
   text: string;
+  /** 他自己在卡上催的、系统替他催的那一轮，不是谁在对话里问的。 */
+  ownRoundOf?: string;
 };
 
 /** `createDroppedTurnNotices` 的 `giveUpCard`。已经换人接手的卡不动，已经接下、做过一些的也不动。 */
@@ -322,7 +324,24 @@ export function createDroppedTurnNotices(deps: {
         : computerRemoved
           ? TURN_OF_REMOVED_COMPUTER
           : DROPPED_TURN;
-      const turn = { ...row, tenantId: askedBy, runRef, text };
+      // 对话里的一轮；群里问的不是（`dropTurnsOfOthers`）。
+      const own =
+        runRef && !notTheirs
+          ? await runAsTenant(tenantId, () =>
+              database
+                .select({ id: threadRuns.id })
+                .from(threadRuns)
+                .where(eq(threadRuns.id, runRef))
+                .limit(1),
+            )
+          : [];
+      const turn = {
+        ...row,
+        tenantId: askedBy,
+        runRef,
+        text,
+        ...(own.length > 0 ? { ownRoundOf: tenantId } : {}),
+      };
       try {
         // 群里问的，卡在问的人那里，招它的人当时在群里的就在他那里。
         const over = notTheirs && !(await stillAtIt(row));
