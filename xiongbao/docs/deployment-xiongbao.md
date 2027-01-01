@@ -109,6 +109,54 @@ XIONGBAO_SELF_HOST_BANNER=false
 支持 SSE 长连接和设备 WebSocket。模型接入、用户注册、配额与跨租户隔离需要独立验收。
 不用公开端口 4100，也不要把 Docker socket 挂给交付容器。
 
+Nginx 可以这样写：
+
+```nginx
+map $http_upgrade $connection_upgrade {
+    default upgrade;
+    ''      close;
+}
+server {
+    listen 443 ssl;
+    server_name employees.example.com;
+    ssl_certificate     /etc/ssl/employees.example.com/fullchain.pem;
+    ssl_certificate_key /etc/ssl/employees.example.com/privkey.pem;
+    location / {
+        proxy_pass http://127.0.0.1:3772;
+        proxy_set_header Host $host;
+        # 把访问者自己写的来源地址换成 Nginx 看到的真实地址，这一行不能少
+        proxy_set_header X-Forwarded-For $remote_addr;
+        # 设备连接（WebSocket）和逐字显示的回答（SSE）
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection $connection_upgrade;
+        proxy_buffering off;
+        proxy_read_timeout 1h;
+        # 上传的图片和录音，Nginx 默认只放行 1m
+        client_max_body_size 32m;
+    }
+}
+```
+
+**登录限制与反向代理。** 防止别人一个接一个地试密码，靠两道限制：
+
+- 按账号：同一个邮箱连续输错 10 次，要等一会儿才能再试（从第一次输错算起 15 分钟），登录页会写明还要等多久。不管对方从哪里来、换多少个地址都一样。
+  已经登录的设备不受影响，本人以前登录过的浏览器也有自己单独的 10 次，所以别人乱试不会把他锁在门外。这一道不用设置。
+- 按来源地址：同一个地址 10 秒内只能登录 3 次。隔着反向代理，服务器看到的都是代理的地址，分不清谁是谁，
+  这时全公司合用 10 秒 30 次，审计里也只有代理的地址。
+
+想让每个人各算各的、审计里看到真实地址，分两步，顺序不能反：
+
+1. 先确认 Nginx 里有上面那行 `proxy_set_header X-Forwarded-For $remote_addr;`。只写 `Host` 是不够的，那样访问者自己编的地址会原样传进来。
+2. 再在 `.env.delivery` 里写 `TRUSTED_PROXIES=代理的地址`，重启。地址以服务器看到的为准：Nginx 装在主机上、熊宝在容器里时，
+   它是容器网络的网关地址（常见的是 `172.18.0.1`），不是 `127.0.0.1`。有人打开登录页后，容器日志里会出现一行 `client-address-unknown`，
+   其中 `connection` 就是这个地址。写错了格式，服务器会拒绝启动并说明。
+
+没做第 1 步就做第 2 步，来源地址又能随便编，按来源地址的那道限制就没用了，只剩按账号的一道。`TRUSTED_PROXIES` 只写代理自己的地址，不要写员工所在的网段。
+重建容器网络后网关地址可能会变，变了就会退回全公司合用，日志里会再出现那一行。前面还有 CDN 或负载均衡的写法见[配置参考](configuration.md#guessing-passwords-and-the-address-a-request-came-from)。
+
+登录失败会写进审计：谁的邮箱、从哪个地址、什么时候，不含密码。同一段等待只记一条；每小时最多记 200 条，再多只写一条说明后面的没有逐条列出。
+
 ### 3.1 内容源端口：让浏览器直接打开员工做的网页
 
 员工在工作区里做出的静态网页目录（有 `index.html` 的文件夹），可以在对话里点「打开」直接在浏览器里看。
@@ -125,7 +173,7 @@ XIONGBAO_SELF_HOST_BANNER=false
 3. **京东云（或任何云）安全组必须多放行 3773/TCP**（入方向，来源按你的访问范围；同时检查主机自己的防火墙）。
    不放行，「打开」给出的链接浏览器连不上，表现是一直转圈。
 4. 链接的形态是 `<协议>://<你打开应用时用的主机名>:3773/__open/<令牌>`：主机名取自你发起「打开」的那个请求，
-   协议取该请求自己的协议。**服务器不读 `X-Forwarded-Proto` 等转发头**，所以应用放在 HTTPS 反代后面时，服务器看到的是
+   协议取该请求自己的协议。**服务器不读 `X-Forwarded-Proto`**，所以应用放在 HTTPS 反代后面时，服务器看到的是
    HTTP，链接会写成 `http://…:3773`。点链接在新标签页里打开不受影响；但 3773 若要给 HTTPS 页面里嵌着用，浏览器会拦混合内容，
    这种情况请用方式二，或在 3773 前面再放一个带证书的反代。若在 3773 前另加 TLS 反代，要用
    `proxy_set_header Host $http_host;`（保留端口，而不是 `$host`），否则写请求与 WebSocket 的来源检查会因主机对不上而被误拒。
@@ -160,6 +208,7 @@ server {
     location / {
         proxy_pass http://127.0.0.1:3772;
         proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $remote_addr;
     }
 }
 ```

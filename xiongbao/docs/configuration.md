@@ -501,6 +501,7 @@ policies apply. See [OpenAI WebRTC](https://developers.openai.com/api/docs/guide
 | `BETTER_AUTH_SECRET`         | At least 32 characters. Required with any provider.                                    |
 | `BETTER_AUTH_URL`            | Public API server base URL, where OAuth callbacks return. Required with any provider.  |
 | `TRUSTED_ORIGINS`            | Comma-separated app origins accepted by the API, plus every host in a registered OIDC provider's discovery document. |
+| `TRUSTED_PROXIES`            | The reverse proxies in front of this server, as comma-separated addresses or ranges (`172.18.0.1`, `10.42.0.0/16`). Only their `X-Forwarded-For` is read. Empty by default: nobody's is. An entry that is not an address is refused at start-up. See [Guessing passwords](#guessing-passwords-and-the-address-a-request-came-from). |
 | `INITIAL_ADMIN_EMAILS`       | Comma-separated administrators. **Required** with any provider.                        |
 | `XIONGBAO_PUBLIC_URL`         | Public address of this API. Defaults to `BETTER_AUTH_URL`.                              |
 | `XIONGBAO_APP_URL`            | Where the browser app is served. Defaults to the first `TRUSTED_ORIGINS` entry.          |
@@ -635,6 +636,44 @@ A deployment with password sign-in only has nobody to send the first invitation,
 administrator comes from the shell: `bun scripts/grant-admin.ts <email>` in the server prints a link
 that registers that address as an administrator within one day. Where people sign in with a 熊宝
 account, give the account's number instead of an address.
+
+#### Guessing passwords, and the address a request came from
+
+Two limits hold back somebody who tries one password after another.
+
+**By account.** After ten wrong passwords in a row for one e-mail address, wherever they came from,
+that address cannot be signed in to for the rest of the fifteen minutes that began with the first of
+them, and the page says how long is left. An address nobody has is answered the same. It is counted in PostgreSQL,
+so every replica shares it and a restart does not clear it. Somebody else can use the ten up, so it is
+kept from locking the person out: whoever is signed in stays signed in, and a browser that address was signed in
+with during the last 180 days has ten tries of its own. Only a browser they have never used here has to wait.
+
+**By address.** Ten seconds allow three sign-ins or sign-ups from one address, and a hundred of any other
+request under `/api/auth`. Each process counts its own. Which address that is depends on
+what stands in front of the server:
+
+| In front of the server | `TRUSTED_PROXIES` empty | With the proxy named in `TRUSTED_PROXIES` |
+| --- | --- | --- |
+| Nothing | Each address has its own count. An address on a private network may be a proxy nobody named, so its count is ten times as large. | |
+| A proxy that overwrites `X-Forwarded-For` with the address it sees, or adds that to the end | Everybody shares the proxy's count, which is ten times as large: thirty sign-ins in ten seconds. | Each person has their own count, and the audit trail has their address. |
+| A proxy that leaves `X-Forwarded-For` as it came | The same, and a made-up header changes nothing. | **Do not.** The caller chooses the address, so this limit and the address in the audit trail are worth nothing. Only the limit by account holds. |
+
+So nothing has to be set for guessing to be stopped. Set `TRUSTED_PROXIES` to tell people apart, and check
+first that the proxy writes the header. In nginx that is
+`proxy_set_header X-Forwarded-For $remote_addr;`. Passing on `Host` alone does not do it.
+
+- Name the address the proxy connects **from**, as this server sees it. For nginx on the host and the
+  server in a container that is the container network's gateway, not `127.0.0.1`. The server prints it
+  once in a `client-address-unknown` line when such a request first arrives.
+- With more than one proxy, such as a CDN before nginx, each one adds to the header
+  (`$proxy_add_x_forwarded_for`) and every one of them is named. The header is read from its end, and the
+  first address that is not named is the person's.
+- Name the proxies and nothing wider. An address inside a named range is never taken for a person's, and
+  anybody who can connect from inside it can say they are somebody else.
+
+A refused sign-in is in the audit trail as `session.refused`, with the address typed, where it came from and
+when, and never the password. A wait is one row, however many tries are made during it. Each process
+writes at most 200 such rows an hour, and then one more saying that the rest are not listed.
 
 **`XIONGBAO_ORGANIZATION_AUTH_URL` names an authority, not a provider.** It must be an HTTPS XiongBao Work
 origin, or HTTP on loopback, and a bare origin: a username, password, query, fragment or any path

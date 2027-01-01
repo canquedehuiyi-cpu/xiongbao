@@ -97,6 +97,13 @@ import {
   scimStatus,
   withDirectoryChanges,
 } from "./scim";
+import {
+  addressOf,
+  addressRule,
+  createSignInTries,
+  SIGN_IN_WAIT_CODE,
+  signInWaitMessage,
+} from "./sign-in-limits";
 import { signInPage } from "./sign-in-page";
 import { SIGN_UP_CLOSED_CODE, SIGN_UP_CLOSED_MESSAGE } from "./sign-up-closed";
 import { createSignUpGate, type SignUpArrival } from "./sign-up-gate";
@@ -123,6 +130,15 @@ const FORMER_LINK_REFUSAL = {
  */
 /** How long one uninvited account stays quiet in the audit after a row about it, where a program may keep asking. */
 const REFUSAL_AGAIN_MS = 3_600_000;
+/**
+ * Rows an hour that whoever finds the sign-in page can add to the trail by typing into it. Nobody can
+ * delete a row, so a flood must not fill the trail; past this, one row says the rest are not listed.
+ */
+const TYPED_ROWS = 200;
+const TYPED_ROWS_MS = 3_600_000;
+/** The cookie that gives a browser somebody signed in with before tries of its own (`sign-in-limits.ts`). */
+const KNOWN_BROWSER = "known_browser";
+const KNOWN_BROWSER_SECONDS = 180 * 24 * 3600;
 const NATIVE_APP_ORIGINS = ["xiongbao://", LEGACY_NATIVE_APP_SCHEME];
 
 export const SSO_REQUIRED_MESSAGE =
@@ -206,6 +222,27 @@ function passwordArrival(body: unknown): SignUpArrival {
     invitationCode:
       typeof invitation === "string" && invitation ? invitation : undefined,
   };
+}
+
+/** The address in a password request, as typed. */
+function typedEmail(body: unknown): string | undefined {
+  const { email } = (body ?? {}) as { email?: unknown };
+  return typeof email === "string" ? email : undefined;
+}
+
+/** What this browser was left with by the last sign-in here, when this server wrote it. */
+async function knownBrowser(context: {
+  context: {
+    createAuthCookie: (name: string) => { name: string };
+    secret: string;
+  };
+  getSignedCookie: (
+    name: string,
+    secret: string,
+  ) => Promise<string | false | null>;
+}): Promise<string | null> {
+  const { name } = context.context.createAuthCookie(KNOWN_BROWSER);
+  return (await context.getSignedCookie(name, context.context.secret)) || null;
 }
 
 export async function stampSignIn(
@@ -694,25 +731,51 @@ export function createAuth(
     return false;
   };
 
-  /** The one refusal for a sign-up nobody let in, said the same whether or not the address has an account. */
-  const recordSignUpRefusal = async (arrival: SignUpArrival) => {
-    if (refusedLately(arrival)) return;
+  let typed = { rows: 0, until: 0 };
+  /** A refusal of something anybody can type: {@link TYPED_ROWS} an hour, and a word when that is used up. */
+  const recordTyped = async (
+    email: string | undefined,
+    refusal: Record<string, unknown>,
+  ) => {
+    const now = Date.now();
+    if (now >= typed.until) typed = { rows: 0, until: now + TYPED_ROWS_MS };
+    typed.rows += 1;
+    if (typed.rows > TYPED_ROWS) return;
+    const { until } = typed;
+    const last = typed.rows === TYPED_ROWS;
     await record(auditStore, {
       eventType: "session.refused",
       targetType: "person",
       payload: {
         // Typed by anybody, before anything has checked it: a row nobody can delete holds no more of it
         // than an address can be long.
-        email:
-          arrival.email && arrival.email.length <= 254
-            ? arrival.email
-            : undefined,
-        provider: arrival.providerId ?? arrival.method,
-        reason:
-          "public sign-up is closed, and this address was not invited or arrived without its invitation",
+        email: email && email.length <= 254 ? email : undefined,
+        ...refusal,
       },
     });
+    if (last)
+      await record(auditStore, {
+        eventType: "session.refused",
+        targetType: "person",
+        payload: {
+          refusal: "more_not_listed",
+          until: new Date(until).toISOString(),
+          reason: `${TYPED_ROWS} sign-ins and sign-ups were refused within an hour; more of them before this time are not listed`,
+        },
+      });
   };
+
+  /** The one refusal for a sign-up nobody let in, said the same whether or not the address has an account. */
+  const recordSignUpRefusal = async (arrival: SignUpArrival) => {
+    if (refusedLately(arrival)) return;
+    await recordTyped(arrival.email, {
+      provider: arrival.providerId ?? arrival.method,
+      reason:
+        "public sign-up is closed, and this address was not invited or arrived without its invitation",
+    });
+  };
+
+  const signInTries = createSignInTries(database, config.keyEncryptionKey);
 
   const auth = betterAuth({
     hooks: {
@@ -722,6 +785,31 @@ export function createAuth(
        * sign-up would still tell anybody which addresses have accounts here.
        */
       before: createAuthMiddleware(async (context) => {
+        if (context.path === "/sign-in/email") {
+          const email = typedEmail(context.body);
+          if (email === undefined) return;
+          const wait = await signInTries.count(
+            email,
+            await knownBrowser(context),
+          );
+          if (!wait) return;
+          if (wait.first)
+            await recordTyped(email, {
+              provider: "password",
+              ...addressOf(context.headers),
+              refusal: "too_many_tries",
+              reason:
+                "too many wrong passwords in a row for this address; until the wait is over it can only be signed in to from a browser used before",
+            });
+          throw new APIError(
+            "TOO_MANY_REQUESTS",
+            {
+              code: SIGN_IN_WAIT_CODE,
+              message: signInWaitMessage(wait.waitMs),
+            },
+            { "retry-after": String(Math.ceil(wait.waitMs / 1000)) },
+          );
+        }
         if (context.path !== "/sign-up/email") return;
         const arrival = passwordArrival(context.body);
         if (!(await signUpGate.admit(arrival)).allowed) {
@@ -739,6 +827,38 @@ export function createAuth(
           throw new APIError("BAD_REQUEST", {
             code: "legal_consent_required",
             message: refusal,
+          });
+      }),
+      after: createAuthMiddleware(async (context) => {
+        if (!isPasswordPath(context)) return;
+        const email = typedEmail(context.body);
+        if (email === undefined) return;
+        if (context.context.newSession) {
+          if (context.path === "/sign-in/email")
+            await signInTries.forget(email, await knownBrowser(context));
+          const { name, attributes } = context.context.createAuthCookie(
+            KNOWN_BROWSER,
+            { maxAge: KNOWN_BROWSER_SECONDS },
+          );
+          await context.setSignedCookie(
+            name,
+            signInTries.browserCookie(email),
+            context.context.secret,
+            attributes,
+          );
+          return;
+        }
+        const { returned } = context.context;
+        if (
+          context.path === "/sign-in/email" &&
+          returned instanceof APIError &&
+          returned.status === "UNAUTHORIZED"
+        )
+          await recordTyped(email, {
+            provider: "password",
+            ...addressOf(context.headers),
+            refusal: "wrong_password",
+            reason: "wrong password, or nobody here has this address",
           });
       }),
     },
@@ -898,6 +1018,9 @@ export function createAuth(
     disabledPaths: ["/unlink-account", "/link-social"],
     onAPIError: { errorURL: signInPage(config, authConfig.baseUrl) },
     secret: authConfig.secret,
+    rateLimit: {
+      customRules: { "/**": (request, rule) => addressRule(request, rule) },
+    },
     trustedOrigins: [
       ...authConfig.trustedOrigins,
       ...(nativeApp ? NATIVE_APP_ORIGINS : []),

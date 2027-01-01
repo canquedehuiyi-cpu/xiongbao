@@ -1,4 +1,5 @@
 import { Hono } from "hono";
+import { FORWARDING_HEADERS } from "./request-trust";
 
 /** The Bun server this request arrived on, which `http-server.ts` passes to `app.fetch` as env. */
 type PeerEnvironment = {
@@ -6,15 +7,6 @@ type PeerEnvironment = {
     requestIP?: (request: Request) => { address: string } | null;
   };
 };
-
-/** Headers a reverse proxy adds when it forwards someone else's request. A proxy on the same host
- * connects from loopback, so its presence means the caller is not the machine itself. */
-const FORWARDING_HEADERS = [
-  "forwarded",
-  "x-forwarded-for",
-  "x-forwarded-host",
-  "x-real-ip",
-];
 
 function loopback(address: string) {
   const plain = address.replace(/^::ffff:/i, "");
@@ -56,6 +48,7 @@ export function createReleaseStatusRoutes(
     if (
       !peer ||
       !loopback(peer) ||
+      // A proxy on this machine connects from loopback too, for somebody who is not on it.
       FORWARDING_HEADERS.some((name) => context.req.header(name) !== undefined)
     )
       return context.notFound();

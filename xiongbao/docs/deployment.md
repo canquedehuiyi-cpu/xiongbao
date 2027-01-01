@@ -141,6 +141,19 @@ secure context, which removes a set of browser APIs that are present on `http://
 never missing on a laptop. The app does not depend on any of them, but sign-in cookies still want
 `Secure`, and every platform below terminates TLS for you.
 
+**Have the proxy say who is asking.** Passing on `Host` is not enough: nginx then also passes on whatever
+`X-Forwarded-For` the caller wrote. Overwrite it, and name the proxy in `TRUSTED_PROXIES`:
+
+```nginx
+proxy_set_header Host $host;
+proxy_set_header X-Forwarded-For $remote_addr;
+```
+
+Without `TRUSTED_PROXIES` the header is ignored, guessing passwords is still stopped for each account, and
+everybody behind the proxy shares one allowance of sign-ins, thirty in ten seconds. With it, each person has
+their own, and the audit trail shows where a refused sign-in came from. Never name a proxy that does not write the
+header. See [Guessing passwords](configuration.md#guessing-passwords-and-the-address-a-request-came-from).
+
 ## Migrations
 
 With `EMBEDDED_POSTGRES=on` they run at start and there is nothing to do. There is exactly one
@@ -221,7 +234,10 @@ No shared-memory configuration is needed or possible.
 and it is the only one that gives each person (or an Isolated Bot) a computer of its own, runs the routines schedule without
 something outside the container, and scales the API past a single replica. That is the Helm chart:
 [charts/xiongbao/README.md](../charts/xiongbao/README.md), which covers EKS, GKE, AKS and a plain
-self-hosted cluster from the same templates.
+self-hosted cluster from the same templates. Requests usually reach the API from the Ingress controller's pods,
+so name their range for sign-in limits to tell people apart:
+`config.extraEnv: [{name: TRUSTED_PROXIES, value: "10.42.0.0/16"}]`, with your cluster's own. ingress-nginx
+writes `X-Forwarded-For` itself unless `use-forwarded-headers` is on; check what yours does.
 
 **Azure Container Apps.** Managed ingress with TLS and custom domains. Note the **240-second request
 timeout**: the live screen holds a long connection, so expect it to reconnect. Concurrent WebSockets

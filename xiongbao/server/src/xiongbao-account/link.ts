@@ -2,6 +2,7 @@ import { createHash, createHmac, randomBytes } from "node:crypto";
 import { and, eq, gt, inArray, isNull, or, sql } from "drizzle-orm";
 import { z } from "zod";
 import { type AuditStore, commitWithAudit, recordAuditEvent } from "../audit";
+import { countTry, forgetTries } from "../auth/password-tries";
 import type { Database } from "../db/client";
 import {
   accounts,
@@ -170,26 +171,9 @@ export function createAccountLinking(deps: {
   }
 
   /** 先记一次再核对，同时猜很多个也只算得到几次。 */
-  async function countTry(userId: string): Promise<void> {
-    const expired = sql`${verifications.expiresAt} <= ${now()}`;
-    const [tries] = await database
-      .insert(verifications)
-      .values({
-        id: triesId(userId),
-        identifier: triesId(userId),
-        value: "1",
-        expiresAt: new Date(now().getTime() + LINK_MS),
-      })
-      .onConflictDoUpdate({
-        target: verifications.id,
-        set: {
-          value: sql`case when ${expired} then '1' else (${verifications.value}::int + 1)::text end`,
-          expiresAt: sql`case when ${expired} then excluded.expires_at else ${verifications.expiresAt} end`,
-        },
-      })
-      .returning({ value: verifications.value });
-    if (Number(tries?.value) > PASSWORD_TRIES)
-      throw new LinkRefusedError("too_many_tries");
+  async function countPassword(userId: string): Promise<void> {
+    const { count } = await countTry(database, triesId(userId), LINK_MS, now());
+    if (count > PASSWORD_TRIES) throw new LinkRefusedError("too_many_tries");
   }
 
   return {
@@ -234,7 +218,7 @@ export function createAccountLinking(deps: {
         if (await deps.ssoRequired())
           throw new LinkRefusedError("sso_required");
         if (await hasPassword(userId)) {
-          await countTry(userId);
+          await countPassword(userId);
           if (!password || !(await deps.passwordMatches(headers, password)))
             throw new LinkRefusedError("password");
         } else if (
@@ -252,9 +236,7 @@ export function createAccountLinking(deps: {
           .insert(verifications)
           .values({ id: attemptId(userId), ...attempt })
           .onConflictDoUpdate({ target: verifications.id, set: attempt });
-        await database
-          .delete(verifications)
-          .where(eq(verifications.id, triesId(userId)));
+        await forgetTries(database, triesId(userId));
         return token;
       }),
 
