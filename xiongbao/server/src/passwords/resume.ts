@@ -97,22 +97,28 @@ const whyItBroke = (error: unknown): string => {
 /**
  * Said of one that surely had not begun: it only looked, took the work on, or asked its person something
  * (`asked`), and then the model was too busy or the connection dropped. `followed`: the card of this work
- * is still followed.
+ * is still followed. `earlier`: something was done in this conversation before they said this. Whether that
+ * was for the same work is only read from their words, so nothing is said about it but that it stays done.
  */
 export const notBegun = (
   error: unknown,
   asked: boolean,
   followed = false,
-): string =>
-  `${whyItBroke(error)}。还没开始做，什么都没有改动。${
+  earlier = false,
+): string => {
+  const again = earlier
+    ? "把这次的话重新说一遍就行，以前做过的不用再交代。"
+    : "重新交代一次就行。";
+  return `${whyItBroke(error)}。${earlier ? "这次交代的还没开始做" : "还没开始做，什么都没有改动"}。${
     asked
       ? ASKED_YOU
       : followed
         ? STILL_FOLLOWED
         : lastingRefusal(error)
-          ? "处理好以后，重新交代一次就行。"
-          : "还要做的话，过一会儿重新交代一次就行。"
+          ? `处理好以后，${again}`
+          : `还要做的话，过一会儿${again}`
   }`;
+};
 
 /** Said of one that did nothing since its person came, and had acted before it stopped for them. */
 export const actedBefore = (
@@ -413,6 +419,8 @@ export function createWaitResumer(deps: {
     /** How far one that gave up had got; nothing for one that was not to go on at all. */
     let gotAsFarAs: "half way" | "acted before" | "not begun" | undefined;
     let asked = false;
+    /** One that had not begun, with something done in this conversation before it was handed out. */
+    let earlier = false;
     /** It goes on by itself on a card that is still followed: its person is not to have it done anew. */
     let followed = false;
     const before = askedBeforeWait(snapshot.messages, snapshot.context);
@@ -444,6 +452,14 @@ export function createWaitResumer(deps: {
         asked = tools.some(({ name, result }) =>
           askedPerson(name, result ?? ""),
         );
+        // What it did for something handed out earlier in this conversation is not taken back by saying that
+        // nothing was changed, so that is said of this alone.
+        earlier =
+          gotAsFarAs === "not begun" &&
+          (await gotTo(
+            deps.database,
+            askedBeforeWait(snapshot.messages, snapshot.context, true),
+          )) === "unclear";
         // One it took on only now is closed with a turn that had not begun (`notBegun` in `tasks/delivery.ts`),
         // and followed after any other. Not knowing it must not lose the error, nor have the turn run again.
         const onlyNow = gotAsFarAs !== "not begun";
@@ -461,11 +477,9 @@ export function createWaitResumer(deps: {
               ? followed
                 ? STOPPED_HALF_WAY_FOLLOWED
                 : STOPPED_HALF_WAY
-              : (gotAsFarAs === "not begun" ? notBegun : actedBefore)(
-                  error,
-                  asked,
-                  followed,
-                );
+              : gotAsFarAs === "not begun"
+                ? notBegun(error, asked, followed, earlier)
+                : actedBefore(error, asked, followed);
         console.error(
           JSON.stringify({
             type: "wait-turn-gave-up",
@@ -533,9 +547,10 @@ export function createWaitResumer(deps: {
           ? FLOW_WAIT_CUT_REASON
           : gotAsFarAs === undefined
             ? NOT_COMING_BACK
-            : gotAsFarAs !== "not begun"
+            : // The whole conversation is this step's: started anew, all of it is done again.
+              gotAsFarAs !== "not begun" || earlier
               ? brokeOffInStep({
-                  before: gotAsFarAs === "acted before",
+                  before: gotAsFarAs !== "half way",
                   asked,
                   followed,
                 })

@@ -120,6 +120,7 @@ import {
 import type { ChannelActivityEvent } from "./events";
 import {
   GROUP_PERSON_SPEAKER,
+  GROUP_ROLE,
   GROUP_TRANSCRIPT_HEADER,
 } from "./group-transcript";
 
@@ -1523,7 +1524,7 @@ export function groupFraming(
   options: { handoffTool?: boolean; freed?: ReadonlySet<string> } = {},
 ): string {
   const peers = others.length ? ` with ${others.join(", ")}` : "";
-  const base = `You are ${self}, one of several Bots in this group conversation${peers}. Answer only your own part. The other Bots answer in their own turns, so do not write replies for them.`;
+  const base = `You are ${self}${GROUP_ROLE}${peers}. Answer only your own part. The other Bots answer in their own turns, so do not write replies for them.`;
   const [example] = others;
   if (example === undefined) return base;
   const reaching = `To have a peer take something on, name them in your reply as @ plus their whole name (for example @${example}): that is the only way a request reaches them, and telling the person a peer has been asked without naming them that way is not true.`;

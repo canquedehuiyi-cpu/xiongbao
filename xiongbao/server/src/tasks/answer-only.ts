@@ -15,9 +15,8 @@ import {
   type Message,
   type RunAgentInput,
 } from "@ag-ui/client";
-import { textOf } from "../agents/message-text";
-import { whereWorkBegan } from "./delivery-stream";
 import { uncheckedPhysical } from "./physical-gate";
+import { whereWorkBegan, wordsOf } from "./work-began";
 
 /** 员工写在最后一行的话：三样都得当着本人的面说死，没答全的、还要动手的、要文件的都说不出口。 */
 export const ANSWERED_IN_FULL =
@@ -47,13 +46,22 @@ export function withAnswerAsked(
   };
 }
 
-/** 交代的原话：这件活从头到现在，本人说过的每一句。答一句「用第二版」不等于换了一件。 */
-const askOf = (messages: readonly Message[]): string =>
+/**
+ * 交代里要的是表格、文件这类实物，只说话不算交了（和 `deliver_task` 只交文字时同一条规矩，`physical-gate.ts`）。看这件活从头
+ * 到现在本人说过的每一句，一句一句看：前面说过「只读」，后面又要表格的，还是要表格。
+ */
+const wantsFile = (messages: readonly Message[]): boolean =>
   messages
     .slice(whereWorkBegan(messages))
     .filter(({ role }) => role === "user")
-    .map(({ content }) => textOf(content))
-    .join("\n");
+    .some((message) =>
+      uncheckedPhysical({
+        items: [{ kind: "note", ref: "" }],
+        criteria: null,
+        title: wordsOf(message),
+        messages: [],
+      }),
+    );
 
 /** 员工最后说的那一段话：最后一次用工具以后、分几段说的只看最后一段。前面写过、后来又改口的不算。 */
 function lastWordsOf(events: readonly BaseEvent[]): string {
@@ -101,8 +109,7 @@ const linesOf = (said: string): string[] =>
 const withoutStop = (line: string) => line.replace(/[。.！!]+$/, "");
 
 /**
- * 员工把答复当成果交了：话说完了，写了怎么查的，最后一行就是那一句。交代里说要表格、文件这类实物的不算（和
- * `deliver_task` 只交文字时同一条规矩，`physical-gate.ts`），员工写了也不算。
+ * 员工把答复当成果交了：话说完了，写了怎么查的，最后一行就是那一句。交代里要实物的，员工写了也不算。
  */
 export function answerHandedIn(
   messages: readonly Message[],
@@ -113,11 +120,6 @@ export function answerHandedIn(
   return (
     withoutStop(lines.at(-1) ?? "") === withoutStop(ANSWERED_IN_FULL) &&
     lines.some((line) => /^(?:[-*•]\s*)?自查\s*[：:]\s*\S/.test(line)) &&
-    !uncheckedPhysical({
-      items: [{ kind: "note", ref: "" }],
-      criteria: null,
-      title: askOf(messages),
-      messages: [],
-    })
+    !wantsFile(messages)
   );
 }

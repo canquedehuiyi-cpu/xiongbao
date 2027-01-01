@@ -7,14 +7,12 @@
  */
 import type { BaseEvent, Message, RunAgentInput } from "@ag-ui/client";
 import { EventType } from "@ag-ui/client";
-import { readFiring } from "@xiongbao/shared/routine-firing";
-import { REPLY_TO_GO_ON } from "@xiongbao/shared/turn-notices";
 import type { AskedTool } from "@xiongbao/toolkit/run-turn";
 import { askedPerson } from "../agents/ask-end";
-import { textOf } from "../agents/message-text";
 import { answerFailed } from "../learning/tool-outcome";
 import { COMPACTION_SUMMARY_CONTEXT } from "../threads/context-usage";
 import { acceptedDelivery } from "./delivery-end";
+import { resultOf, whereWorkBegan } from "./work-began";
 
 type ToolEvent = BaseEvent & {
   toolCallId?: string;
@@ -67,86 +65,16 @@ export function toolsAsked(events: readonly BaseEvent[]): AskedTool[] {
 /** 对话前面那一段压缩成了摘要，叫过哪些工具看不见了。哪里都不认识它，所以按可能动过手算（`acted.ts`）。 */
 export const SUMMARISED_AWAY = "(summarised away)";
 
-/** 服务器为一张卡叫起的一轮，和本人在卡上回的话（`card-turns.ts`）：还是那件活。 */
-const SAME_CARD = /^(?:task-nudge|card-user):/;
-
-/** 到点由服务器交代的（定时任务、自动任务、心跳、主动巡检）：每次的话都一样，每次都是新的一件。 */
-const byTheClock = (message: Message, words: string): boolean =>
-  readFiring(words) !== null || /^(?:heartbeat|check-in):/.test(message.id);
-
-/** 叫员工接着上一轮做的话：「继续」按钮发的就是这两个字（`app/src/lib/channels/step-limit.ts`），自己打的也这样开头。 */
-const GO_ON =
-  /^(?:请|麻烦你?|你|那就?|好的?[，,]?)*(?:继续|接着|重试|再试|再来|重新)|^(?:go on|continue|retry|try again)\b/i;
-
-/** 一句短短的答应：答的是员工刚才说的事，自己不交代什么。 */
-const AGREES =
-  /^(?:可以|好|行|嗯|对|是|没(?:问题|错)|确认|同意|就这(?:样|么)|(?:都|全)?发吧|ok(?:ay)?\b|yes\b|sure\b)/i;
-const AGREES_CHARS = 12;
-
-/** 员工话里在问本人：带着问号，或者说要等他定。「需要的话告诉我」这种客套不算。 */
-const ASKS_BACK =
-  /？|\?(?=\s|$)|(?:等|请)(?:你|您)(?:来|先)?(?:确认|决定|定|选|回|告诉)/;
-
 /**
- * 这件活从哪一句开始交代：那句话在对话里的下标。
- *
- * 只有新交代的一件活才从头算。下面这些都不是新交代的，再往前看：员工问了一句（用工具问的、话里问的）、本人答的那句，和
- * 一句短短的「可以」；催办和卡上的话；上一轮没说完就断了，或者服务器替它收了尾（重启、到点、次数用完），再说一句；
- * 「继续」「再试一次」，和同样的话再发一遍。分不清的多算一段：说成动过手，顶多请本人多看一眼。
+ * 请本人来以前叫过的工具：接着做的一轮带着整段对话，停下以前做过什么都在里面。只要这件活的（`work-began.ts`）；
+ * `ever` 要整段对话的，别的活也在内。
  */
-export function whereWorkBegan(messages: readonly Message[]): number {
-  let from = 0;
-  /** 上一段说完了：最后是员工的一段话，不是工具。 */
-  let finished = false;
-  /** 员工在等他答：用工具问的，或者最后那段话里问的。 */
-  let questioned = false;
-  let asking = false;
-  const names = new Map<string, string>();
-  /** 本人为这件活说过的话。 */
-  let said = new Set<string>();
-  messages.forEach((message, at) => {
-    if (message.role === "user") {
-      const words = textOf(message.content);
-      const goesOn =
-        !byTheClock(message, words) &&
-        (questioned ||
-          asking ||
-          SAME_CARD.test(message.id) ||
-          GO_ON.test(words) ||
-          said.has(words) ||
-          (words.length <= AGREES_CHARS && AGREES.test(words)));
-      if (finished && !goesOn) {
-        from = at;
-        said = new Set();
-      }
-      said.add(words);
-      finished = questioned = asking = false;
-    } else if (message.role === "assistant") {
-      const calls = message.toolCalls ?? [];
-      const words = textOf(message.content);
-      finished = calls.length === 0 && !words.endsWith(REPLY_TO_GO_ON);
-      asking = calls.length === 0 && ASKS_BACK.test(words);
-      for (const call of calls) names.set(call.id, call.function.name);
-    } else if (message.role === "tool") {
-      finished = asking = false;
-      questioned ||= askedPerson(
-        names.get(message.toolCallId) ?? "",
-        resultOf(message.content),
-      );
-    }
-  });
-  return from;
-}
-
-const resultOf = (content: unknown): string =>
-  typeof content === "string" ? content : JSON.stringify(content);
-
-/** 请本人来以前，为这件活叫过的工具：接着做的一轮带着整段对话，停下以前做过什么都在里面。 */
 export function askedBeforeWait(
   messages: readonly Message[],
   context: RunAgentInput["context"] = [],
+  ever = false,
 ): AskedTool[] {
-  const from = whereWorkBegan(messages);
+  const from = ever ? 0 : whereWorkBegan(messages);
   const summarised =
     from === 0 &&
     context.some(

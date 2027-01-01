@@ -8,6 +8,7 @@ import {
   AbstractAgent,
   type BaseEvent,
   EventType,
+  type Message,
   type RunAgentInput,
 } from "@ag-ui/client";
 import { PUT_TO } from "@xiongbao/shared/handoff-markers";
@@ -820,6 +821,37 @@ async function start(
           .where(eq(tasks.title, "整理报价")),
       ),
     anotherCard,
+    /** 停下来等的那一轮，对话里更早有一件活：发过邮件，也说完了，没有再问什么。 */
+    sentBefore: () =>
+      asPlatform(async () => {
+        const [row] = await database
+          .select()
+          .from(computerWaits)
+          .where(eq(computerWaits.ownerUserId, id));
+        const continuation = row?.continuation as { messages: Message[] };
+        const messages: Message[] = [
+          { id: "b1", role: "user", content: "把合同发给甲" },
+          {
+            id: "b2",
+            role: "assistant",
+            content: "",
+            toolCalls: [
+              {
+                id: "b3",
+                type: "function",
+                function: { name: "mail_send", arguments: "{}" },
+              },
+            ],
+          },
+          { id: "b4", role: "tool", toolCallId: "b3", content: "发好了" },
+          { id: "b5", role: "assistant", content: "合同发给甲了。" },
+          ...continuation.messages,
+        ];
+        await database
+          .update(computerWaits)
+          .set({ continuation: { ...continuation, messages } })
+          .where(eq(computerWaits.ownerUserId, id));
+      }),
     /** 这段对话里以前接下、还在跟的另一件活。 */
     followsAnother: (acceptedAt = new Date(Date.now() - 60_000)) =>
       own(() =>
@@ -1172,6 +1204,31 @@ describe("请他来以前已经动过手，他来了以后一动手模型就限�
     },
     30_000,
   );
+
+  test("发邮件的是更早交代、说完了的一件：只说这次交代的还没开始，不说什么都没有改动，以前做过的不用再交代", async () => {
+    const s = await start("自动任务", [
+      "请他来",
+      ...Array.from({ length: MAX_RESUME_ATTEMPTS }, () => "模型断了" as const),
+    ]);
+    await s.sentBefore();
+    for (let tried = 1; tried <= MAX_RESUME_ATTEMPTS; tried += 1) {
+      await s.answers("completed")();
+      await Bun.sleep(50);
+    }
+    expect(s.told).toEqual([notBegun(limited, false, false, true)]);
+    expect(s.told[0]).toContain("这次交代的还没开始做");
+    expect(s.told[0]).toContain("以前做过的不用再交代");
+    expect(s.told[0]).not.toContain("什么都没有改动");
+  }, 30_000);
+
+  test("群组流程的一步里也有更早的一件：重新开是整步从头来，写先看看", async () => {
+    const s = await start("群组流程", ["请他来", "模型断了"]);
+    await s.sentBefore();
+    s.script.unheard = "这一轮没有做完";
+    await s.carriesOn(s.answers("completed"));
+    await Bun.sleep(100);
+    expect(await s.look()).toMatchObject({ 写着: brokeOffInStep(before) });
+  }, 30_000);
 
   test("以前批准过的动作已经替他做了：那一步上也写动过手", async () => {
     const s = await start("群组流程", ["请他登录", "模型断了"], true);

@@ -26,7 +26,9 @@ import {
 import { Glob } from "bun";
 import { eq } from "drizzle-orm";
 import { DEFERRED_TOOLS, TOOL_BRIEFS } from "../src/agents/prompt-slim";
+import { wakeUpInstruction } from "../src/agents/wake-up";
 import { DESKTOP_WRITE_TOOLS } from "../src/approvals/desktop-policy";
+import { groupFraming, groupTurnMessage } from "../src/channels/group";
 import { createDatabase } from "../src/db/client";
 import { users } from "../src/db/schema";
 import { mcpServers, mcpTools } from "../src/db/schema/plugins";
@@ -342,19 +344,6 @@ test.each([
     ],
     true,
   ]),
-  ...["可以。", "行，发吧", "没问题", "OK", "就这么办"].map(
-    (words): [string, string[], boolean] => [
-      `发过一家，没带问号，他短短地答应「${words}」`,
-      [
-        "人",
-        "mail_send",
-        "说:甲已经发了，乙、丙打算用这一版。",
-        `人说:${words}`,
-        "look",
-      ],
-      true,
-    ],
-  ),
   [
     "发过一家，说等他定了再发别的",
     [
@@ -432,6 +421,99 @@ test.each([
   expect(
     askedBeforeWait(talked(...turns)).some(({ name }) => name === "mail_send"),
   ).toBe(sent);
+});
+
+const followUp = frameFiring(
+  wakeUpInstruction({
+    reason: "看看乙回了没有",
+    scheduledAt: "2027-01-01T08:00:00.000Z",
+  } as Parameters<typeof wakeUpInstruction>[0]),
+);
+const daily = frameFiring("把昨天的报表发给老板");
+/** 群组里的一轮：开头是身份说明，后面拼着群聊记录。 */
+const inGroup = (...text: string[]) =>
+  `人说:${
+    groupTurnMessage(
+      "group-user:1",
+      [groupFraming("小王", ["小李"], { handoffTool: true }), ...text].join(
+        "\n\n",
+      ),
+      [{ id: "g1", agentId: null, text: "把报价发给三家客户？" }],
+    ).content
+  }`;
+
+test.each([
+  ["员工自己约的跟进", ["说:甲已经发了。", `人说:${followUp}`]],
+  [
+    "还有一句没答，员工自己约的跟进先到了",
+    ["说:甲已经发了。乙用哪一版？", `人说:${followUp}`],
+  ],
+  ["只回了一个文件", ["说:甲已经发了。", "人说:  "]],
+  ["点着名叫它继续", ["说:甲已经发了。", "人说:@小王 继续"]],
+  ["英文叫它继续", ["说:甲已经发了。", "人说:go on"]],
+  ["在群组里叫它继续", ["说:甲已经发了。", inGroup("@小王 接着发")]],
+  [
+    "在群组里答它问的",
+    ["说:甲已经发了。乙、丙也发吗？", inGroup("可以，发吧")],
+  ],
+  [
+    "在群组里同样的话再说一遍",
+    [inGroup("发给三家"), "说:甲已经发了。", inGroup("发给三家")],
+  ],
+  ["它请他确认，没带问号", ["说:甲已经发了，乙的请你确认。", "人说:2"]],
+  ["它要他回一句，没带问号", ["说:甲已经发了。乙的回复我一声。", "人说:行"]],
+] as [string, string[]][])(
+  "发过邮件，接着说的还是那件活：%s",
+  (_name, turns) => {
+    const first = turns[0]?.startsWith("人说:") ? [] : ["人"];
+    const [before, ...rest] = turns;
+    expect(
+      askedBeforeWait(
+        talked(
+          ...first,
+          ...(first.length > 0 ? [] : [before as string]),
+          "mail_send",
+          ...(first.length > 0 ? turns : rest),
+          "look",
+        ),
+      ).some(({ name }) => name === "mail_send"),
+    ).toBe(true);
+  },
+);
+
+test.each([
+  ["2", "说:甲已经发了。乙、丙按第二版来。"],
+  ["那就发", "说:甲已经发了。乙、丙打算用这一版。"],
+  ["go ahead", "说:甲已经发了。乙、丙打算用这一版。"],
+  ["把剩下两家也发了", "说:甲已经发了，接着"],
+  ["收尾客气了一句：另外交代一件", "说:都发了。还有什么需要的告诉我。"],
+])(
+  "看不出是不是接着那件活说的「%s」：这件活里不算，整段对话里查得到，不能说什么都没有改动",
+  (words, said) => {
+    const messages = talked("人", "mail_send", said, `人说:${words}`, "look");
+    const sent = (ever?: boolean) =>
+      askedBeforeWait(messages, [], ever).some(
+        ({ name }) => name === "mail_send",
+      );
+    expect([sent(), sent(true)]).toEqual([false, true]);
+  },
+);
+
+test("每天的自动任务，上一次话说到一半就断了：这次还是新的一件，以前发过的查得到", () => {
+  const messages = talked(
+    `人说:${daily}`,
+    "mail_send",
+    "说:已经发给老板了，接着",
+    `人说:${daily}`,
+    "look",
+  );
+  expect(
+    [false, true].map((ever) =>
+      askedBeforeWait(messages, [], ever).some(
+        ({ name }) => name === "mail_send",
+      ),
+    ),
+  ).toEqual([false, true]);
 });
 
 test("前面压缩成了摘要，看不出动过手没有：按可能动过算，直到又新交代了一件", async () => {

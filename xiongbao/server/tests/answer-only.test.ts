@@ -4,6 +4,7 @@
  */
 import { describe, expect, test } from "bun:test";
 import { type BaseEvent, EventType, type Message } from "@ag-ui/client";
+import { groupFraming, groupTurnMessage } from "../src/channels/group";
 import {
   ANSWER_ASKED,
   ANSWERED_IN_FULL,
@@ -158,6 +159,41 @@ describe("要的是实物，写了也不算", () => {
   test("先交代要表格，又答了员工问的一句：还是要表格", () => {
     expect(handed(HANDED_IN, `${ASK}，做成表格`, "第二版")).toBe(false);
     expect(handed(HANDED_IN, ASK, "第二版")).toBe(true);
+  });
+
+  test("前面一句写明只读，后面又要表格：还是要表格", () => {
+    expect(handed(HANDED_IN, `${ASK}，只读，不要改`, "再做成表格")).toBe(false);
+  });
+
+  test("上一件要过表格，说完了客气了一句：再交代的是新的一件，要的不是表格", () => {
+    const told = (closing: string) =>
+      answerHandedIn(
+        [
+          { id: "u1", role: "user", content: "把上周的订单做成表格" },
+          { id: "a1", role: "assistant", content: closing },
+          { id: "u2", role: "user", content: ASK },
+        ] as Message[],
+        [...says(HANDED_IN), ends("stop")],
+      );
+    expect(told("表格放在工作区里了。还需要别的吗？")).toBe(true);
+    expect(told("表格放在工作区里了，有问题告诉我。")).toBe(true);
+    expect(told("表格按天还是按周？")).toBe(false);
+  });
+
+  test("群组里：别人说的、开头的说明不算他要的；他自己说的算", () => {
+    const inGroup = (said: string) =>
+      answerHandedIn(
+        [
+          groupTurnMessage(
+            "group-user:1",
+            `${groupFraming("小王", ["小李"])}\n\n${said}`,
+            [{ id: "g1", agentId: null, text: "小李把订单做成表格" }],
+          ),
+        ],
+        [...says(HANDED_IN), ends("stop")],
+      );
+    expect(inGroup(`@小王 ${ASK}`)).toBe(true);
+    expect(inGroup(`@小王 ${ASK}，做成表格`)).toBe(false);
   });
 
   test("几段内容里的字也看", () => {

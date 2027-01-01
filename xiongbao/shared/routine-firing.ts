@@ -16,6 +16,12 @@ export const FIRING_FRAME = [
 const PREFIX = [...FIRING_FRAME, "", ""].join("\n");
 
 /**
+ * How a follow-up a Bot scheduled for itself opens (`agents/wake-up.ts` on the server). It is put to the
+ * Bot in the same frame as a routine, but it goes on with work that is already under way.
+ */
+export const FOLLOW_UP_OPENS = "You scheduled this follow-up for yourself on ";
+
+/**
  * The stored instruction, wrapped in the sentences that tell the turn it IS a firing.
  *
  * FOUND ON A LIVE FIRING, and it recorded `succeeded`. The instruction read "Every run, append the
