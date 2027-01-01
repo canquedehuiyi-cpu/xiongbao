@@ -102,7 +102,7 @@ import { flowRunEventWriter } from "../wakerflows/store";
 import { DEFAULT_MAX_ATTEMPTS } from "../work/queue";
 import { WORK_CUT_REASON } from "../xiongbao-account/sign-in";
 import { actedNearCard, actedNearCardUntil } from "./acted-nearby";
-import { cardsActedNear } from "./acted-steps";
+import { cardsActedNear, toolsMayAct } from "./acted-steps";
 import {
   actedInReplies,
   begunActions,
@@ -1327,6 +1327,56 @@ async function skipMissedOccurrences(
     );
 }
 
+type PipelineRun = Pick<typeof groupTaskRuns.$inferSelect, "id" | "steps">;
+
+const stepsOf = ({ steps }: Pick<PipelineRun, "steps">) =>
+  Array.isArray(steps) ? steps : [];
+
+/** What is known of these steps of one run, whatever they did it with. `open`: the runs as they were. */
+async function saidBySteps(
+  tx: Transaction,
+  userId: string,
+  steps: readonly PipelineStepStateRow[],
+  open: readonly PipelineRun[],
+): Promise<string[]> {
+  const refs = steps.flatMap(({ runRef }) => runRef ?? []);
+  const said = [...(await reasonsOfWork(tx, userId, refs)).values()];
+  for (const step of steps)
+    said.push(...(await saidByStep(tx, userId, step, open)));
+  return said;
+}
+
+/**
+ * What a step did that is in no turn of its own: an app called with nobody in between, which leaves no step
+ * to look at and, where nobody had to be asked, no request; or a Flow started within this one.
+ */
+async function saidByStep(
+  tx: Transaction,
+  userId: string,
+  { kind, tool, runRef, approvalId, childRunId }: PipelineStepStateRow,
+  open: readonly PipelineRun[],
+): Promise<string[]> {
+  if (kind === "action")
+    return tool && runRef && !approvalId && (await toolsMayAct(tx, [tool]))
+      ? [VOIDED_ACTION_REASONS.maybe]
+      : [];
+  if (!childRunId) return [];
+  const child =
+    open.find(({ id }) => id === childRunId) ??
+    (
+      await tx
+        .select({ id: groupTaskRuns.id, steps: groupTaskRuns.steps })
+        .from(groupTaskRuns)
+        .where(
+          and(
+            eq(groupTaskRuns.tenantId, userId),
+            eq(groupTaskRuns.id, childRunId),
+          ),
+        )
+    )[0];
+  return child ? saidBySteps(tx, userId, stepsOf(child), open) : [];
+}
+
 /**
  * Crews and Flows, stopped at the step they were on, as the person's own 「停止」 with a reason would leave
  * them (`abort`, pipeline/store.ts): from there they can start again from that step.
@@ -1366,22 +1416,18 @@ async function voidPipelines(
   const steps: string[] = [];
   for (const run of open) {
     const shared = sharedCrews.some(({ id }) => id === run.groupId);
-    const before: PipelineStepStateRow[] = Array.isArray(run.steps)
-      ? run.steps
-      : [];
+    const before = stepsOf(run);
     // The step it stopped at may have had its action done: trying again from there would do it twice.
     const step = before[run.cursor];
-    const reason = await reasonOfRun(
-      tx,
-      userId,
-      step?.runRef ?? "",
-      step?.approvalId,
-    );
+    const reason = firstOf([
+      await reasonOfRun(tx, userId, step?.runRef ?? "", step?.approvalId),
+      ...(step ? await saidByStep(tx, userId, step, open) : []),
+    ]);
     const refs = before.flatMap(({ runRef }) => runRef ?? []);
     // Its card is of all the steps: one that was over by then may have had its action done as well.
     const whole = firstOf([
       reason,
-      ...(await reasonsOfWork(tx, userId, refs)).values(),
+      ...(await saidBySteps(tx, userId, before, open)),
     ]);
     const after = before.map((step, at): PipelineStepStateRow => {
       if (at !== run.cursor || stepIsSettled(step.state)) return step;
@@ -1408,6 +1454,8 @@ async function voidPipelines(
       .returning({ revision: groupTaskRuns.revision });
     if (whole !== VOIDED_REASON)
       await closeCardsVoid(tx, userId, [run.id], whole);
+    if (step?.runRef && reason !== VOIDED_REASON)
+      await closeCardsVoid(tx, userId, [step.runRef], reason);
     if (run.flowId && closed)
       await flowRunEventWriter(tx, {
         tenantId: userId,

@@ -105,10 +105,13 @@ export function transientFailure(error: unknown): boolean {
 export function transientAnswer(answer: {
   text: string;
   isError: boolean;
+  /** The transport itself says so (`McpCallResult.passing`). */
+  passing?: true;
 }): boolean {
   return (
     answer.isError &&
-    (PASSING_WORDS.test(answer.text) ||
+    (answer.passing === true ||
+      PASSING_WORDS.test(answer.text) ||
       /\b(?:HTTP|status|error)[ :]*(?:408|425|429|5\d\d)\b/i.test(answer.text))
   );
 }
@@ -137,7 +140,7 @@ function saysItWasTried(error: unknown, tries: number): unknown {
  * is, since the app's own words are the best account of it.
  */
 export async function withReadRetries<
-  T extends { text: string; isError: boolean },
+  T extends { text: string; isError: boolean; passing?: true },
 >(
   read: () => Promise<T>,
   sleep: (milliseconds: number) => Promise<unknown> = (milliseconds) =>

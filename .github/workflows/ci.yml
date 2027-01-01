@@ -840,6 +840,13 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Do not wait for this machine's disk
+        # As in the server shards above. Dropping a scratch database first writes everything out:
+        # on a slow disk that alone took 5.1 s, and the test's 5 s were over (chart-database-wait).
+        run: |
+          docker exec ${{ job.services.postgres.id }} psql -U xiongbao -d postgres -v ON_ERROR_STOP=1 \
+            -c 'ALTER SYSTEM SET fsync = off' -c 'ALTER SYSTEM SET synchronous_commit = off' -c 'ALTER SYSTEM SET full_page_writes = off' \
+            -c 'select pg_reload_conf()'
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
           bun-version: 1.4.4

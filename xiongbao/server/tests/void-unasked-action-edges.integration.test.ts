@@ -1,6 +1,6 @@
 /**
  * 「前面的动作有没有做过」要从这一轮走过的步骤里认，这里是不好认的几种：这一轮停下来时还有别的在做，要页面来做的，说没做成其实
- * 做了一部分的，没来得及存下的，存得不像样的。拿不准的都说先看看，明摆着没做的照旧请本人重新交代。
+ * 做了一部分的，没来得及存下的，存得不像样的。拿不准的都说先看看，我们自己的话说没开始的照旧请本人重新交代。
  */
 import { afterAll, beforeAll, expect, test } from "bun:test";
 import { randomUUID } from "node:crypto";
@@ -105,7 +105,12 @@ for (const [name, steps, why] of [
     callOf("acp/execute", "失败：已下单\n后面出错"),
     maybe,
   ],
-  ["外部员工的文件没改成", callOf("acp/edit", "失败：没有权限"), VOIDED_REASON],
+  [
+    "外部员工的命令出错了，什么都没打印",
+    callOf("acp/execute", "失败。"),
+    maybe,
+  ],
+  ["外部员工的文件没改成", callOf("acp/edit", "失败：没有权限"), maybe],
 ] as const)
   test(`${name}，停用又恢复`, async () => {
     const w = await world();

@@ -9,8 +9,14 @@
 import { cutAtCodeUnits } from "../channels/text";
 import { appsPageZh } from "../edition";
 import { flagOf } from "./broker";
-import { type ListedTool, MAX_RESULT_CHARS, type McpCallResult } from "./mcp";
+import {
+  type ListedTool,
+  MAX_RESULT_CHARS,
+  type McpCallResult,
+  refusedOutright,
+} from "./mcp";
 import { fitJsonResult } from "./result-fit";
+import { transientFailure } from "./transient";
 
 /** 列工具不需要任何人的凭据：用的是部署自己的 Arcade key，清单不属于某个人。 */
 export const listNeedsCredential = false;
@@ -458,9 +464,12 @@ export async function callTool(
     const value = JSON.stringify(answer.output?.value ?? null, null, 2);
     // 没有 JSON 形式的值（函数、symbol）让 stringify 答 undefined，而不是抛错。
     if (value === undefined) {
-      return failureResult(
-        `${toolName} 执行了，但它的结果没有 JSON 形式，没有可以展示的内容。`,
-      );
+      return {
+        ...failureResult(
+          `${toolName} 执行了，但它的结果没有 JSON 形式，没有可以展示的内容。`,
+        ),
+        outcomeUnknown: true,
+      };
     }
     return {
       ...fitJsonResult(answer.output?.value ?? null, value, toolName),
@@ -471,6 +480,17 @@ export async function callTool(
     if (failure && isAuthorizationRequired(failure)) {
       return notAllowedResult(toolName);
     }
-    return failureResult(`Arcade 没能执行 ${toolName}。`);
+    const status = failure?.status;
+    return {
+      ...(failure && refusedOutright(failure)
+        ? failureResult(`Arcade 没能执行 ${toolName}。`)
+        : {
+            ...failureResult(`没有收到 Arcade 执行 ${toolName} 的结果。`),
+            outcomeUnknown: true as const,
+          }),
+      ...(status === undefined || transientFailure({ status })
+        ? { passing: true as const }
+        : {}),
+    };
   }
 }

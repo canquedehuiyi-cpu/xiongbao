@@ -1,5 +1,9 @@
 import { describe, expect, test } from "bun:test";
-import { MAX_RESULT_CHARS, resultText } from "../src/plugins/mcp";
+import {
+  MAX_RESULT_CHARS,
+  refusedOutright,
+  resultText,
+} from "../src/plugins/mcp";
 
 /**
  * What a vendor's answer looks like by the time a model reads it.
@@ -287,5 +291,31 @@ describe("a result too large to hand a model", () => {
     expect(text).toBe(
       `${"a".repeat(MAX_RESULT_CHARS - 2)}😀\n\n[truncated: the tool returned ${input.length} characters]`,
     );
+  });
+});
+
+/** A call sent and not answered may have been carried out; only a vendor that turned it down did nothing. */
+describe("whether a thrown error says the call was turned down", () => {
+  for (const status of [400, 401, 403, 404, 422, 429])
+    test(`${status} does`, () => {
+      expect(refusedOutright({ status })).toBe(true);
+      expect(refusedOutright(new Error("x", { cause: { status } }))).toBe(true);
+    });
+
+  // 409: a retry that met its own first attempt.
+  for (const status of [408, 409, 500, 502, 503, 504])
+    test(`${status} does not`, () => {
+      expect(refusedOutright({ status })).toBe(false);
+    });
+
+  test("no status at all does not: the line broke, or the wait ran out", () => {
+    expect(refusedOutright(new Error("socket closed"))).toBe(false);
+    expect(refusedOutright(undefined)).toBe(false);
+  });
+
+  test("an error that is its own cause ends the search", () => {
+    const error = new Error("x") as Error & { cause?: unknown };
+    error.cause = error;
+    expect(refusedOutright(error)).toBe(false);
   });
 });
