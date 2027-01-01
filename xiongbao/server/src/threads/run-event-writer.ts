@@ -43,7 +43,34 @@ export type RunWriteTarget = {
   startedAt: number;
 };
 
+const idOf = (message: unknown) => (message as { id?: unknown } | null)?.id;
+
+/**
+ * The messages to store for a thread whose row holds `stored` when a turn ends with `messages`: those, as
+ * they are, when everything stored is among them, and otherwise with what they lack put back, in the order
+ * the row had it and what is new after it. Only what the turn's agent took out itself (`dropped`) goes.
+ *
+ * They come from this process's memory, which need not be whole: the store lets go of a thread, and an
+ * earlier turn's write can land after a later one's. Written as they were, they took the place of the rest.
+ */
+export function withStored(
+  stored: unknown[],
+  messages: unknown[],
+  dropped: ReadonlySet<unknown>,
+): unknown[] {
+  const held = new Map(messages.map((message) => [idOf(message), message]));
+  const kept = stored.filter((message) => !dropped.has(idOf(message)));
+  if (kept.every((message) => held.has(idOf(message)))) return messages;
+  const known = new Set(kept.map(idOf));
+  return [
+    ...kept.map((message) => held.get(idOf(message)) ?? message),
+    ...messages.filter((message) => !known.has(idOf(message))),
+  ];
+}
+
 export class RunEventWriter {
+  /** Whether the thread's row held messages that the ones given to {@link finish} lacked. */
+  storedMore = false;
   private readonly compactor = createRunEventCompactor();
   /** Settled rows taken from the compactor and not yet in the database, with the `seq` they get. */
   private queued: BaseEvent[] = [];
@@ -56,6 +83,7 @@ export class RunEventWriter {
   private flushRequested = false;
   private livenessRequested = false;
   private finished = false;
+  private dropped: ReadonlySet<unknown> = new Set();
   private pushed = 0;
   private chain: Promise<unknown> = Promise.resolve();
 
@@ -111,11 +139,16 @@ export class RunEventWriter {
 
   /**
    * Write the rest, and mark the turn finished. `snapshot` is the thread's messages as of the turn's
-   * end; it is written first, as it always was.
+   * end; it is written first, as it always was, and never over stored ones it lacks ({@link withStored}):
+   * only those its agent `dropped` go.
    */
-  finish(snapshot?: unknown[]): Promise<void> {
+  finish(
+    snapshot?: unknown[],
+    dropped: ReadonlySet<unknown> = new Set(),
+  ): Promise<void> {
     this.pushed = 0;
     this.finished = true;
+    this.dropped = dropped;
     return this.enqueue(true, snapshot);
   }
 
@@ -166,6 +199,24 @@ export class RunEventWriter {
     });
   }
 
+  /** One step with reading the row: another turn's end, here or on another replica, writes it too. */
+  private async writeMessages(snapshot: unknown[]): Promise<void> {
+    const { threadId } = this.target;
+    await this.database.transaction(async (transaction) => {
+      const [row] = await transaction
+        .select({ messages: threads.messagesSnapshot })
+        .from(threads)
+        .where(eq(threads.id, threadId))
+        .for("no key update");
+      const messages = withStored(row?.messages ?? [], snapshot, this.dropped);
+      await transaction
+        .update(threads)
+        .set({ messagesSnapshot: messages, updatedAt: new Date() })
+        .where(eq(threads.id, threadId));
+      this.storedMore = messages !== snapshot;
+    });
+  }
+
   private async write(
     final: boolean,
     snapshot: unknown[] | undefined,
@@ -187,11 +238,7 @@ export class RunEventWriter {
             })
             .onConflictDoNothing();
         }
-        if (final && snapshot)
-          await this.database
-            .update(threads)
-            .set({ messagesSnapshot: snapshot, updatedAt: new Date() })
-            .where(eq(threads.id, threadId));
+        if (final && snapshot) await this.writeMessages(snapshot);
         if (!this.headed) {
           await this.database
             .insert(threadRuns)

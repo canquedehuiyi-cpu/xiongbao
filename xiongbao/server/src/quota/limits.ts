@@ -208,6 +208,12 @@ export function quotaRefusalAsRunError(
           message: error.message,
           code: error.code,
         } as BaseEvent);
+      // 这段对话以前的内容读不出来而没有开始的一轮（`threads/postgres-runner.ts`），原因也要说出来。
+      if (error instanceof Error && error.name === "ThreadUnreadError")
+        return of({
+          type: EventType.RUN_ERROR,
+          message: error.message,
+        } as BaseEvent);
       const budgetRefusal = findTokenBudgetExceeded(error);
       if (budgetRefusal) return of(tokenBudgetRunError(budgetRefusal));
       return throwError(() => error);

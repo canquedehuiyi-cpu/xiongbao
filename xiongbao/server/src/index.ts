@@ -3433,7 +3433,7 @@ await startupLifecycle.run(async (startup) => {
     ...searchConversationTools({
       load: (threadId) =>
         runAsTenant(actorId, async () => {
-          await localThreadRunner.hydrate();
+          await localThreadRunner.hydrate(threadId);
           return localThreadRunner.getThreadMessages(threadId);
         }),
       compactedUpTo: async (threadId) =>
@@ -4780,7 +4780,7 @@ await startupLifecycle.run(async (startup) => {
       (await meteringTenantsFor(database, [agentId])).get(agentId) ?? null,
     loadMessages: async ({ threadId }) => {
       // 线程存储重启后是冷的，先装回这个人的线程（同 `history`）。
-      await localThreadRunner.hydrate();
+      await localThreadRunner.hydrate(threadId);
       return localThreadRunner.getThreadMessages(threadId);
     },
     summarize: modelSummarizer(async (agentId) =>
@@ -7749,7 +7749,7 @@ await startupLifecycle.run(async (startup) => {
     turn: async (channel) => {
       if (channel.agentIds.length > 1)
         return lastTurnOfGroup(await groupStore.list(channel.id));
-      await localThreadRunner.hydrate();
+      await localThreadRunner.hydrate(channel.threadId);
       return lastTurnOfMessages(
         localThreadRunner.getThreadMessages(channel.threadId),
       );
@@ -7797,7 +7797,7 @@ await startupLifecycle.run(async (startup) => {
         (await readWorkHours(database, tenantId)).timeZone,
       // 「压缩会话」的预估数字数，读的和压缩同一个线程存储。
       loadMessages: async (threadId) => {
-        await localThreadRunner.hydrate();
+        await localThreadRunner.hydrate(threadId);
         return localThreadRunner.getThreadMessages(threadId);
       },
       // Read only: which of its owner's machines each Bot uses, without making a pick (`peek`). In
