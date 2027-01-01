@@ -2,6 +2,7 @@ import { and, eq, inArray } from "drizzle-orm";
 import { type Context, Hono, type MiddlewareHandler } from "hono";
 import { z } from "zod";
 import type { AgentActor } from "../agents/profile-types";
+import { type PersonQuestion, questionAnswerId } from "../approvals/questions";
 import type { AppVariables } from "../auth/guards";
 import type { Database } from "../db/client";
 import {
@@ -44,6 +45,16 @@ const askedSchema = z.strictObject({
   files: z.array(z.string().min(1).max(200)).max(200).optional(),
 });
 
+/** The questions an answer stored under `id` may be the answer to: see `questionAnswerId`. */
+function answeredQuestions(id: string): string[] {
+  const prefix = questionAnswerId("");
+  if (!id.startsWith(prefix)) return [];
+  const key = id.slice(prefix.length);
+  // Answered again after it was given back: one more part behind the question's own id.
+  const again = key.lastIndexOf(":");
+  return again > 0 ? [key, key.slice(0, again)] : [key];
+}
+
 /** What a runner answers about one thread (`PostgresAgentRunner.tookMessages`). */
 export type ThreadTook = (
   threadId: string,
@@ -77,7 +88,9 @@ export function createTakenCheck(deps: {
         ids.map((id) => [dispatchRunId(actor.id, channel.id, id), id]),
       );
       const runs = [...dispatched.keys()];
-      const [queued, ran, said] = await Promise.all([
+      // An answer to a question of this conversation, waiting for its turn to be carried on.
+      const questions = ids.flatMap(answeredQuestions);
+      const [queued, ran, said, answered] = await Promise.all([
         database
           .select({ id: workItems.key })
           .from(workItems)
@@ -101,12 +114,37 @@ export function createTakenCheck(deps: {
               eq(groupMessages.channelId, channel.id),
             ),
           ),
+        questions.length === 0
+          ? []
+          : database
+              .select({ key: workItems.key, payload: workItems.payload })
+              .from(workItems)
+              .where(
+                and(
+                  eq(workItems.kind, "person.response"),
+                  inArray(workItems.key, questions),
+                ),
+              ),
       ]);
       for (const { id } of [...queued, ...ran]) {
         const asId = dispatched.get(id);
         if (asId) taken.add(asId);
       }
       for (const { id } of said) taken.add(id);
+      for (const { key, payload } of answered) {
+        const answer = payload as {
+          ownerUserId?: string;
+          threadId?: string;
+          question?: PersonQuestion;
+        };
+        const id = questionAnswerId(key, answer.question);
+        if (
+          answer.ownerUserId === actor.id &&
+          answer.threadId === channel.threadId &&
+          ids.includes(id)
+        )
+          taken.add(id);
+      }
     }
     const known = files.filter(isUuidShaped);
     const there = new Set(
