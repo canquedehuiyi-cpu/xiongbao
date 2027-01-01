@@ -1,7 +1,16 @@
 import { afterAll, beforeEach, expect, test } from "bun:test";
 import { randomUUID } from "node:crypto";
 import { ɵGLOBAL_STORE } from "@copilotkit/runtime/v2";
-import { and, asc, eq, isNull, sql } from "drizzle-orm";
+import {
+  and,
+  asc,
+  eq,
+  isNotNull,
+  isNull,
+  type SQL,
+  StringChunk,
+  sql,
+} from "drizzle-orm";
 import { createActivityStore } from "../src/activity/activity";
 import {
   createDroppedTurnNotices,
@@ -24,12 +33,14 @@ import {
 } from "../src/agents/acp/left-work";
 import { type AcpRelay, createAcpRelay } from "../src/agents/acp/relay";
 import { type AcpTurnStore, createAcpTurnStore } from "../src/agents/acp/turns";
-import { createHandoffDesk } from "../src/agents/handoff";
+import { createHandoffDesk, handoffRunId } from "../src/agents/handoff";
+import { createHandoffRunner } from "../src/agents/handoff-runner";
 import {
   bringHomeWhatIsOwed,
   endedUnfollowed,
   endWorkUnderWay,
   handedWorkComesBack,
+  handedWorkEnds,
   sayWhereTurnWasAsked,
   startHandoffDelivery,
 } from "../src/agents/handoff-wiring";
@@ -45,6 +56,8 @@ import {
   acpTurns,
   agentProfiles,
   agents,
+  channels,
+  groupBotThreads,
   registeredDevices,
   tasks,
   threadRuns,
@@ -136,6 +149,10 @@ const inTheWay: {
   transaction?: (run: () => Promise<unknown>) => Promise<unknown>;
   /** As the delivery writes down that a hop is over. */
   finish?: () => void;
+  /** As the delivery closes a card. */
+  close?: () => void;
+  /** Before a statement of a transaction of the delivery, by how that begins. */
+  statement?: (begins: string) => Promise<unknown>;
 } = {};
 const lost = () => {
   throw new Error("the connection to the database was lost");
@@ -149,6 +166,27 @@ const delivering = new Proxy(database, {
       return (...work: Parameters<typeof database.transaction>) =>
         around(() => target.transaction(...work));
     }
+    if (key === "transaction" && inTheWay.statement)
+      return (work: Parameters<typeof database.transaction>[0]) =>
+        target.transaction((transaction) =>
+          work(
+            new Proxy(transaction, {
+              get(inner, name) {
+                const value = Reflect.get(inner, name);
+                if (name !== "execute")
+                  return typeof value === "function"
+                    ? value.bind(inner)
+                    : value;
+                return async (query: SQL) => {
+                  const [begins] = query.queryChunks;
+                  if (begins instanceof StringChunk)
+                    await inTheWay.statement?.(begins.value.join(""));
+                  return inner.execute(query);
+                };
+              },
+            }),
+          ),
+        );
     if (key === "update" && inTheWay.finish) {
       const { finish } = inTheWay;
       return (table: typeof workItems) => ({
@@ -162,8 +200,24 @@ const delivering = new Proxy(database, {
   },
 });
 /** What a group was told: a conversation that maps to no channel of its own is a group's. */
-const toldGroups: { threadId: string; agentId: string; text: string }[] = [];
-const delivers = (at: typeof startup) =>
+const toldGroups: {
+  threadId: string;
+  agentId: string;
+  text: string;
+  fixed?: string;
+}[] = [];
+/** The board, as the delivery closes its cards there. */
+const closing = new Proxy(board, {
+  get(target, key) {
+    const value = Reflect.get(target, key);
+    if (key !== "finished") return value;
+    return async (...card: Parameters<typeof board.finished>) => {
+      inTheWay.close?.();
+      return target.finished(...card);
+    };
+  },
+});
+const delivers = (at: typeof startup, owedEveryMs?: number) =>
   startHandoffDelivery({
     config: {
       databaseUrl: testDatabaseUrl(),
@@ -195,7 +249,7 @@ const delivers = (at: typeof startup) =>
       },
       threadRunner: () => threadRunner,
     },
-    board,
+    board: closing,
     threadIdentity: { mint: () => randomUUID() },
     groupConversations: {
       announceHandoff: async (line: (typeof toldGroups)[number]) =>
@@ -208,9 +262,30 @@ const delivers = (at: typeof startup) =>
     },
     say: (line: Parameters<typeof sayAsBot>[0]) => sayAsBot(line),
     hopWaitsMs: HOP_WAITS_MS,
+    owedEveryMs,
     startup: at,
   } as unknown as Parameters<typeof startHandoffDelivery>[0]);
 await delivers(startup);
+/** Another server of the deployment delivers too, until `ends`. */
+const anotherServer = async (owedEveryMs?: number) => {
+  const closes: (() => unknown)[] = [];
+  const open = <T>(opened: T, close: (opened: T) => unknown) => {
+    closes.push(() => close(opened));
+    return opened;
+  };
+  await delivers(
+    {
+      acquire: async (opens, close) => open(await opens(), close),
+      acquireSync: (opens, close) => open(opens(), close),
+    },
+    owedEveryMs,
+  );
+  return {
+    ends: async () => {
+      for (const close of closes) await close();
+    },
+  };
+};
 const turns = createAcpTurnStore(database);
 const comesBack = handedWorkComesBack(database);
 const starterOn = (runner: PostgresAgentRunner) =>
@@ -258,7 +333,7 @@ const tellDropped = createDroppedTurnNotices({
 const closeLeftWork = createLeftWork({
   database,
   delivery,
-  bringBack: (turn) => comesBack({ ...turn, text: endedUnfollowed(turn) }),
+  bringBack: handedWorkEnds(database),
   say: sayAsBot,
   sayAgainMs: 50,
 });
@@ -268,6 +343,9 @@ const closed = closesTurns({
   leftWork: closeLeftWork,
 });
 
+/** What a server that is gone was running: here it goes on, and would into the test files after this one. */
+type HeldRun = { isRunning: boolean; agent: { abortRun(): void } | null };
+const ofGoneServers: HeldRun[] = [];
 const hired: string[] = [];
 beforeEach(async () => {
   toldGroups.length = 0;
@@ -277,6 +355,8 @@ beforeEach(async () => {
 });
 afterAll(async () => {
   for (const stop of stops) await stop();
+  for (const run of ofGoneServers) run.agent?.abortRun();
+  await until(() => ofGoneServers.every(({ isRunning }) => !isRunning));
   await clear();
   await runAsTenant("platform", async () => {
     for (const id of hired)
@@ -486,12 +566,15 @@ async function scene(name: string, turnTimeoutMs?: number) {
     serverRestarts: async () => {
       computer.goesAway();
       const held = ɵGLOBAL_STORE as unknown as {
-        peek(threadId: string): object | undefined;
-        removeThread(threadId: string, entry: object): void;
+        peek(threadId: string): HeldRun | undefined;
+        removeThread(threadId: string, entry: HeldRun): void;
       };
       const lane = String(at().threadId);
       const entry = held.peek(lane);
-      if (entry) held.removeThread(lane, entry);
+      if (entry) {
+        held.removeThread(lane, entry);
+        ofGoneServers.push(entry);
+      }
       const next = new PostgresAgentRunner(database, board);
       // The runs of the one before are nobody's: their heartbeat is old. Closed as index.ts closes them.
       await runAsTenant("platform", () =>
@@ -1587,6 +1670,16 @@ test("its card is followed and the work is over without a hand-in: Stop is not o
   here.computer.ends("做了一半，先这样");
   await until(async () => (await here.reads()).length > 1);
   expect((await here.hop()).stoppable).toBeFalse();
+  expect(await here.shown()).toEqual({ completed: ["delivered", "delivered"] });
+}, 30_000);
+
+test("its card is followed and the work goes wrong: the activity has it as failed, and not as under way", async () => {
+  const here = await longWork("followed-wrong");
+  await here.follows();
+  here.computer.ends("整理到一半", "error");
+  await until(async () => (await here.reads()).length > 1);
+  expect((await here.card()).status).toBe("running");
+  expect(await here.shown()).toEqual({ completed: ["failed", "failed"] });
 }, 30_000);
 
 test("its card is followed and given to another employee: the first one stops, and it is said of that one, where it was asked", async () => {
@@ -1609,6 +1702,16 @@ test("its card is followed and given to another employee: the first one stops, a
       .where(eq(threads.id, other.threadId)),
   );
   expect(JSON.stringify(theirs?.messages)).not.toContain("这边已经停下");
+  const stopped = { completed: ["cancelled", "cancelled"] };
+  expect(await here.shown()).toEqual(stopped);
+  // What the other one makes of it is not what this one did.
+  await runAsTenant(here.id, () =>
+    database
+      .update(tasks)
+      .set({ status: "awaiting_review" })
+      .where(eq(tasks.tenantId, here.id)),
+  );
+  expect(await here.shown()).toEqual(stopped);
 }, 30_000);
 
 test("the card is another employee's by the time the work is done: the answer is said where it was asked, as the one that did it", async () => {
@@ -1630,15 +1733,7 @@ test("the card is another employee's by the time the work is done: the answer is
 }, 30_000);
 
 test("another server has the hop before the first has put its work in the queue: given out once", async () => {
-  const closes: (() => unknown)[] = [];
-  const open = <T>(opened: T, close: (opened: T) => unknown) => {
-    closes.push(() => close(opened));
-    return opened;
-  };
-  await delivers({
-    acquire: async (opens, close) => open(await opens(), close),
-    acquireSync: (opens, close) => open(opens(), close),
-  });
+  const other = await anotherServer();
   try {
     const here = await scene("two-servers");
     await here.computer.connects();
@@ -1665,6 +1760,444 @@ test("another server has the hop before the first has put its work in the queue:
       DONE,
     ]);
   } finally {
-    for (const close of closes) await close();
+    await other.ends();
   }
 }, 30_000);
+
+for (const [when, statement] of [
+  ["is about to write down", "pg_advisory_xact_lock"],
+  ["writes down", "insert into"],
+] as const)
+  test(`a server puts its work in the queue just as another, which found none, ${when} that it is not to come: one of them has it`, async () => {
+    const other = await anotherServer();
+    try {
+      const here = await scene(`marks-${when.length}`);
+      await here.computer.connects();
+      let go: () => void = () => undefined;
+      const gate = new Promise<void>((done) => {
+        go = done;
+      });
+      let asked = 0;
+      inTheWay.history = async () => {
+        asked += 1;
+        if (asked === 1) await gate;
+      };
+      await here.handsOver();
+      await until(() => asked === 1);
+      let crossed = false;
+      inTheWay.statement = async (begins) => {
+        if (crossed || !begins.includes(statement)) return;
+        go();
+        // Time enough for the first to put it there, if nothing keeps it.
+        await settle(700);
+        crossed = true;
+      };
+      await here.hopIsTakenUpAgain();
+      await until(() => crossed && here.computer.begun() === 1);
+      await settle(300);
+      here.computer.ends(DONE);
+      await until(async () => (await here.reads()).includes(DONE));
+      await until(here.hopIsOver);
+      await settle(300);
+      expect(here.computer.begun()).toBe(1);
+      expect((await here.reads()).filter((line) => line === DONE)).toEqual([
+        DONE,
+      ]);
+    } finally {
+      await other.ends();
+    }
+  }, 30_000);
+
+/** The run the work was given out as, by the computer's queue. */
+const runOf = (id: string) =>
+  runAsTenant(id, async () => {
+    const [turn] = await database
+      .select({ runRef: sql<string>`${acpTurns.prompt}->>'runRef'` })
+      .from(acpTurns)
+      .where(eq(acpTurns.tenantId, id));
+    return turn?.runRef;
+  });
+
+test("another server saw the work end, and brings that home while the hop still waits here: said once", async () => {
+  const here = await atWork("ended-elsewhere");
+  await handedWorkEnds(database)({
+    tenantId: here.id,
+    runRef: await runOf(here.id),
+    status: "cancelled",
+    why: "stopped",
+  });
+  here.computer.ends("整理到一半");
+  await until(here.hopIsOver);
+  await until(async () => (await here.onItsWay()).length === 0);
+  await settle(300);
+  expect(await here.reads()).toEqual([LEFT_WORK.stopped]);
+}, 30_000);
+
+for (const back of [true, false])
+  test(`the server starts again while the hop waits, and the computer is removed before the hop is tried again (back by then: ${back}): said once`, async () => {
+    const here = await atWork(`removed-left-${back}`);
+    await here.hopIsLeft();
+    await here.computer.serverRestarts();
+    if (back) await here.computer.isBack("running");
+    await here.computer.removed();
+    await until(async () => (await here.reads()).length > 0);
+    await here.hopIsTakenUpAgain();
+    await until(here.hopIsOver);
+    await until(async () => (await here.onItsWay()).length === 0);
+    await settle(300);
+    expect(await here.reads()).toEqual([
+      expect.stringContaining("移除或换了账号"),
+    ]);
+    expect(await here.cards()).toEqual(["failed"]);
+    expect(await here.shown()).toEqual({ completed: ["stopped", "stopped"] });
+  }, 30_000);
+
+test("its card is followed and given to another employee while the hop still waits: said as it is, and nobody is asked to go on with it", async () => {
+  const here = await atWork("reassigned-soon");
+  await here.follows();
+  here.computer.says("整理到一半");
+  await here.reassigns(await here.another());
+  await until(() => here.computer.cancels.length > 0);
+  await until(here.hopIsOver);
+  await until(async () => (await here.reads()).length > 0);
+  await settle(300);
+  expect(await here.reads()).toEqual([
+    "这件活换人接手了，小码这边已经停下，没有做完。",
+  ]);
+}, 30_000);
+
+/** The hops of this person's were over a day ago, and the server drops what is as old. */
+const aDayLater = async (id: string) => {
+  await runAsTenant("platform", () =>
+    database
+      .update(workItems)
+      .set({ finishedAt: sql`now() - interval '25 hours'` })
+      .where(and(eq(workItems.tenantId, id), isNotNull(workItems.finishedAt))),
+  );
+  return createHandoffRunner({
+    queue: workQueue,
+    owner: "reaper",
+    sign: () => "",
+    auditStore: { insert: async () => undefined },
+    delivery: { deliver: async () => lost() },
+  }).reap();
+};
+
+for (const gone of [false, true])
+  test(`the computer is off for longer than a hop is kept, and then does the work (the server goes as it is done: ${gone}): said, and nothing is owed any more`, async () => {
+    const here = await scene(`weekend-${gone}`);
+    await here.handsOver();
+    await until(async () => (await here.reads()).length > 0);
+    await until(async () => (await here.onItsWay()).length === 0);
+    expect(await aDayLater(here.id)).toBeGreaterThan(0);
+    await here.computer.connects();
+    await until(() => here.computer.begun() === 1);
+    if (gone) inTheWay.handIn = () => new Promise(() => undefined);
+    here.computer.ends(DONE);
+    await until(async () => (await here.turns())[0] === "done");
+    if (gone) {
+      await here.computer.serverRestarts();
+      delete inTheWay.handIn;
+      await here.wasAWhileAgo();
+      await bringHomeWhatIsOwed({ database, board })();
+    }
+    await until(async () => (await here.reads()).length > 1);
+    expect(await here.reads()).toEqual([
+      QUEUED,
+      gone ? endedUnfollowed({ status: "done" }) : DONE,
+    ]);
+    expect(await here.cards()).toEqual(["awaiting_review"]);
+    const owing = await runAsTenant(here.id, () =>
+      database
+        .select({ key: workItems.key })
+        .from(workItems)
+        .where(
+          and(
+            eq(workItems.tenantId, here.id),
+            sql`${workItems.payload}->>'owes' is not null`,
+          ),
+        ),
+    );
+    expect(owing).toEqual([]);
+  }, 30_000);
+
+test("what is owed is brought home by the server's own round", async () => {
+  const here = await longWork("owed-round");
+  inTheWay.handIn = () => new Promise(() => undefined);
+  here.computer.ends(DONE);
+  await until(async () => (await here.turns())[0] === "done");
+  await here.computer.serverRestarts();
+  delete inTheWay.handIn;
+  await here.wasAWhileAgo();
+  const other = await anotherServer(50);
+  try {
+    await until(async () => (await here.reads()).length > 1);
+  } finally {
+    await other.ends();
+  }
+  expect(await here.reads()).toEqual([
+    STILL,
+    endedUnfollowed({ status: "done" }),
+  ]);
+}, 30_000);
+
+/** The work ends (`ends`) while the database takes nothing, and the server gives up bringing it home. */
+async function notBroughtHome(name: string, ends: [string, string?]) {
+  const here = await longWork(name);
+  inTheWay.transaction = async () => lost();
+  here.computer.ends(...ends);
+  await until(async () => (await here.turns())[0] === "done");
+  await until(async () => (await here.cards())[0] !== "running");
+  await settle(2_000);
+  delete inTheWay.transaction;
+  await here.wasAWhileAgo();
+  expect(await here.reads()).toEqual([STILL]);
+  return here;
+}
+
+test("it went wrong over there, and that is brought home later: not said to be done", async () => {
+  const here = await notBroughtHome("owed-wrong", ["", "error"]);
+  await bringHomeWhatIsOwed({ database, board })();
+  await until(async () => (await here.reads()).length > 1);
+  expect(await here.reads()).toEqual([
+    STILL,
+    endedUnfollowed({ status: "done", failed: true }),
+  ]);
+  expect(await here.cards()).toEqual(["failed"]);
+}, 30_000);
+
+test("handed in with a file, and its answer never came home: the file stays on its card", async () => {
+  const here = await notBroughtHome("owed-file", [DONE]);
+  await runAsTenant(here.id, () =>
+    database
+      .update(tasks)
+      .set({ deliverableRef: "file-1" })
+      .where(eq(tasks.tenantId, here.id)),
+  );
+  await bringHomeWhatIsOwed({ database, board })();
+  await until(async () => (await here.reads()).length > 1);
+  expect(await here.card()).toMatchObject({
+    status: "awaiting_review",
+    deliverableRef: "file-1",
+  });
+}, 30_000);
+
+test("nobody followed it as it went wrong, and its card is open still: closed as not done", async () => {
+  const here = await longWork("owed-wrong-open");
+  await here.computer.serverRestarts();
+  await runAsTenant(here.id, () =>
+    database
+      .update(acpTurns)
+      .set({
+        status: "done",
+        prompt: sql`${acpTurns.prompt} || '{"failed": true}'::jsonb`,
+      })
+      .where(eq(acpTurns.tenantId, here.id)),
+  );
+  await here.wasAWhileAgo();
+  expect(await here.cards()).toEqual(["running"]);
+  await bringHomeWhatIsOwed({ database, board })();
+  await until(async () => (await here.reads()).length > 1);
+  expect(await here.cards()).toEqual(["failed"]);
+}, 30_000);
+
+test("answered at the last try, and that the hop is over cannot be written down: not said to have failed as well", async () => {
+  const here = await atWork("last-try");
+  here.computer.ends("", "error");
+  await until(async () => (await here.cards())[0] === "failed");
+  await until(async () => !(await here.hopIsHeld()));
+  await runAsTenant("platform", () =>
+    database
+      .update(workItems)
+      .set({ attempts: 4 })
+      .where(eq(workItems.tenantId, here.id)),
+  );
+  await here.minuteLater();
+  await until(() => here.computer.begun() === 2);
+  inTheWay.finish = () => {
+    delete inTheWay.finish;
+    lost();
+  };
+  here.computer.ends(DONE);
+  await until(async () => (await here.reads()).length > 0);
+  await until(async () => !inTheWay.finish && !(await here.hopIsHeld()));
+  const offered = await runAsTenant(here.id, () =>
+    database
+      .select({ key: workItems.key })
+      .from(workItems)
+      .where(eq(workItems.tenantId, here.id)),
+  );
+  expect(offered.filter(({ key }) => key.startsWith("notice:"))).toEqual([]);
+  expect(await here.reads()).toEqual([DONE]);
+}, 30_000);
+
+test("the database does not take it that the card is closed: it is closed a moment later", async () => {
+  const here = await atWork("close-fails");
+  inTheWay.close = () => {
+    delete inTheWay.close;
+    lost();
+  };
+  here.computer.ends(DONE);
+  await until(async () => (await here.cards())[0] === "awaiting_review");
+  expect(inTheWay.close).toBeUndefined();
+  expect(await here.cards()).toEqual(["awaiting_review"]);
+  await until(async () => (await here.reads()).length > 0);
+  expect(await here.reads()).toEqual([DONE]);
+}, 30_000);
+
+/** The conversation is the employee's in a group, where others read what is said. */
+const inAGroup = async ({ id, threadId }: { id: string; threadId: string }) =>
+  runAsTenant(id, async () => {
+    const at = { channelId: `${id}-group`, agentId: `${id}-bot` };
+    await database
+      .insert(channels)
+      .values({ id: at.channelId, name: "群", description: "" });
+    await database
+      .insert(groupBotThreads)
+      .values({ ...at, ownerUserId: id, threadId });
+  });
+
+for (const how of ["cut", "removed", "done"] as const)
+  test(`asked in a group, and the work is over after the hop is (${how}): nobody reads of its hirer's account or computer, and its own words stay as they are`, async () => {
+    const here = await longWork(`group-${how}`);
+    await inAGroup(here);
+    const told = () =>
+      toldGroups.filter(({ threadId }) => threadId === here.threadId);
+    await until(() => told().length > 0);
+    const own = "这台电脑已经移除，这件活停了，我换了一台做完的。";
+    if (how === "cut") {
+      await runAsTenant(here.id, () =>
+        takeBackAcpTurns(database, here.id, { keepOwn: false }),
+      );
+      await threadRunner.stopTenant(here.id, { keepOwn: false });
+    } else if (how === "removed") await here.computer.removed();
+    else here.computer.ends(own);
+    await until(() => told().length > 1);
+    await settle(300);
+    expect(told()).toHaveLength(2);
+    const said = told().at(-1);
+    if (how === "done") {
+      expect(said).toMatchObject({ text: own });
+      expect(said).not.toHaveProperty("fixed");
+    } else {
+      expect(said?.text).not.toMatch(/熊宝账号|电脑/);
+      expect(said?.text).toMatch(/没有做完|还没做完/);
+      // Nobody is asked whether it may be shared: it is the server's own.
+      expect(said?.fixed).toStartWith("handoff-fixed-");
+    }
+  }, 30_000);
+
+/** What the version before wrote down of this person's work, and what it did not. */
+const byTheVersionBefore = (id: string) =>
+  runAsTenant(id, async () => {
+    await database
+      .update(acpTurns)
+      .set({
+        prompt: sql`${acpTurns.prompt} - 'failed' - 'askedIn' - 'claimedAt'`,
+      })
+      .where(eq(acpTurns.tenantId, id));
+    await database
+      .update(workItems)
+      .set({ payload: sql`${workItems.payload} - 'failedTry' - 'owes'` })
+      .where(eq(workItems.tenantId, id));
+  });
+
+test("a try went wrong under the version before, and this one has the hop: not said to be done", async () => {
+  const here = await atWork("before-wrong");
+  here.computer.ends("", "error");
+  await until(async () => (await here.cards())[0] === "failed");
+  await until(async () => !(await here.hopIsHeld()));
+  await byTheVersionBefore(here.id);
+  await here.minuteLater();
+  await until(() => here.computer.begun() === 2);
+  here.computer.ends(DONE);
+  await until(async () => (await here.reads()).length > 0);
+  expect(await here.reads()).toEqual([DONE]);
+}, 30_000);
+
+for (const back of [true, false])
+  test(`begun under the version before, and its computer is removed under this one (back by then: ${back}): not said to be unbegun`, async () => {
+    const here = await longWork(`before-removed-${back}`);
+    here.computer.says("整理到一半");
+    await settle(200);
+    await byTheVersionBefore(here.id);
+    await here.computer.serverRestarts();
+    if (back) await here.computer.isBack("running");
+    await here.computer.removed();
+    await until(async () => (await here.reads()).length > 1);
+    expect(await here.reads()).toEqual([
+      STILL,
+      expect.stringContaining("请先核对"),
+    ]);
+  }, 30_000);
+
+for (const [what, then] of [
+  ["nothing more", async () => undefined],
+  [
+    "followed by its person",
+    (id: string, card: string) => delivery.track(id, card, `user:${id}`),
+  ],
+  [
+    "cancelled by its person",
+    (id: string, card: string) =>
+      database
+        .update(tasks)
+        .set({ status: "cancelled" })
+        .where(and(eq(tasks.tenantId, id), eq(tasks.id, card))),
+  ],
+] as const)
+  test(`work an employee without a computer of its own answered, its card ${what}: the activity has it as delivered, as ever`, async () => {
+    const id = `hopext-plain-${what.length}-${suite}`;
+    const [asks, does, threadId] = [`${id}-asks`, `${id}-does`, randomUUID()];
+    const key = `${threadId}-r1:${does}`;
+    const runRef = handoffRunId(key, 1);
+    await runAsTenant(id, async () => {
+      await database
+        .insert(users)
+        .values({ id, email: `${id}@example.test`, name: "Owner" });
+      for (const one of [asks, does])
+        await database
+          .insert(agents)
+          .values({ id: one, name: one, type: "built_in", configuration: {} });
+      await database
+        .insert(threads)
+        .values({ id: threadId, agentId: asks, messagesSnapshot: [] });
+    });
+    const card = await board.opened({
+      tenantId: id,
+      title: "查一下天气",
+      executorAgentId: does,
+      source: "handoff",
+      channelRef: threadId,
+      runRef,
+    });
+    await runAsTenant(id, async () => void (await then(id, card ?? "")));
+    await board.finished({ tenantId: id, runRef, failed: false });
+    await runAsTenant(id, () =>
+      database.insert(workItems).values({
+        kind: "bot.message",
+        key,
+        attempts: 1,
+        finishedAt: new Date(),
+        payload: {
+          fromBotId: asks,
+          toBotId: does,
+          actorId: id,
+          threadId,
+          runId: `${threadId}-r1`,
+          depth: 0,
+          task: "查一下天气",
+        },
+      }),
+    );
+    const shown = await runAsTenant(id, () =>
+      createActivityStore(database).forBot(id, does),
+    );
+    expect(
+      Object.entries(shown).flatMap(([where, items]) =>
+        items
+          .filter(({ kind }) => kind === "handoff")
+          .map(({ status }) => `${where}/${status}`),
+      ),
+    ).toEqual(["completed/delivered"]);
+  });

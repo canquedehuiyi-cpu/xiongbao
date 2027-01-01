@@ -80,9 +80,9 @@ import { createAgentFetch } from "./agents/endpoint";
 import { createHandoffDesk } from "./agents/handoff";
 import { createHandoffRunner } from "./agents/handoff-runner";
 import {
-  endedUnfollowed,
   endWorkUnderWay,
   handedWorkComesBack,
+  handedWorkEnds,
   rosterLineFrom,
   sayWhereHopWasAsked,
   sayWhereTurnWasAsked,
@@ -4140,8 +4140,7 @@ await startupLifecycle.run(async (startup) => {
   closeLeftWork = createLeftWork({
     database,
     delivery: deliveryLoop,
-    bringBack: (turn) =>
-      bringHandedWorkBack({ ...turn, text: endedUnfollowed(turn) }),
+    bringBack: handedWorkEnds(database),
     say: (line) => sayInWhosever({ ...line, handedTo: line.agentId }),
   });
 

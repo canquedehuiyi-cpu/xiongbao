@@ -232,6 +232,8 @@ export type WorkQueue = {
     olderThanMs: number;
     finishedOlderThanMs?: number;
     maxAttempts?: number;
+    /** A row whose payload has this is kept, however old: something is still to come of it. */
+    keepWith?: string;
   }) => Promise<number>;
 };
 
@@ -570,6 +572,7 @@ export function createWorkQueue(database: Database): WorkQueue {
       olderThanMs,
       finishedOlderThanMs = olderThanMs,
       maxAttempts = DEFAULT_MAX_ATTEMPTS,
+      keepWith,
     }) {
       const cutoff = fromNow(-olderThanMs);
       const finishedCutoff = fromNow(-finishedOlderThanMs);
@@ -579,6 +582,9 @@ export function createWorkQueue(database: Database): WorkQueue {
           .where(
             and(
               eq(workItems.kind, kind),
+              ...(keepWith
+                ? [sql`${workItems.payload}->>${keepWith} is null`]
+                : []),
               or(
                 lt(workItems.finishedAt, finishedCutoff),
                 /*

@@ -530,7 +530,7 @@ export const forEveryone = (reason: string): string =>
     )
     // `LEFT_WORK` (agents/acp/left-work.ts), which may name who had the work (`sayWhereHopWasAsked`).
     .replace(
-      /这台电脑已经移除，(?=(?:交给[^，。]*的)?这件活停了)|这台电脑就移除了，(?=已经作废)/g,
+      /这台电脑已经移除，(?=(?:交给.*?的)?这件活停了)|这台电脑就移除了，(?=已经作废)/g,
       "",
     );
 

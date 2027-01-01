@@ -68,6 +68,8 @@ function runner(options?: {
   computerChanged?: () => Promise<boolean>;
   /** The one asked is an external employee, and what came of its turn. */
   external?: { waiting?: true; error?: Error };
+  /** Nobody finds the work its answer is of any more. */
+  workGone?: boolean;
   /** What is said where that one still has the work from an earlier try. */
   alreadyAtIt?: (
     work: HandoffWork,
@@ -99,7 +101,7 @@ function runner(options?: {
   const settled: Array<{ threadId: string; after: string[] }> = [];
 
   /** Why each finished hop is over, where it was not delivered. */
-  const reasons: (string | undefined)[] = [];
+  const reasons: (string | null | undefined)[] = [];
   const said: unknown[] = [];
 
   const queue = {
@@ -121,7 +123,7 @@ function runner(options?: {
     }: {
       key: string;
       owner: string;
-      reason?: string;
+      reason?: string | null;
     }) => {
       calls.push({ verb: "finish", key, owner });
       reasons.push(reason);
@@ -201,8 +203,10 @@ function runner(options?: {
       },
       computerChanged: options?.computerChanged,
       alreadyAtIt: options?.alreadyAtIt,
-      comesBack: async ({ runId, text }) =>
-        void broughtHome.push({ runId, text }),
+      comesBack: async ({ runId, text }) => {
+        broughtHome.push({ runId, text });
+        return options?.workGone !== true;
+      },
       delivery: {
         deliver: async ({ work, message, shown, assertion }) => {
           delivered.push({ message, assertion });
@@ -279,6 +283,33 @@ describe("work for an external employee, which is given out once", () => {
       expect(broughtHome).toEqual([...comes]);
       expect(offered).toEqual([]);
     });
+
+  for (const workGone of [false, true])
+    test(`its answer in time goes home one way, whoever else may bring it (its work cannot be found any more: ${workGone})`, async () => {
+      const {
+        runner: sweeper,
+        broughtHome,
+        offered,
+        reasons,
+      } = runner({ external: {}, answer: "做好了", workGone });
+      await sweeper.sweep();
+      expect(broughtHome).toEqual(home);
+      expect(offered.map(({ answer }) => answer)).toEqual(
+        workGone ? ["做好了"] : [],
+      );
+      // Nor does it keep why an earlier try of it was put off.
+      expect(reasons).toEqual([null]);
+    });
+
+  test("its try went wrong: which one that was is kept with the hop, for a server that finds its work over", async () => {
+    const { runner: sweeper, released } = runner({
+      claimed: [claimed("run-1:abc", 2)],
+      external: { error: new Error("no") },
+      answer: "做了一半",
+    });
+    await sweeper.sweep();
+    expect(released).toEqual([{ uncounted: false, payload: { failedTry: 2 } }]);
+  });
 });
 
 describe("delivering a hop", () => {

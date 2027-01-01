@@ -28,7 +28,10 @@ import {
   HOP_OF_CHANGED_COMPUTER,
   TURN_OF_REMOVED_COMPUTER,
 } from "../agents/acp/account-cut";
-import { FINAL_ACP_TURN_STATUSES } from "../agents/acp/turns";
+import {
+  FINAL_ACP_TURN_STATUSES,
+  isFinalAcpTurnStatus,
+} from "../agents/acp/turns";
 import { HANDOFF_KIND, handoffRunId } from "../agents/handoff";
 import { relayKey } from "../agents/handoff-runner";
 import { BOT_PAUSED_REASON } from "../agents/lifecycle";
@@ -229,10 +232,11 @@ export function createActivityStore(
     );
 
   /**
-   * Where the work of these hops is, by key, for a hop that is over while its work is not: an external
-   * employee's computer was off, or it is at work for longer than a hop waits. Told by the hop's card, and
-   * by the turn that answers for it. `open`: that turn is not over, which is what a stop can reach. Absent: the
-   * work was over with its hop.
+   * Where the work of these hops is, by key, for a hop that is over while its work is not, or came to nothing:
+   * an external employee's computer was off, or it is at work for longer than a hop waits. Told by the turn it
+   * has of it, and then by its card while that is still its own: followed, that one is open after the work is
+   * over, and may be another employee's by then. `open`: that turn is not over, which is what a stop can reach.
+   * Absent: the work was done with its hop, or was no external employee's.
    */
   async function whereHandedWorkIs(
     ownerUserId: string,
@@ -253,41 +257,53 @@ export function createActivityStore(
       ),
     );
     if (hopOf.size === 0) return went;
-    const cards = await database
+    const runRef = sql<string>`${acpTurns.prompt}->>'runRef'`;
+    const turns = await database
       .select({
-        runRef: tasks.runRef,
-        status: tasks.status,
-        // Before the card: that one is closed with the server that began the work, which goes on without it.
-        turn: sql<string | null>`(
-          select ${acpTurns.status} from ${acpTurns}
-          where ${acpTurns.tenantId} = ${tasks.tenantId}
-            and ${notInArray(acpTurns.status, [...FINAL_ACP_TURN_STATUSES])}
-            and ${acpTurns.prompt}->>'runRef' = ${tasks.runRef}
-          limit 1
-        )`,
+        runRef,
+        status: acpTurns.status,
+        failed: sql<boolean>`coalesce((${acpTurns.prompt}->>'failed')::boolean, false)`,
+        card: tasks.status,
       })
-      .from(tasks)
-      .where(
+      .from(acpTurns)
+      .leftJoin(
+        tasks,
         and(
-          eq(tasks.tenantId, ownerUserId),
+          eq(tasks.tenantId, acpTurns.tenantId),
           eq(tasks.source, "handoff"),
-          inArray(tasks.runRef, [...hopOf.keys()]),
+          eq(tasks.runRef, runRef),
+          eq(tasks.executorAgentId, acpTurns.agentId),
         ),
       )
-      // The last try's card speaks for the hop.
-      .orderBy(asc(tasks.createdAt));
-    for (const { runRef, status, turn } of cards) {
-      const key = hopOf.get(runRef ?? "");
+      .where(
+        and(
+          eq(acpTurns.tenantId, ownerUserId),
+          inArray(runRef, [...hopOf.keys()]),
+        ),
+      )
+      // The last try's speaks for the hop.
+      .orderBy(asc(acpTurns.createdAt));
+    for (const { runRef, status, failed, card } of turns) {
+      const key = hopOf.get(runRef);
       if (!key) continue;
-      const open = turn !== null;
-      if (open || status === "running" || status === "needs_action")
+      if (!isFinalAcpTurnStatus(status))
         went.set(key, {
-          status: turn === "queued" ? "queued" : "running",
-          open,
+          status: status === "queued" ? "queued" : "running",
+          open: true,
         });
-      else if (status === "failed" || status === "cancelled")
-        went.set(key, { status, open });
-      else went.delete(key);
+      else if (card === "failed" || card === "cancelled")
+        went.set(key, { status: card, open: false });
+      else if (
+        (status === "done" && !failed) ||
+        card === "awaiting_review" ||
+        card === "done"
+      )
+        went.delete(key);
+      else
+        went.set(key, {
+          status: status === "cancelled" ? "cancelled" : "failed",
+          open: false,
+        });
     }
     return went;
   }

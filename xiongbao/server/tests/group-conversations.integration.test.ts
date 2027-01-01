@@ -4360,8 +4360,12 @@ describe("a group turn carried on after an approval, with nothing said", () => {
     expect(forEveryone(LEFT_WORK.removed)).toBe(
       "这件活停了。做没做完请先核对。",
     );
-    const named = LEFT_WORK.removed.replace("这件活", "交给小码的这件活");
-    expect(forEveryone(named)).toBe("交给小码的这件活停了。做没做完请先核对。");
+    for (const name of ["小码", "小码，前端", "小码。"]) {
+      const named = LEFT_WORK.removed.replace("这件活", `交给${name}的这件活`);
+      expect(forEveryone(named)).toBe(
+        `交给${name}的这件活停了。做没做完请先核对。`,
+      );
+    }
     expect(forEveryone(LEFT_WORK.unstarted)).toBe(
       "这件活还没开始，已经作废，不会自己开始。需要的话请重新交代一次。",
     );

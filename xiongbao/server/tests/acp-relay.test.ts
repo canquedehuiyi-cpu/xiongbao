@@ -1789,6 +1789,26 @@ describe("acp relay: turns nobody here follows", () => {
     expect(cancels(t.down)).toEqual([]);
   });
 
+  test("what it asked is answered while its words are kept: its run is not asked again", async () => {
+    const t = orphans("taken");
+    await t.running("turn-1");
+    t.relay.fromRunner(t.from(), update("turn-1", 1));
+    t.relay.fromRunner(t.from(), permissionRequest("turn-1"));
+    expect(await t.relay.drain(t.from())).toBeTrue();
+    t.relay.send(target, {
+      type: "acp.permission.answer",
+      agentId: "agent-1",
+      threadId: "thread-1",
+      requestId: "req-1",
+      optionId: "allow",
+    });
+    await t.settle();
+    t.mode.adopt = "run";
+    await t.relay.followAgain(target, "turn-1");
+    expect(t.runFrames.map(({ type, seq }) => seq ?? type)).toEqual([1]);
+    expect(t.statusOf("turn-1")).toBe("running");
+  });
+
   test("the conversation is free by the time the next word comes: it does not overtake the one that is kept", async () => {
     const t = orphans("taken");
     await t.running("turn-1");

@@ -151,6 +151,20 @@ const promptWith = (more: SQL) =>
 export const promptMarked = (mark: CutMark) =>
   promptWith(sql`jsonb_build_object('accountCut', ${mark}::text)`);
 
+/**
+ * Held to the end of this transaction by whoever puts the work of a hop's try (`runRef`) in the queue, and by
+ * whoever, finding none there, writes down that it is not to come any more (`alreadyAtItFrom`): one after the
+ * other, so the second of them sees what the first did.
+ */
+export const oneAtATimeFor = (
+  handle: Pick<Database, "execute">,
+  tenantId: string,
+  runRef: string,
+) =>
+  handle.execute(
+    sql`select pg_advisory_xact_lock(hashtextextended(${`handed-work\u001f${tenantId}\u001f${runRef}`}, 0))`,
+  );
+
 export type AcpTurnStore = {
   /**
    * Queue a turn. A `turnId` already stored is left as it is. Throws for work its person has stopped since it
@@ -256,6 +270,7 @@ export function createAcpTurnStore(
         new Error("its person stopped this work meanwhile, or another has it");
       await runAsTenant(tenantId, async () => {
         await database.transaction(async (transaction) => {
+          if (runRef) await oneAtATimeFor(transaction, tenantId, runRef);
           // Asked for by a sign-in that is gone by now: queued after the cut, nothing would cancel it.
           if (
             signedInWith === "xiongbao" &&
@@ -365,6 +380,12 @@ export function createAcpTurnStore(
     },
 
     async setStatus(tenantId, turnId, status, lastSeq, failed = false) {
+      // Begun by the version before, which did not write down when: that it had is known only until now.
+      const begun = sql`case when ${inArray(acpTurns.status, [...ACTIVE_ACP_TURN_STATUSES])} then jsonb_build_object('claimedAt', coalesce((${acpTurns.prompt}->>'claimedAt')::bigint, (extract(epoch from ${acpTurns.updatedAt}) * 1000)::bigint)) else '{}'::jsonb end`;
+      const more = [
+        ...(isFinalAcpTurnStatus(status) ? [begun] : []),
+        ...(failed ? [sql`'{"failed": true}'::jsonb`] : []),
+      ];
       const rows = await runAsTenant(tenantId, () =>
         database
           .update(acpTurns)
@@ -372,8 +393,8 @@ export function createAcpTurnStore(
             status,
             updatedAt: sql`now()`,
             ...(lastSeq === undefined ? {} : { lastSeq: raise(lastSeq) }),
-            ...(failed
-              ? { prompt: promptWith(sql`'{"failed": true}'::jsonb`) }
+            ...(more.length > 0
+              ? { prompt: promptWith(sql.join(more, sql` || `)) }
               : {}),
           })
           .where(

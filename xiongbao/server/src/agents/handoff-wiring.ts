@@ -1,6 +1,15 @@
 import { randomUUID } from "node:crypto";
 import { workOwner } from "@xiongbao/shared/work-owner";
-import { and, desc, eq, inArray, isNotNull, lt, sql } from "drizzle-orm";
+import {
+  and,
+  desc,
+  eq,
+  inArray,
+  isNotNull,
+  lt,
+  type SQL,
+  sql,
+} from "drizzle-orm";
 import { type AuditStore, handoffInitiator } from "../audit";
 import type { StartupScope } from "../auth/role-writer-lifecycle";
 import type { GroupConversations } from "../channels/group";
@@ -36,7 +45,7 @@ import {
   startWorkOfferedListener,
   type WorkOfferedListener,
 } from "../work/queue";
-import { QUEUED_CUT_REASON } from "../xiongbao-account/sign-in";
+import { forEveryone, QUEUED_CUT_REASON } from "../xiongbao-account/sign-in";
 import {
   type DroppedTurn,
   HOP_OF_CHANGED_COMPUTER,
@@ -50,6 +59,7 @@ import {
   acpPromptOf,
   FINAL_ACP_TURN_STATUSES,
   isFinalAcpTurnStatus,
+  oneAtATimeFor,
 } from "./acp/turns";
 import { HANDOFF_KIND, handoffRunId } from "./handoff";
 import {
@@ -244,7 +254,7 @@ const hopOf = async (
  */
 const interimOver = (
   database: Pick<Database, "update">,
-  hopKey: string,
+  which: SQL,
   why: string,
 ) =>
   database
@@ -257,12 +267,7 @@ const interimOver = (
       lastError: sql`case when ${workItems.finishedAt} is null then ${why}::text else ${workItems.lastError} end`,
       payload: sql`${workItems.payload} - 'owes'`,
     })
-    .where(
-      and(
-        eq(workItems.kind, HANDOFF_KIND),
-        eq(workItems.key, relayKey(hopKey)),
-      ),
-    );
+    .where(and(eq(workItems.kind, HANDOFF_KIND), which));
 
 /**
  * Ends a hop whose work an external employee goes on with, and puts on its way what is said of that, in one
@@ -297,7 +302,7 @@ const endsOwingFrom =
           and(eq(workItems.kind, kind), eq(workItems.key, relayKey(runId))),
         )
         .limit(1);
-      if (!home) await offerAnswerHome(queue, work, key, text, runId);
+      if (!home) await offerAnswerHome(queue, work, key, text, { owes: runId });
       return true;
     });
 
@@ -335,7 +340,11 @@ export const sayWhereTurnWasAsked =
             .where(
               and(eq(workItems.kind, HANDOFF_KIND), eq(workItems.key, hop.key)),
             );
-          await interimOver(database, hop.key, why);
+          await interimOver(
+            database,
+            eq(workItems.key, relayKey(hop.key)),
+            why,
+          );
         }
         return { threadId: found.askedIn, text: why };
       }));
@@ -439,6 +448,8 @@ type HandedBack = {
   text: string;
   /** The run is over and the work is not: another run brings home what comes of it. */
   goesOn?: boolean;
+  /** `text` is not its answer, but how the work it had begun ended, as this server says it. */
+  ended?: boolean;
 };
 
 /**
@@ -463,7 +474,7 @@ export const handedWorkComesBack = (database: Database) => {
 
 const bringsHome =
   (database: Database) =>
-  ({ tenantId, runRef, text, goesOn }: HandedBack): Promise<boolean> =>
+  ({ tenantId, runRef, text, goesOn, ended }: HandedBack): Promise<boolean> =>
     runAsTenant(tenantId, async () => {
       const found = runRef && (await handedOver(database, tenantId, runRef));
       if (!found) return false;
@@ -473,44 +484,75 @@ const bringsHome =
       const names = await botNamesFrom(database)([askedBy, doneBy]);
       const [fromName, toName] = [names.get(askedBy), names.get(doneBy)];
       const name = toName ?? doneBy;
-      const answer =
-        (await whyNotDone(database, tenantId, found, name)) ??
+      const why = await whyNotDone(database, tenantId, found, name);
+      const said =
+        why ??
         (text.replace(GO_ON, "要接着做，请再交代一次。") ||
           doneWithoutAWord(name));
+      // This server's own words: for everybody in a group, as its other lines there are (`sayFixed`).
+      const fixed = ended === true || why !== null;
+      const answer =
+        fixed && (await isInGroup(database, askedIn))
+          ? forEveryone(said)
+          : said;
       await database.transaction(async (transaction) => {
         const hop = await hopOf(transaction, tenantId, doneBy, runRef, {
           open: true,
         });
-        if (hop) {
-          // One after the other with the hop's own end (`endsOwingFrom`).
-          await transaction
-            .select({ key: workItems.key })
-            .from(workItems)
-            .where(
-              and(eq(workItems.kind, HANDOFF_KIND), eq(workItems.key, hop.key)),
-            )
-            .for("update");
-          await interimOver(transaction, hop.key, "its answer came");
-        }
+        // One after the other with the hop's own end (`endsOwingFrom`).
+        const [asked] = hop
+          ? await transaction
+              .select({ payload: workItems.payload })
+              .from(workItems)
+              .where(
+                and(
+                  eq(workItems.kind, HANDOFF_KIND),
+                  eq(workItems.key, hop.key),
+                ),
+              )
+              .for("update")
+          : [];
+        await interimOver(
+          transaction,
+          hop
+            ? eq(workItems.key, relayKey(hop.key))
+            : sql`${workItems.payload}->>'owes' = ${runRef}`,
+          "its answer came",
+        );
         await offerAnswerHome(
           createWorkQueue(transaction as unknown as Database),
           {
+            runId: runRef,
+            depth: 1,
+            task: found.card?.title ?? "",
+            ...(asked?.payload as Partial<HandoffWork> | undefined),
             fromBotId: askedBy,
             toBotId: doneBy,
             actorId: tenantId,
             threadId: askedIn,
-            runId: runRef,
-            depth: 1,
-            task: found.card?.title ?? "",
             ...(fromName ? { fromName } : {}),
             ...(toName ? { toName } : {}),
           },
           runRef,
           answer,
+          { fixed },
         );
       });
       return true;
     });
+
+/** Whether this conversation is a Bot's in a group: what comes home to it is read by everybody there. */
+const isInGroup = async (
+  database: Database,
+  threadId: string,
+): Promise<boolean> =>
+  (
+    await database
+      .select({ threadId: groupBotThreads.threadId })
+      .from(groupBotThreads)
+      .where(eq(groupBotThreads.threadId, threadId))
+      .limit(1)
+  ).length > 0;
 
 /** In the notice of a turn that had its time (`timeUpNotice`): where the work was asked, another one reads it. */
 const GO_ON = /要接着做，请回复「继续」。/;
@@ -558,6 +600,47 @@ export const endedUnfollowed = ({
   return LEFT_WORK[why ?? "stopped"];
 };
 
+/** Brings that home (`createLeftWork`'s `bringBack`). */
+export const handedWorkEnds = (database: Database) => {
+  const comesBack = handedWorkComesBack(database);
+  return ({
+    tenantId,
+    runRef,
+    ...turn
+  }: Pick<AcpClosedTurn, "tenantId" | "status" | "failed" | "why"> & {
+    runRef?: string | undefined;
+  }): Promise<boolean> =>
+    comesBack({ tenantId, runRef, text: endedUnfollowed(turn), ended: true });
+};
+
+/**
+ * The same for a hop that is given up (`why`) after this try of it. False: the work of that try was over by
+ * itself and went wrong, or never was there, and nobody but the hop says what became of it.
+ */
+const givenUpAfter = (database: Database) => {
+  const comesBack = handedWorkComesBack(database);
+  return async (
+    tenantId: string,
+    runRef: string,
+    why: string,
+  ): Promise<boolean> => {
+    const [turn] = await database
+      .select({ status: acpTurns.status, prompt: acpTurns.prompt })
+      .from(acpTurns)
+      .where(
+        and(
+          eq(acpTurns.tenantId, tenantId),
+          sql`${acpTurns.prompt}->>'runRef' = ${runRef}`,
+        ),
+      )
+      .limit(1);
+    const done = turn?.status === "done";
+    if (!turn || (done && acpPromptOf(turn).failed)) return false;
+    const text = done ? ANSWER_LOST : why;
+    return comesBack({ tenantId, runRef, text, ended: true });
+  };
+};
+
 /** How long ago a turn ended whose run may still be handing in, and about to bring its answer home. */
 const JUST_OVER = sql`interval '15 seconds'`;
 
@@ -572,7 +655,7 @@ const closesUnfollowed = ({
   database: Database;
   board?: Pick<TaskProjector, "finished"> | undefined;
 }) => {
-  const comesBack = handedWorkComesBack(database);
+  const ends = handedWorkEnds(database);
   return async ({
     tenantId,
     runRef,
@@ -594,7 +677,7 @@ const closesUnfollowed = ({
         runRef,
         failed: ended.status !== "done" || ended.failed === true,
       });
-    await comesBack({ tenantId, runRef, text: endedUnfollowed(ended) });
+    await ends({ tenantId, runRef, ...ended });
   };
 };
 
@@ -681,6 +764,9 @@ const alreadyAtItFrom = (deps: {
           status: acpTurns.status,
           prompt: acpTurns.prompt,
           runRef,
+          card: sql<
+            string | null
+          >`(select ${tasks.status} from ${tasks} where ${tasks.tenantId} = ${acpTurns.tenantId} and ${tasks.runRef} = ${runRef} limit 1)`,
           justOver: sql<boolean>`${acpTurns.updatedAt} > now() - ${JUST_OVER}`,
         })
         .from(acpTurns)
@@ -698,8 +784,17 @@ const alreadyAtItFrom = (deps: {
     // (`enqueue` in acp/turns.ts), or had done so by the time this is written down.
     for (const runId of runIds)
       if (!begun.has(runId))
-        await writeTakenBack(database, tenantId, `turn:${runId}`, {
-          why: "stopped",
+        await database.transaction(async (transaction) => {
+          await oneAtATimeFor(transaction, tenantId, runId);
+          const [put] = await transaction
+            .select({ id: acpTurns.id })
+            .from(acpTurns)
+            .where(and(eq(acpTurns.tenantId, tenantId), eq(runRef, runId)))
+            .limit(1);
+          if (!put)
+            await writeTakenBack(transaction, tenantId, `turn:${runId}`, {
+              why: "stopped",
+            });
         });
     const had = await turnsOf(runIds);
     const [last] = had;
@@ -717,12 +812,13 @@ const alreadyAtItFrom = (deps: {
       );
     const told = { runId: last.runRef, text: "" };
     if (rows.some((row) => row.key !== key)) return told;
-    const { failed } = acpPromptOf(last);
+    const { failed, claimedAt } = acpPromptOf(last);
     // Not by the hop's last error, which may be an earlier try's, or of what came after the work was done.
     const { failedTry } = (rows[0]?.payload ?? {}) as { failedTry?: number };
     const wentWrong =
       last.status === "done"
-        ? failed
+        ? // The version before did not write either down, and its card says how that try went.
+          failed || (!claimedAt && last.card === "failed")
         : (failedTry ?? 0) > runIds.indexOf(last.runRef);
     if (wentWrong) return null;
     if (last.justOver) return "soon";
@@ -815,6 +911,8 @@ export async function startHandoffDelivery(deps: {
   say?: (line: Line) => Promise<boolean>;
   /** How long a hop waits for its answer. Overridden by tests; see `createHandoffDelivery`. */
   hopWaitsMs?: number;
+  /** Overridden by tests: {@link OWED_EVERY_MS}. */
+  owedEveryMs?: number;
   startup?: Pick<StartupScope, "acquire" | "acquireSync">;
 }): Promise<WorkOfferedListener> {
   const {
@@ -827,6 +925,7 @@ export async function startHandoffDelivery(deps: {
     groupConversations,
     channelStore,
     say,
+    owedEveryMs = OWED_EVERY_MS,
   } = deps;
   const comesBack = handedWorkComesBack(database);
   const runner = createHandoffRunner({
@@ -847,6 +946,7 @@ export async function startHandoffDelivery(deps: {
     endsOwing: endsOwingFrom(database),
     comesBack: ({ actorId, runId, text }) =>
       comesBack({ tenantId: actorId, runRef: runId, text }),
+    givenUpAfter: givenUpAfter(database),
     ...(say ? { sayStopped: sayWhereHopWasAsked(database, say) } : {}),
     delivery: createHandoffDelivery({
       admission: serverTurnAdmission,
@@ -911,6 +1011,7 @@ export async function startHandoffDelivery(deps: {
             actorId: input.actorId,
             agentId: input.answeredBy ?? input.agentId,
             text: input.text,
+            ...(input.fixed ? { fixed: input.fixed } : {}),
           });
           return;
         }
@@ -1005,7 +1106,7 @@ export async function startHandoffDelivery(deps: {
   if (!startup) {
     const listener = await listen();
     repeatAfterEach(kick, 2_000);
-    repeatAfterEach(bringOwed, OWED_EVERY_MS);
+    repeatAfterEach(bringOwed, owedEveryMs);
     return listener;
   }
   const listener = await startup.acquire(listen, (opened) => opened.stop());
@@ -1014,7 +1115,7 @@ export async function startHandoffDelivery(deps: {
     (loop) => loop.stop(),
   );
   startup.acquireSync(
-    () => repeatAfterEach(bringOwed, OWED_EVERY_MS),
+    () => repeatAfterEach(bringOwed, owedEveryMs),
     (loop) => loop.stop(),
   );
   return listener;

@@ -3089,6 +3089,10 @@ describe("an external employee, end to end", () => {
       }
       const said = await stored({ d, threadId }, NEVER);
       expect(said.split(NEVER)).toHaveLength(2);
+      await until(
+        async () => Boolean((await cardOf(hirer, job.runId))?.lastError),
+        "its card to be told",
+      );
       expect(await cardOf(hirer, job.runId)).toMatchObject({
         tracked: true,
         activeRunRef: null,
@@ -3163,12 +3167,14 @@ describe("an external employee, end to end", () => {
         async () => (await d.turnRows(agentId))[0]?.status === "cancelled",
         "it to be dropped",
       );
-      await until(
-        async () => (await cardOf(hirer, job.runId))?.activeRunRef === null,
-        "its card to be told",
-      );
+      await until(async () => {
+        const card = await cardOf(hirer, job.runId);
+        return given ? Boolean(card?.lastError) : card?.status === "failed";
+      }, "its card to be told");
       expect(await cardOf(hirer, job.runId)).toMatchObject(
-        given ? { lastError: LEFT_WORK.gone } : { status: "failed" },
+        given
+          ? { lastError: LEFT_WORK.gone, activeRunRef: null }
+          : { status: "failed" },
       );
       expect(d.down.filter(({ type }) => type === "acp.prompt")).toEqual([]);
     }, 60_000);

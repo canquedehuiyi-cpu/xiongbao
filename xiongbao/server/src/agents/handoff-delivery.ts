@@ -134,6 +134,8 @@ export function createHandoffDelivery(options: {
     text: string;
     /** The Bot whose words these are, when they are not the thread's own Bot's. */
     answeredBy?: string;
+    /** They are this server's own, under this id (`offerAnswerHome`). */
+    fixed?: string;
   }) => Promise<void>;
   /**
    * Show the asking conversation as working while a FORWARD hop runs, and stop when it is over.
@@ -693,6 +695,7 @@ export function createHandoffDelivery(options: {
               agentId: work.toBotId,
               text: said.join("\n\n"),
               ...(spoken ? { answeredBy: work.fromBotId } : {}),
+              ...(work.fixed ? { fixed: `handoff-fixed-${runId}` } : {}),
             }).catch(() => {
               // The turn happened. A roster that has not caught up is worth less than a hop reported
               // as failed and run a second time.
@@ -712,12 +715,19 @@ export function createHandoffDelivery(options: {
            * finishes this card (`adoptRunnerCard`).
            */
           if (board && card && !hop.queued && !workGoesOn(runId)) {
-            await board
-              .finished({
+            const close = () =>
+              board.finished({
                 tenantId: work.actorId,
                 runRef: runId,
                 failed: !answered,
                 stopped,
+              });
+            await close()
+              // An external employee's work may have gone on for long, and no sweep looks at a hop's card.
+              .catch(async (error) => {
+                if (hop.deadlineMs !== null) throw error;
+                await Bun.sleep(CLOSE_AGAIN_MS);
+                await close();
               })
               .catch(() => {});
           }
@@ -811,6 +821,9 @@ export function createHandoffDelivery(options: {
     },
   };
 }
+
+/** When the card of an external employee's hop is closed once more, where the database did not take it. */
+const CLOSE_AGAIN_MS = 500;
 
 const atIt = (name: string) => ({
   answer: stillAtIt(name),

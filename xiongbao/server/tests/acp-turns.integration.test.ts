@@ -600,6 +600,24 @@ describe("acp relay on the real store", () => {
     ).toBeUndefined();
   });
 
+  test("begun under a server that did not write down when: that it had begun is kept once it is over, and not of one that had not", async () => {
+    const owner = await person();
+    const kept = async (id: string) =>
+      acpPromptOf((await store.get(owner, id)) as AcpTurnRow).claimedAt;
+    const begun = ofRun(owner, "run-begun");
+    await begun.queued();
+    await setStatus(owner, begun.id, "running");
+    expect(await kept(begun.id)).toBeUndefined();
+    await setStatus(owner, begun.id, "cancelled");
+    expect(Math.abs(Date.now() - Number(await kept(begun.id)))).toBeLessThan(
+      60_000,
+    );
+    const unbegun = ofRun(owner, "run-unbegun", "thread-2");
+    await unbegun.queued();
+    await setStatus(owner, unbegun.id, "cancelled");
+    expect(await kept(unbegun.id)).toBeUndefined();
+  });
+
   test("work its person stopped is not queued, neither before it is written nor while it is", async () => {
     const owner = await person();
     const stop = (runId: string) =>
