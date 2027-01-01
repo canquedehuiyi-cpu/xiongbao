@@ -383,6 +383,12 @@ async function pressedAt(
 }
 
 /**
+ * Going on with a computer in a conversation, where that is not plainly leaving another one for it just now:
+ * they left none, or it was left at some moment before, or it is not known when.
+ */
+export type Left = "none" | { at?: Date | undefined; why: CalledOff };
+
+/**
  * The person took back what they had asked for: they paused an employee, pressed 「停止」 in a
  * conversation, or said on its card not to connect a computer, or to go on with another one
  * (`deviceId`). What waits there for a computer that is away is given up, so that it neither runs when
@@ -400,7 +406,11 @@ export async function giveUpWaiting(
   of:
     | { botId: string }
     | StoppedConversation
-    | { cardIn: readonly string[]; deviceId?: string | undefined },
+    | {
+        cardIn: readonly string[];
+        deviceId?: string | undefined;
+        left?: ReadonlyMap<string, Left>;
+      },
 ): Promise<DispatchTarget[]> {
   const bot = "botId" in of;
   const card = "cardIn" in of;
@@ -427,6 +437,15 @@ export async function giveUpWaiting(
       ...(deviceId ? { deviceId } : {}),
       ...("runId" in of && of.runId ? { runId: of.runId } : {}),
     });
+  if (card)
+    for (const id of of.cardIn) {
+      const left = of.left?.get(id);
+      if (left !== "none")
+        await writeTakenBack(transaction, tenantId, `left:${id}`, {
+          at: left?.at?.toISOString() ?? at,
+          why: left?.why ?? why,
+        });
+    }
   if (!bot && threadIds.length === 0) return [];
   return giveUp(
     transaction,

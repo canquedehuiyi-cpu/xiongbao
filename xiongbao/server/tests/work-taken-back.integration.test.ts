@@ -1932,6 +1932,7 @@ test("「停止」 that gets here only once the next turn has begun takes back t
   );
   await here.asks("echo next-too", { runId: next });
   here.comesOnline();
+  await poll(async () => (await queue.pending(here.target)) === 0);
   await here.asks("echo next-there", { runId: next });
   await poll(async () => (await queue.pending(here.target)) === 0);
   expect(here.ran).toEqual(["echo next", "echo next-too", "echo next-there"]);
@@ -2205,6 +2206,13 @@ test("whether work was taken back is looked up by its own keys, however many oth
       select ${here.tenant}, 'work.taken-back', 'many-' || ${suite}::text || n, clock_timestamp()
       from generate_series(1, 5000) n`),
   );
+  // As autovacuum does on a running system. While the statistics know of no mark at all, both indexes look
+  // as good, and which one is taken is chance.
+  const ownerUrl = new URL(process.env.TEST_DATABASE_ADMIN_URL ?? "");
+  ownerUrl.pathname = new URL(testDatabaseUrl()).pathname;
+  const owner = createDatabase(ownerUrl.toString(), { max: 1 });
+  await owner.$client.unsafe("analyze work_items");
+  await owner.$client.end();
   type Node = { "Relation Name"?: string; "Index Cond"?: string } & {
     Plans?: Node[];
   };

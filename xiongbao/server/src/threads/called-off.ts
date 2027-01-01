@@ -34,6 +34,9 @@ export const CALLED_OFF = {
   stopped: "你就按了停止",
   declined: "你就选了先不连接电脑",
   moved: "你就改用了另一台电脑",
+  /** They went on with a computer, and since when it has been the one in use is not known, or only since. */
+  unsure: "批准时用的不一定是现在这台电脑",
+  removed: "你就移除了那台电脑",
   ended: "这件活就取消或换人接手了",
   run: "这次流程就被中止了",
   goal: "这个长期目标就暂停或结束了",
@@ -86,7 +89,7 @@ export type Work = {
    * then, and what had arranged it switched off before then, are not about what they came back for.
    */
   cameBackAt?: Moment | undefined;
-  /** The computer it would run on. */
+  /** The computer it would run on, where that is known. */
   deviceId?: string | undefined;
 };
 
@@ -122,12 +125,19 @@ type Handle = Pick<Database, "execute">;
  * the work queue: nobody claims it.
  */
 const TAKEN_BACK = "work.taken-back";
-/** What an entry counts for: an employee, a conversation, a turn, what a computer is for in one, or what arranges work. */
+/**
+ * What an entry counts for: an employee, a conversation, a turn, or what arranges work; and, from a
+ * conversation's card, what was last said of a computer there (`computer`), and when they last said 「暂不」 or
+ * left the one it had used for another (`left`), which going on with the same one again does not hide.
+ * `removed`: a computer, which may be paired again.
+ */
 type Scope =
   | `bot:${string}`
   | `thread:${string}`
   | `turn:${string}`
   | `computer:${string}`
+  | `left:${string}`
+  | `removed:${string}`
   | `goal:${string}`
   | `routine:${string}`
   | `automation:${string}`
@@ -375,8 +385,12 @@ export async function calledOff(
   const scopes: Scope[] = [`bot:${agentId}`, `thread:${threadId}`];
   for (const id of [runId, turn]) if (id) scopes.push(`turn:${id}`);
   // What they said on the computer's card a card asks about itself (`goesOn` in `devices/store.ts`).
+  // An approval does not say which computer it was given for: one they stayed with takes nothing of it back.
   if (about !== "speaking" && about !== "answered" && !work.noComputer)
-    scopes.push(`computer:${threadId}`);
+    scopes.push(
+      about === "approved" ? `left:${threadId}` : `computer:${threadId}`,
+    );
+  if (about === "approved" && deviceId) scopes.push(`removed:${deviceId}`);
   const keys = scopes.map((scope) => sql`${keyOf(tenantId, scope)}`);
   /** It would begin by itself: not a turn going on, nor a card that speaks. */
   const begins =
@@ -399,9 +413,9 @@ export async function calledOff(
   const sinceBack = cameBackAt
     ? sql` and mark.finished_at >= ${moment(cameBackAt)}`
     : sql``;
-  // Going on with another computer takes back what was for the others: asked once it is known which this is.
+  // Going on with another computer takes back what was for the others, and approvals not pinned to one.
   const elsewhere = sql`mark.payload->>'deviceId' is null
-    or mark.payload->>'deviceId' <> ${deviceId ?? null}::text`;
+    or mark.payload->>'deviceId' is distinct from ${deviceId ?? null}::text`;
   // Asked for as the turn after the stopped one began, which may have been while the stop was on its way.
   const next = sql`exists (select 1 from ${threadRuns} mine join ${threadRuns} stopped using (thread_id)
     where mine.id = ${runId ?? ""} and stopped.id = mark.payload->>'runId' and mine.created_at > stopped.created_at

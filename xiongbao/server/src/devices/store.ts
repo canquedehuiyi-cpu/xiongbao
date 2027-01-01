@@ -14,9 +14,11 @@ import {
 import type { QuotaService } from "../quota/limits";
 import { isAccessRevoked } from "../tenant/access";
 import { runAsTenant } from "../tenant/context";
+import { writeTakenBack } from "../threads/called-off";
 import { stillStands, type WatchedTurn } from "../threads/last-turn";
 import type { DispatchTarget } from "./channel";
-import { dropWaiting, giveUpWaiting } from "./queue";
+import { dropWaiting, giveUpWaiting, type Left } from "./queue";
+import type { InUse } from "./selection";
 
 /**
  * Devices and the pairing that admits one (ticket 016).
@@ -507,10 +509,29 @@ const record = (row: {
     reportedApps(row.apps) ?? [],
     trustedAppRefs(row.trustedAppRefs),
   ),
+  online: present(row).online,
+});
+
+const present = (row: { deviceId: string; lastSeenAt: Date | null }) => ({
+  deviceId: row.deviceId,
   online:
     row.lastSeenAt !== null &&
     Date.now() - row.lastSeenAt.getTime() < OFFLINE_AFTER_MS,
 });
+
+/** A person's computers, most recently seen first, and which one they chose. */
+const machinesOf = async (
+  handle: Pick<Database, "select">,
+  tenantId: string,
+) => {
+  const rows = await handle
+    .select({ device: registeredDevices, chosen: CHOSEN })
+    .from(registeredDevices)
+    .leftJoin(users, eq(users.id, registeredDevices.tenantId))
+    .where(eq(registeredDevices.tenantId, tenantId))
+    .orderBy(desc(registeredDevices.lastSeenAt));
+  return { machines: rows.map((row) => row.device), chosen: rows[0]?.chosen };
+};
 
 const withTrust = (
   apps: DeviceApp[],
@@ -526,6 +547,8 @@ export function createDeviceStore(
     onGivenUp?: (computers: DispatchTarget[]) => void;
     /** The person goes on with this computer, in a conversation with these employees. */
     onMoved?: (agentIds: string[], target: DispatchTarget) => void;
+    /** Where each employee keeps to a computer of its own: the one it is working on, and since when. */
+    usedBy?: (agentId: string, tenantId: string) => InUse | undefined;
   },
 ): DeviceStore {
   const revoke = (target: { tenantId: string; deviceId: string }) =>
@@ -693,16 +716,10 @@ export function createDeviceStore(
     },
 
     async list(tenantId) {
-      const rows = await runAsTenant(tenantId, () =>
-        database
-          .select({ device: registeredDevices, chosen: CHOSEN })
-          .from(registeredDevices)
-          .leftJoin(users, eq(users.id, registeredDevices.tenantId))
-          .where(eq(registeredDevices.tenantId, tenantId))
-          .orderBy(desc(registeredDevices.lastSeenAt)),
+      const { machines, chosen } = await runAsTenant(tenantId, () =>
+        machinesOf(database, tenantId),
       );
-      const machines = rows.map((row) => row.device);
-      const used = computerInUse(machines, rows[0]?.chosen);
+      const used = computerInUse(machines, chosen);
       return machines.map((each) => record({ ...each, inUse: each === used }));
     },
 
@@ -762,12 +779,38 @@ export function createDeviceStore(
               : undefined;
           });
           if (answer !== "yes") return { answer, givenUp: [], agentIds: [] };
+          const asked = await threadsIn(transaction, tenantId, conversation);
+          const { machines, chosen } = await machinesOf(transaction, tenantId);
+          const pairedAt = machines.find(
+            (each) => each.deviceId === deviceId,
+          )?.createdAt;
+          const inUse = computerInUse(machines, chosen)?.deviceId;
+          const left = new Map<string, Left>();
+          for (const { id, agentId } of asked) {
+            // One computer per person: an approval names the one it is for, and is refused on any other. Where
+            // none was in use, or this one was, the press leaves none.
+            if (going.choose) {
+              if ((inUse ?? deviceId) === deviceId) left.set(id, "none");
+              continue;
+            }
+            /*
+             * Else it does not, and what they approved before this one was in use may have been for another,
+             * which was left in some other way than on this card.
+             */
+            const used = options?.usedBy?.(agentId, tenantId);
+            if (used && used.deviceId !== deviceId) continue;
+            const since = used && pairedAt && used.at > pairedAt;
+            left.set(id, {
+              at: since ? used.at : used && pairedAt,
+              why: since && used.chosen ? "moved" : "unsure",
+            });
+          }
           if (going.choose) await pick(transaction, tenantId, deviceId);
           // It is done on this one now: not on the one it waited for as well, when that comes back.
-          const asked = await threadsIn(transaction, tenantId, conversation);
           const givenUp = await giveUpWaiting(transaction, tenantId, {
             cardIn: asked.map((thread) => thread.id),
             deviceId,
+            left,
           });
           return {
             answer,
@@ -962,6 +1005,13 @@ export function createDeviceStore(
             tenantId,
             deviceId: device.deviceId,
           });
+          // What they approved for it and is not carried out yet, should it be paired again before then.
+          await writeTakenBack(
+            transaction,
+            tenantId,
+            `removed:${device.deviceId}`,
+            { why: "removed" },
+          );
           /*
            * Several and none of them said: the last one left would be used without a word, as a single
            * machine is, though nobody ever said it. A name no machine has is written down instead, so that

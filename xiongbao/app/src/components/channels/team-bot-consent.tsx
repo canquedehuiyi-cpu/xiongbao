@@ -97,6 +97,8 @@ export function TeamBotConsentCard({
     onError: () => {
       answering.current = false;
       if (place) leaveToThem(place.toolCallId);
+      // The answer may have been kept and only its receipt lost: ask what stands.
+      void queryClient.invalidateQueries({ queryKey: teamBotConsentKeys.all });
     },
   });
   const consents = useQuery({
@@ -199,7 +201,7 @@ export function TeamBotConsentCard({
       ) : declined ? (
         <div className="flex flex-wrap items-center gap-2">
           <p className="text-muted-foreground" role="status">
-            先不用你的 {app} 账号，没有给出任何权限。
+            先不用你的 {app} 账号。
           </p>
           <Button onClick={() => setDeclined(false)} size="sm" variant="ghost">
             重新选择

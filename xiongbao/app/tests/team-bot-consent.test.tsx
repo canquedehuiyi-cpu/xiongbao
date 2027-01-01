@@ -43,6 +43,7 @@ import {
 } from "@/lib/copilot/conversation";
 import { forgetSession } from "@/lib/session-memory";
 import type { TeamBotConsents } from "@/lib/team-bots";
+import { networkOf } from "./network";
 import { settleReactWork } from "./settle-react-work";
 
 /**
@@ -224,7 +225,7 @@ test("暂不 gives nothing, takes nothing back, tells the employee once to go on
   const skip = () =>
     view.findByRole("button", { name: "暂不使用你的 Gmail 账号" });
   await view.user.click(await skip());
-  await view.findByText("先不用你的 Gmail 账号，没有给出任何权限。");
+  await view.findByText("先不用你的 Gmail 账号。");
   expect(view.getByRole("region", { name: "暂不授权" })).toBeTruthy();
   expect(view.asked).toEqual([withoutAccountMessage("Gmail")]);
   await view.user.click(view.getByRole("button", { name: "重新选择" }));
@@ -279,7 +280,7 @@ test("暂不 on an old card, or in a group, says nothing for the person", async 
   for (const place of [here(false), undefined]) {
     const view = draw(place);
     await view.user.click(await view.findByRole("button", { name: /^暂不/ }));
-    await view.findByText("先不用你的 Gmail 账号，没有给出任何权限。");
+    await view.findByText("先不用你的 Gmail 账号。");
     expect(view.asked).toEqual([]);
     expect(sent).toEqual([]);
     cleanup();
@@ -455,4 +456,47 @@ test("synchronous double-click on 允许一次 sends one request and still allow
   fireEvent.click(allow);
   await view.findByText(/已允许这一次/);
   expect(posts).toBe(2);
+});
+
+test("allowed with no network, it says so at once, and is not sent after 暂不 once there is one, in a card drawn again too", async () => {
+  const network = networkOf(globalThis.fetch);
+  globalThis.fetch = network.fetch;
+  try {
+    const view = draw(here());
+    const allow = await view.findByRole("button", { name: "允许一次" });
+    await network.goes();
+    fireEvent.click(allow);
+    expect((await view.findByRole("alert")).textContent).toBe(
+      "没有连上服务器，什么都没有改。请看一下网络，再试一次。",
+    );
+    fireEvent.click(
+      view.getByRole("button", { name: "暂不使用你的 Gmail 账号" }),
+    );
+    await view.findByText("先不用你的 Gmail 账号。");
+    await network.isBack();
+    expect(network.posts).toEqual([]);
+    expect(sent).toEqual([]);
+  } finally {
+    await network.restore();
+  }
+});
+
+test("an answer that was kept, and only its receipt lost: the card says what stands", async () => {
+  const reaches = globalThis.fetch;
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    if (init?.method !== "POST") return reaches(input, init);
+    standing = {
+      consents: [{ botId: "bot-1", serverId: "gmail", decision: "always" }],
+      everyBot: [],
+    };
+    throw new TypeError("Failed to fetch");
+  }) as unknown as typeof fetch;
+  const view = draw(here());
+  await view.user.click(
+    await view.findByRole("button", { name: "对这位员工一直允许" }),
+  );
+  await view.findByText(/你已经允许这位员工一直用你的 Gmail 账号，不用再选。/);
+  expect(view.queryByRole("button", { name: /^暂不/ })).toBeNull();
+  // Not by itself: this page does not know that the press was heard.
+  expect(view.asked).toEqual([]);
 });
