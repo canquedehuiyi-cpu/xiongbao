@@ -16,7 +16,7 @@ import {
   type RunAgentInput,
 } from "@ag-ui/client";
 import { RunBuiltAgent } from "@xiongbao/toolkit/runtime/agents";
-import { and, eq, inArray, like } from "drizzle-orm";
+import { and, asc, eq, inArray, like } from "drizzle-orm";
 import { Hono, type MiddlewareHandler } from "hono";
 import { Observable } from "rxjs";
 import { createAcpClient } from "../../runner/src/acp/client";
@@ -879,7 +879,9 @@ async function deployment(
       database
         .select({ events: threadRunEvents.event })
         .from(threadRunEvents)
-        .where(eq(threadRunEvents.threadId, threadId)),
+        .where(eq(threadRunEvents.threadId, threadId))
+        // As they were said: the table itself promises no order.
+        .orderBy(asc(threadRunEvents.createdAt), asc(threadRunEvents.seq)),
     );
   const stop = (threadId: string) =>
     runAsTenant(hirer.id, () => runner.stop({ threadId }));

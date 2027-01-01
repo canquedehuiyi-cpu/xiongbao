@@ -2042,8 +2042,9 @@ test("the database does not take it that the card is closed: it is closed a mome
   await until(async () => (await here.cards())[0] === "awaiting_review");
   expect(inTheWay.close).toBeUndefined();
   expect(await here.cards()).toEqual(["awaiting_review"]);
-  await until(async () => (await here.reads()).length > 0);
-  expect(await here.reads()).toEqual([DONE]);
+  // The wait may be over meanwhile, and that it still goes on said first.
+  await until(async () => (await here.reads()).includes(DONE));
+  expect((await here.reads()).filter((line) => line === DONE)).toEqual([DONE]);
 }, 30_000);
 
 /** The conversation is the employee's in a group, where others read what is said. */
