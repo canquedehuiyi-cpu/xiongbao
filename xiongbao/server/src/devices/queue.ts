@@ -32,6 +32,7 @@ import {
   type CalledOff,
   calledOff,
   momentAgo,
+  removedComputers,
   writeTakenBack,
 } from "../threads/called-off";
 import { refusedAtCut } from "../xiongbao-account/sign-in";
@@ -443,18 +444,17 @@ export async function giveUpWaiting(
       .selectDistinct({ id: registeredDevices.deviceId })
       .from(registeredDevices)
       .where(eq(registeredDevices.tenantId, tenantId));
+    const others = new Set([
+      ...theirs.map(({ id }) => id),
+      ...(await removedComputers(transaction, tenantId)),
+    ]);
+    if (deviceId) others.delete(deviceId);
     for (const id of of.cardIn) {
-      for (const other of theirs)
-        if (other.id !== deviceId)
-          await writeTakenBack(
-            transaction,
-            tenantId,
-            `left:${id}/${other.id}`,
-            {
-              at,
-              why,
-            },
-          );
+      for (const other of others)
+        await writeTakenBack(transaction, tenantId, `left:${id}/${other}`, {
+          at,
+          why,
+        });
       const left = of.left?.get(id);
       if (left !== "none")
         await writeTakenBack(transaction, tenantId, `left:${id}`, {

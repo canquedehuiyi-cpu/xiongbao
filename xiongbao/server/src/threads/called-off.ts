@@ -186,6 +186,18 @@ export async function removedSince(
   return mark !== undefined;
 }
 
+/** The computers they ever removed: one may be paired again, and what was approved for it is still there. */
+export async function removedComputers(
+  handle: Handle,
+  tenantId: string,
+): Promise<string[]> {
+  const removed = keyOf(tenantId, "removed:");
+  const marks = await handle.execute<{ id: string }>(sql`
+    select substr(key, length(${removed}::text) + 1) as id from ${workItems}
+    where tenant_id = ${tenantId} and kind = ${TAKEN_BACK} and starts_with(key, ${removed}::text)`);
+  return marks.map(({ id }) => id);
+}
+
 /**
  * What arranges work was switched on again by the person. What they took back stays taken back; what is
  * asked for from now on is not theirs to have called off.
