@@ -2885,6 +2885,115 @@ describe("an external employee, end to end", () => {
     expect(await job.events()).not.toContain("run_failed");
   }, 60_000);
 
+  /** Each waits behind what the computer was given before. */
+  const askedForMore = async (
+    { d, agentId, threadId }: Awaited<ReturnType<typeof handedOver>>,
+    ...words: string[]
+  ) => {
+    for (const text of words) {
+      const more = await d.say(agentId, threadId, text, { fromPage: true });
+      await until(() => more.state.done, `${text} to wait`);
+    }
+    expect(
+      (await d.turnRows(agentId)).filter(({ status }) => status === "queued"),
+    ).toHaveLength(words.length);
+  };
+  const NOT_BEGUN = "还没开始";
+  /** Something was done on it: only what was asked later never began, not the work on the card. */
+  const toBeChecked = async ({
+    hirer,
+    runId,
+    said,
+  }: Awaited<ReturnType<typeof handedOver>>) => {
+    // Of what was asked later, in the conversation.
+    await said(NOT_BEGUN);
+    const card = await cardOf(hirer, runId);
+    expect(card).toMatchObject({ status: "running", activeRunRef: null });
+    expect(card?.lastError).toContain("请先核对");
+    expect(card?.lastError).not.toContain(NOT_BEGUN);
+  };
+
+  test("left half done by a computer that is away, more asked twice, and the computer taken away: the card says to check, not that it never began", async () => {
+    const job = await handedOver([
+      { update: chunk("在做。") },
+      { update: changed("src/login.ts", "edit-1") },
+      { update: chunk("改了一处。") },
+      { sleepMs: 6_000 },
+      { update: chunk("做完了。") },
+    ]);
+    job.d.disconnect();
+    await job.ran;
+    await job.said(AWAY);
+    await lastSeenLongAgo(job.hirer);
+    await askedForMore(job, "顺便把按钮改成蓝色", "再把标题加粗");
+    await job.d.remove();
+    await toBeChecked(job);
+  }, 60_000);
+
+  test("at work, more asked three times, and its computer taken away: the card says to check, not that it never began", async () => {
+    const job = await handedOver(talkingFor(6_000));
+    await askedForMore(job, "把按钮改成蓝色", "再把标题加粗", "页脚也改一下");
+    await job.d.remove();
+    await until(
+      async () => (await cardOf(job.hirer, job.runId))?.activeRunRef === null,
+      "its round to be over",
+    );
+    await toBeChecked(job);
+  }, 60_000);
+
+  for (const [how, steps] of [
+    ["answered without handing anything in", [chunk("等你说颜色再继续。")]],
+    [
+      "handed in and sent back",
+      [changed("src/login.ts", "edit-1"), chunk("第一件做完了。")],
+    ],
+  ] as const)
+    test(`${how}, more asked while its computer is away, which is then taken away: the card says to check, not that it never began`, async () => {
+      const job = await handedOver([
+        { update: chunk("在做。") },
+        { sleepMs: 400 },
+        ...steps.map((update) => ({ update })),
+      ]);
+      const { d, hirer, runId } = job;
+      await job.ran;
+      await until(
+        async () => (await cardOf(hirer, runId))?.activeRunRef === null,
+        "its first round to be over",
+      );
+      if (how === "handed in and sent back") {
+        const card = await cardOf(hirer, runId);
+        expect(card?.status).toBe("awaiting_review");
+        await createDelivery(database).returnTask(hirer.id, card?.id ?? "", {
+          actor: `user:${hirer.id}`,
+          reason: "颜色不对",
+        });
+      }
+      d.disconnect();
+      await lastSeenLongAgo(hirer);
+      await askedForMore(job, "用蓝色，继续");
+      await d.remove();
+      await toBeChecked(job);
+    }, 60_000);
+
+  test("never begun, however much was asked for, and its computer taken away: the card says so", async () => {
+    const hirer = await person();
+    const device = await computer(hirer);
+    const d = await deployment(hirer, device, { dispatched: true });
+    const agentId = await hire(d, device);
+    await lastSeenLongAgo(hirer);
+    const threadId = `${prefix}-thread-${randomUUID().slice(0, 8)}`;
+    const job = await d.dispatch(agentId, threadId, "修一下登录页");
+    await job.ran;
+    for (const text of ["顺便把按钮改成蓝色", "再把标题加粗"]) {
+      const more = await d.say(agentId, threadId, text, { fromPage: true });
+      await until(() => more.state.done, `${text} to wait`);
+    }
+    await d.remove();
+    const card = await cardOf(hirer, job.runId);
+    expect(card?.lastError).toContain(NOT_BEGUN);
+    expect(card?.lastError).toContain("重新交代");
+  }, 60_000);
+
   for (const now of ["another round is on", "somebody else has"] as const)
     test(`work whose card ${now} by the time its computer is taken away: that one is left alone`, async () => {
       const job = await handedOver(talkingFor(6_000));
