@@ -85,8 +85,15 @@ function pathOf(payload: unknown): string | null {
     : null;
 }
 
-/** The message, in Chinese, for one concluded queued action. Never carries the output unscrubbed. */
-export function queuedResultText(notice: QueuedNotice): string {
+/**
+ * The message, in Chinese, for one concluded queued action. Never carries the output unscrubbed.
+ * `colleague`: read by somebody who used an employee of the computer's person. That person's account was
+ * disabled or cut is not theirs to know, only that it was not done.
+ */
+export function queuedResultText(
+  notice: QueuedNotice,
+  colleague = false,
+): string {
   const command = notice.action === "exec" ? commandOf(notice.payload) : null;
   const path = notice.action === "exec" ? null : pathOf(notice.payload);
   const what = command
@@ -94,11 +101,15 @@ export function queuedResultText(notice: QueuedNotice): string {
     : path
       ? `之前排队的操作（${notice.action}，\`${path}\`）`
       : `之前排队的操作（${notice.action}）`;
+  const calledOff =
+    colleague && (notice.voided || notice.accountCut)
+      ? "withdrawn"
+      : notice.calledOff;
+  if (calledOff)
+    return `${what}还没发给电脑，${CALLED_OFF[calledOff]}，已经作废，没有执行。需要的话可以让我重新发起。`;
   if (notice.voided) return `${what}没有执行：${VOIDED_REASON}`;
   if (notice.accountCut)
     return `${what}还没发给电脑，熊宝账号就停用或注销了，已经作废，没有执行。需要的话可以让我重新发起。`;
-  if (notice.calledOff)
-    return `${what}还没发给电脑，${CALLED_OFF[notice.calledOff]}，已经作废，没有执行。需要的话可以让我重新发起。`;
   // A read changes nothing, so a lost answer is a failure too, and never pauses the device.
   if (notice.receipt.state === "failed" && changesNothing(notice.action))
     return `${what}没有拿到结果。这是只读操作，设备上没有改动；需要的话可以让我重新读取。`;
@@ -206,7 +217,10 @@ export function createQueuedResultNotices(options: {
       tenantId,
       origin: { ...origin, botId: agentId, threadId },
       runId: `${queuedResultRunId(target, notice.key)}-asked`,
-      text: `交给同事做的那件事里，${queuedResultText(notice)}`,
+      text: `交给同事做的那件事里，${queuedResultText(
+        notice,
+        tenantId !== target.tenantId,
+      )}`,
     });
   };
   const retryMs = options.retryMs ?? RETRY_MS;
@@ -236,7 +250,10 @@ export function createQueuedResultNotices(options: {
           tenantId: notice.origin.actorId,
           origin: notice.origin,
           runId: queuedResultRunId(target, notice.key),
-          text: queuedResultText(notice),
+          text: queuedResultText(
+            notice,
+            notice.origin.actorId !== target.tenantId,
+          ),
         });
         // In the thread it was done in first: whoever goes on there reads it in the history.
         if (

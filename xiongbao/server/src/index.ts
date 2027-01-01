@@ -7989,7 +7989,8 @@ await startupLifecycle.run(async (startup) => {
                         agentId,
                         owner,
                         machines,
-                        threadId && (await chosenIn(owner, threadId)),
+                        threadId &&
+                          (await deviceStore.usedInThread(owner, threadId)),
                       )
                     : used && { tenantId: owner, deviceId: used.deviceId };
                 if (target) result.set(agentId, target);

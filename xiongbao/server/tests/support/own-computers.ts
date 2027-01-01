@@ -27,6 +27,7 @@ import {
   channels,
   groupTaskRuns,
   intelligenceChannelMappings,
+  registeredDevices,
   tasks,
   users,
   wakerGroupMembers,
@@ -150,6 +151,9 @@ export function peopleWithComputers() {
           .delete(groupTaskRuns)
           .where(eq(groupTaskRuns.tenantId, owner));
         await database.delete(channels).where(eq(channels.tenantId, owner));
+        await database
+          .delete(registeredDevices)
+          .where(eq(registeredDevices.tenantId, owner));
         await database.delete(agents).where(eq(agents.id, `${owner}-bot`));
         await database.delete(users).where(eq(users.id, owner));
       }
@@ -160,19 +164,25 @@ export function peopleWithComputers() {
   /**
    * One person with these computers connected, and a server beside them. A computer is called what its id
    * is, unless `names` calls it something else. `shared`: the employee is one they share with their team.
+   * `colleague`: and somebody else there is who uses it, and who is asked.
    */
   async function world(
     machines: string[],
     names: Record<string, string> = {},
-    { shared = false } = {},
+    { shared = false, colleague = false } = {},
   ) {
     const owner = `asked-again-${randomUUID()}`;
     const bot = `${owner}-bot`;
     owners.push(owner);
+    const person = colleague ? `colleague-of-${owner}` : owner;
+    if (colleague) owners.push(person);
     await asPlatform(() =>
-      database
-        .insert(users)
-        .values({ id: owner, email: `${owner}@example.test` }),
+      database.insert(users).values(
+        [...new Set([owner, person])].map((id) => ({
+          id,
+          email: `${id}@example.test`,
+        })),
+      ),
     );
     await asPlatform(async () => {
       const tenantId = shared ? TEAM_TENANT : owner;
@@ -200,6 +210,20 @@ export function peopleWithComputers() {
       name: names[deviceId] ?? deviceId,
       online: true,
     }));
+    /** On somebody's list, as pairing it leaves it. */
+    const listed = (whose: string, ids: string[]) =>
+      runAsTenant(whose, () =>
+        database.insert(registeredDevices).values(
+          ids.map((deviceId) => ({
+            deviceId,
+            name: names[deviceId] ?? deviceId,
+            platform: "linux",
+            tokenHash: `${whose}-${deviceId}-${randomUUID()}`,
+            lastSeenAt: new Date(),
+          })),
+        ),
+      );
+    if (machines.length > 0) await listed(owner, machines);
     const channel = createDeviceChannel();
     /** What was carried out, and on which computer. */
     const ran: string[] = [];
@@ -250,7 +274,7 @@ export function peopleWithComputers() {
     const service = createApprovalService(store, undefined, undefined, {
       settlement: "database",
     });
-    await runAsTenant(owner, () => store.setEnabled(owner, true));
+    await runAsTenant(person, () => store.setEnabled(person, true));
     const gateway = createComputerGateway({
       provider: createDeviceComputerProvider(),
       auditStore: { insert: async () => undefined },
@@ -264,8 +288,8 @@ export function peopleWithComputers() {
     const computerTools = async (initiator = PERSON_INITIATOR) =>
       createHeadlessComputerTools({
         gateway,
-        seat: await gateway.seatFor(bot, owner),
-        actor: { id: owner, userId: owner, initiator },
+        seat: await gateway.seatFor(bot, person),
+        actor: { id: person, userId: person, initiator },
         machine: "device",
         apps: false,
       });
@@ -325,7 +349,7 @@ export function peopleWithComputers() {
       pipeline,
     });
 
-    const mine = <T>(work: () => T) => runAsTenant(owner, work);
+    const mine = <T>(work: () => T) => runAsTenant(person, work);
     /** The requests the person is being asked, oldest first. */
     const asked = () =>
       mine(async () =>
@@ -334,14 +358,14 @@ export function peopleWithComputers() {
           .from(approvalRequests)
           .where(
             and(
-              eq(approvalRequests.ownerUserId, owner),
+              eq(approvalRequests.ownerUserId, person),
               eq(approvalRequests.status, "pending"),
             ),
           )
           .orderBy(asc(approvalRequests.createdAt)),
       );
     const unfinished = and(
-      eq(workItems.tenantId, owner),
+      eq(workItems.tenantId, person),
       eq(workItems.kind, "approval.resume"),
       isNull(workItems.finishedAt),
     );
@@ -352,7 +376,7 @@ export function peopleWithComputers() {
     ) =>
       mine(() =>
         runTurn({
-          ownerUserId: owner,
+          ownerUserId: person,
           routineId: "test",
           agentId: bot,
           threadId,
@@ -366,6 +390,21 @@ export function peopleWithComputers() {
           if (!(error instanceof HeadlessToolSuspension)) throw error;
         },
       );
+    /** The conversation this thread is, which is where a card is. */
+    const shown = async (threadId: string) => {
+      const conversation = `conversation-${threadId}`;
+      await mine(async () => {
+        await database
+          .insert(channels)
+          .values({ id: conversation, name: "对话", description: "" })
+          .onConflictDoNothing();
+        await database
+          .insert(intelligenceChannelMappings)
+          .values({ userId: person, channelId: conversation, threadId })
+          .onConflictDoNothing();
+      });
+      return conversation;
+    };
     return {
       ran,
       during,
@@ -383,7 +422,7 @@ export function peopleWithComputers() {
         decision: ApprovalDecision = "allow_once",
         next?: () => Promise<unknown>,
       ) {
-        await mine(() => service.decide(owner, id, decision, "web"));
+        await mine(() => service.decide(person, id, decision, "web"));
         await next?.();
         for (let tries = 0; tries < 20; tries += 1) {
           // Due first, whatever else this database's queue still holds.
@@ -401,7 +440,7 @@ export function peopleWithComputers() {
       },
       /** What the person's page lists, read again as it is when the page is opened. */
       async page() {
-        const { requests } = await mine(() => service.inbox(owner));
+        const { requests } = await mine(() => service.inbox(person));
         return requests.filter((request) => request.status === "pending");
       },
       /** The device app on this computer is closed and opened again. */
@@ -411,7 +450,9 @@ export function peopleWithComputers() {
       },
       /** The person takes this computer off their list. */
       async remove(deviceId: string) {
-        await mine(() => computerRemoved(database, owner, deviceId));
+        await runAsTenant(owner, () =>
+          computerRemoved(database, owner, deviceId),
+        );
         const target = { tenantId: owner, deviceId };
         devices.splice(
           devices.findIndex((device) => device.deviceId === deviceId),
@@ -455,7 +496,7 @@ export function peopleWithComputers() {
         const runId = randomUUID();
         await mine(() =>
           board.opened({
-            tenantId: owner,
+            tenantId: person,
             title: "交给同事的活",
             executorAgentId: bot,
             source: "handoff",
@@ -472,19 +513,9 @@ export function peopleWithComputers() {
       },
       /** 「改用这台」 on the card in this conversation that asks for a computer. */
       async goOnWith(threadId: string, deviceId: string) {
-        const conversation = `conversation-${threadId}`;
-        await mine(async () => {
-          await database
-            .insert(channels)
-            .values({ id: conversation, name: "对话", description: "" })
-            .onConflictDoNothing();
-          await database
-            .insert(intelligenceChannelMappings)
-            .values({ userId: owner, channelId: conversation, threadId })
-            .onConflictDoNothing();
-        });
+        const conversation = await shown(threadId);
         expect(
-          await pairing.goesOn(owner, {
+          await pairing.goesOn(person, {
             card: randomUUID(),
             conversation,
             deviceId,
@@ -492,6 +523,21 @@ export function peopleWithComputers() {
             byItself: false,
           }),
         ).toBe("yes");
+      },
+      /** Whoever is asked has these computers on their own list. */
+      alsoHas: (...ids: string[]) => listed(person, ids),
+      /** 「暂不」 on that card. */
+      async notNow(threadId: string) {
+        await pairing.sayOnCard(person, {
+          card: randomUUID(),
+          conversation: await shown(threadId),
+          said: "later",
+        });
+      },
+      /** A computer they took off their list is paired again, as the same one. */
+      pairAgain(deviceId: string) {
+        devices.push({ deviceId, name: deviceId, online: true });
+        connect(deviceId);
       },
       /** The server is started again, and the computers now come in the other order. */
       restartWithTheOtherComputerFirst() {

@@ -309,6 +309,54 @@ describe("the person goes on with another of their computers while both wait", (
     expect(await asking(d)).toEqual(["laptop: one", `${gone}: rest`]);
   });
 
+  for (const then of ["", ", and on with the same computer after all"])
+    test(`「暂不」 after allowing a colleague's step and before it is done${then}: it is not done, and the colleague goes on to say so`, async () => {
+      const d = await world(["laptop"]);
+      const first = await d.conversation("one");
+      await d.handedOver(first, "part");
+      expect(await asking(d)).toEqual(["laptop: one", "laptop: part"]);
+      await d.answer(
+        String((await d.asked())[1]?.id),
+        "allow_once",
+        async () => {
+          await d.notNow(first);
+          if (then) await d.goOnWith(first, "laptop");
+        },
+      );
+      expect(d.ran).toEqual([]);
+      // Told that it was not done, it asks for it once more, and only their word has it done.
+      expect(await asking(d)).toEqual(["laptop: one", "laptop: part"]);
+      await d.answer(String((await d.asked())[1]?.id));
+      expect(d.ran).toEqual(["laptop: part"]);
+    });
+
+  test("handed to an employee somebody else shares: which of their own computers they go on with, or 「暂不」, does not have them asked about the other person's again", async () => {
+    const d = await world(["theirs"], {}, { shared: true, colleague: true });
+    await d.alsoHas("laptop", "desktop");
+    const first = await d.conversation("one");
+    await d.handedOver(first, "part", "rest");
+    expect(await asking(d)).toEqual(["theirs: one", "theirs: part"]);
+    await d.goOnWith(first, "desktop");
+    await d.answer(String((await d.asked())[1]?.id), "allow_once", () =>
+      d.notNow(first),
+    );
+    expect(d.ran).toEqual(["theirs: part"]);
+    expect(await asking(d)).toEqual(["theirs: one", "theirs: rest"]);
+  });
+
+  test("allowed by somebody who uses a shared employee, and its owner takes that computer off the list and pairs it again: asked again", async () => {
+    const d = await world(["theirs"], {}, { shared: true, colleague: true });
+    await d.conversation("one");
+    await d.answer((await d.onlyAsked()).id, "allow_once", async () => {
+      await d.remove("theirs");
+      d.pairAgain("theirs");
+    });
+    expect(d.ran).toEqual([]);
+    expect(await asking(d)).toEqual(["theirs: one"]);
+    await d.answer((await d.onlyAsked()).id);
+    expect(d.ran).toEqual(["theirs: one"]);
+  });
+
   test("the same with an employee they share with their team, which is not kept among their own", async () => {
     const d = await movedTo("desktop", "first", "after", true);
     const [older] = await d.asked();

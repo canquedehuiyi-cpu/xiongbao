@@ -26,7 +26,14 @@ import {
   type ApprovalContinuation,
   withApprovalContext,
 } from "../src/approvals/types";
-import { carriedOnBy, goesOn, handoffInitiator } from "../src/audit";
+import {
+  carriedOnBy,
+  createAuditStore,
+  goesOn,
+  handoffInitiator,
+  PERSON_INITIATOR,
+  recordAuditEvent,
+} from "../src/audit";
 import {
   automationFiringInitiator,
   firingOfInitiator,
@@ -45,6 +52,7 @@ import { createHeadlessComputerTools } from "../src/computer/headless-tools";
 import { createRunnerTransport } from "../src/computer/runner-transport";
 import { createDatabase } from "../src/db/client";
 import {
+  agentProfiles,
   agents,
   automationFirings,
   automations,
@@ -79,6 +87,7 @@ import { heartbeatInitiator } from "../src/heartbeat/runner";
 import { createHeartbeatStore } from "../src/heartbeat/store";
 import { GROUP_RUN_PREFIX } from "../src/pipeline/initiator";
 import { createPipelineStore } from "../src/pipeline/store";
+import { restoreTenant, suspendTenant } from "../src/platform/store";
 import { callTool, useRoutineTools } from "../src/plugins/builtin-routines";
 import { createResponsibilityStore } from "../src/responsibilities/store";
 import { responsibilityTools } from "../src/responsibilities/tools";
@@ -2109,9 +2118,15 @@ test("another computer picked in one conversation: what waited there for the old
   ).toEqual([]);
 });
 
-/** Something this conversation handed to a colleague, who works on it in a thread nobody is shown. */
-async function handedOver({ as, beside, tenant, threadId, turn }: World) {
-  const scratch = { botId: beside.botId, threadId: randomUUID() };
+/**
+ * Something this conversation handed to a colleague, who works on it in a thread nobody is shown. `to`: an
+ * employee somebody else shares.
+ */
+async function handedOver(
+  { as, beside, tenant, threadId, turn }: World,
+  to = beside.botId,
+) {
+  const scratch = { botId: to, threadId: randomUUID() };
   await as(() =>
     database.insert(threads).values({
       id: scratch.threadId,
@@ -2163,6 +2178,96 @@ test("another computer picked where something was handed to a colleague: what th
   expect(here.ran).toEqual(["echo beside", "echo back"]);
 });
 
+test("「暂不」 where something was handed to a colleague: what they wait for and their next step are not done, and what is handed over afterwards is", async () => {
+  const here = await world("later-handed-over");
+  const { runId, ...scratch } = await handedOver(here);
+  const before = { in: scratch, runId };
+  await here.asks("echo handed-over", before);
+  await here.asks("echo beside", { in: here.beside });
+  await here.back.later();
+  await poll(async () => (await here.toldOfColleague()).length === 1);
+  expect(await here.toldOfColleague()).toEqual([
+    `交给同事做的那件事里，${voided("echo handed-over", "declined")}`,
+  ]);
+  expect(await outcome(here.asks("echo on-its-way", before))).toBe(
+    notDone("declined"),
+  );
+  here.comesOnline();
+  await poll(async () => (await queue.pending(here.target)) === 0);
+  expect(await outcome(here.asks("echo next", before))).toBe(
+    notDone("declined"),
+  );
+  const { runId: afterwards, ...again } = await handedOver(here);
+  await here.asks("echo afterwards", { in: again, runId: afterwards });
+  expect(here.ran).toEqual(["echo beside", "echo afterwards"]);
+});
+
+for (const how of ["another of their own computers", "「暂不」"])
+  test(`handed to an employee somebody else shares, and then ${how} in the conversation: what is done on the other person's computer goes on`, async () => {
+    const name = how === "「暂不」" ? "later" : "moved";
+    const here = await world(`shared-${name}`);
+    const theirs = await world(`shares-${name}`);
+    await theirs.as(() =>
+      database
+        .update(agentProfiles)
+        .set({ visibility: "public" })
+        .where(eq(agentProfiles.agentId, theirs.botId)),
+    );
+    const { runId, ...scratch } = await handedOver(here, theirs.botId);
+    const asked = { in: scratch, runId, person: here.tenant };
+    await theirs.asks("echo waits", asked);
+    if (name === "later") await here.back.later();
+    else
+      await store.goesOn(here.tenant, {
+        card: "card-new",
+        conversation: here.channelId,
+        deviceId: "new",
+        choose: false,
+        byItself: false,
+      });
+    expect(await queue.pending(theirs.target)).toBe(1);
+    theirs.comesOnline();
+    await poll(async () => (await queue.pending(theirs.target)) === 0);
+    await theirs.asks("echo next", asked);
+    expect(theirs.ran).toEqual(["echo waits", "echo next"]);
+  });
+
+test("handed to an employee somebody else shares, whose account is disabled and enabled again: whoever handed it over reads that it was not done, and nothing of that account", async () => {
+  const here = await world("shared-out");
+  const theirs = await world("shares-out");
+  await theirs.as(() =>
+    database
+      .update(agentProfiles)
+      .set({ visibility: "public" })
+      .where(eq(agentProfiles.agentId, theirs.botId)),
+  );
+  const { runId, ...scratch } = await handedOver(here, theirs.botId);
+  await theirs.asks("echo waits", {
+    in: scratch,
+    runId,
+    person: here.tenant,
+  });
+  await suspendTenant(database, theirs.tenant, { id: "boss" });
+  await runAsTenant("platform", () =>
+    recordAuditEvent(createAuditStore(database), {
+      eventType: "platform.tenant_suspended",
+      targetType: "person",
+      targetId: theirs.tenant,
+      initiator: PERSON_INITIATOR,
+      payload: {},
+    }),
+  );
+  await restoreTenant(database, theirs.tenant);
+  theirs.comesOnline();
+  await poll(async () => (await here.toldOfColleague()).length === 1);
+  const line = voided("echo waits", "withdrawn");
+  expect(await here.told(scratch.threadId)).toEqual([line]);
+  expect(await here.toldOfColleague()).toEqual([
+    `交给同事做的那件事里，${line}`,
+  ]);
+  expect(theirs.ran).toEqual([]);
+});
+
 test("a conversation says which computer it uses and how many steps going on with another one gives up, to its own person only", async () => {
   const here = await world("moved-counted");
   const { runId, ...scratch } = await handedOver(here);
@@ -2205,6 +2310,22 @@ test("a conversation says which computer it uses and how many steps going on wit
   expect(
     await store.inConversation(here.tenant, here.beside.channelId),
   ).toEqual({ uses: null, waiting: { [String(oldRow?.id)]: 1 } });
+  // What the sidebar shows is the same: with nothing said there, where the conversation's latest task is done.
+  const shown = ({ threadId } = here as { threadId: string }) =>
+    store.usedInThread(here.tenant, threadId);
+  expect([await shown(), await shown(here.beside)]).toEqual(["new", undefined]);
+  await here.as(() =>
+    board.opened({
+      tenantId: here.tenant,
+      title: "对话里的活",
+      executorAgentId: here.beside.botId,
+      source: "chat",
+      channelRef: here.beside.channelId,
+      runRef: randomUUID(),
+      deviceId: "old",
+    }),
+  );
+  expect([await shown(), await shown(here.beside)]).toEqual(["new", "old"]);
 });
 
 test("a question answered long after the switch: the turn that goes on does nothing on the old computer", async () => {

@@ -113,7 +113,7 @@ export type SidebarDeps = {
   ) => Promise<Map<string, string | null>>;
   /**
    * 内置员工主人的哪台电脑归这位员工用，只读（`deviceSelector.peek`，不留下选择）：设备模式下它的动作都落在
-   * 那里，云端模式下只有桌面和本机应用在那里。`threadId` 是正在看的单聊：主人在那段对话里说过改用哪一台的，就是那台。
+   * 那里，云端模式下只有桌面和本机应用在那里。`threadId` 是正在看的单聊：是那段对话用的那台（`usedInThread`），和对话里的卡片一致。
    */
   machinesOf?: (
     agentIds: readonly string[],

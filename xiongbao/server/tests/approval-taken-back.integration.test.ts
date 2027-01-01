@@ -477,6 +477,28 @@ async function world(name: string, queued = true) {
     );
   };
   const by = `user:${tenant}` as const;
+  /** The conversation the card is in: this one, or the one that handed this work over. */
+  let asker = threadId;
+  /** The conversation handed this to a colleague, who does it in a thread of its own that nobody is shown. */
+  const handedOver = () =>
+    as(async () => {
+      asker = randomUUID();
+      await database
+        .insert(threads)
+        .values({ id: asker, agentId: botId, messagesSnapshot: [] });
+      await database
+        .update(intelligenceChannelMappings)
+        .set({ threadId: asker })
+        .where(eq(intelligenceChannelMappings.threadId, threadId));
+      await database.insert(tasks).values({
+        title: "交给同事的活",
+        source: "handoff",
+        executorAgentId: botId,
+        channelRef: asker,
+        runRef: `${threadId}-r1`,
+        deviceId: target.deviceId,
+      });
+    });
   const back = {
     stop: () =>
       as(() =>
@@ -488,7 +510,7 @@ async function world(name: string, queued = true) {
     later: () =>
       as(() =>
         database.transaction((transaction) =>
-          giveUpWaiting(transaction, tenant, { cardIn: [threadId] }),
+          giveUpWaiting(transaction, tenant, { cardIn: [asker], own: true }),
         ),
       ),
     /** 「换电脑」 on the card that asked for the computer. */
@@ -583,6 +605,7 @@ async function world(name: string, queued = true) {
     goals,
     target,
     approved,
+    handedOver,
     turnComes,
     turns,
     comesOnline,
@@ -1064,6 +1087,28 @@ for (const [choose, kind, machine] of [...MODES, FOLDER])
         notDone(WHY[after === "later" ? "later" : "moved"]),
       ]);
     });
+
+for (const [how, refused] of [
+  ["later", "本人选了先不连接电脑"],
+  ["new", "The approved action or resolved target has changed."],
+  ["old", undefined],
+] as const)
+  test(`a colleague's step in a folder on their computer, approved, and then ${how === "later" ? "「暂不」" : how === "new" ? "they go on with another computer" : "they go on with the same one"} where it was handed over: ${refused ? "not carried out, and the colleague goes on to say so" : "carried out"}`, async () => {
+    const here = await world(`handed-folder-${how}`);
+    here.connectHost();
+    here.comesOnline();
+    await here.handedOver();
+    const id = await here.approved(PERSON_INITIATOR, "allow_once", "host");
+    await settle(5);
+    if (how === "later") await here.back.later();
+    else await here.back.goesOn(how);
+    await here.withHostPoller(() => here.turnComes(id));
+    expect(here.hostRan).toEqual(refused ? [] : [COMMAND]);
+    expect(here.said).toEqual([]);
+    expect(here.continued).toEqual([
+      refused ? expect.stringContaining(refused) : expect.any(String),
+    ]);
+  });
 
 /*
  * Each conversation with a computer of its own, and that for a folder approved without saying which it was for.

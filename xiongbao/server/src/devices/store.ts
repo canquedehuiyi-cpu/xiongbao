@@ -298,6 +298,11 @@ export type DeviceStore = {
     tenantId: string,
     conversation: string,
   ) => Promise<{ uses: string | null; waiting: Record<string, number> }>;
+  /** That same one, by the conversation's thread: what the sidebar shows is what its card says. */
+  usedInThread: (
+    tenantId: string,
+    threadId: string,
+  ) => Promise<string | undefined>;
   remove: (tenantId: string, id: string) => Promise<boolean>;
 };
 
@@ -914,6 +919,7 @@ export function createDeviceStore(
           const asked = await threadsIn(transaction, tenantId, conversation);
           return giveUpWaiting(transaction, tenantId, {
             cardIn: asked.map((thread) => thread.id),
+            own: true,
           });
         }),
       );
@@ -1021,6 +1027,23 @@ export function createDeviceStore(
             if (row) waiting[row] = (waiting[row] ?? 0) + steps;
           }
         return { uses: (used && rows.get(used)) ?? null, waiting };
+      });
+    },
+
+    async usedInThread(tenantId, threadId) {
+      return runAsTenant(tenantId, async () => {
+        const [shown] = await database
+          .select({ conversation: intelligenceChannelMappings.channelId })
+          .from(intelligenceChannelMappings)
+          .where(
+            and(
+              eq(intelligenceChannelMappings.userId, tenantId),
+              eq(intelligenceChannelMappings.threadId, threadId),
+            ),
+          )
+          .limit(1);
+        return (await usedIn(database, tenantId, threadId, shown?.conversation))
+          ?.deviceId;
       });
     },
 

@@ -89,6 +89,9 @@ export function memoryDeviceStore() {
     async inConversation() {
       return { uses: null, waiting: {} };
     },
+    async usedInThread() {
+      return undefined;
+    },
     async tenantForCode(code) {
       return codes.get(code) ?? null;
     },

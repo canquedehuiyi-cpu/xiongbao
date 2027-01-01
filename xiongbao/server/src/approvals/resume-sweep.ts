@@ -9,6 +9,7 @@ import type { TurnRunner } from "@xiongbao/toolkit/run-turn";
 import { and, eq, isNull, sql } from "drizzle-orm";
 import { z } from "zod";
 import { headlessTurnRefusal } from "../admin/controls";
+import { ownerTenantOfBot } from "../agents/bot-owner";
 import type { AgentActor } from "../agents/profile-types";
 import { type AuditInitiator, carriedOnBy, goesOn } from "../audit";
 import { firingOfInitiator } from "../automations/initiator";
@@ -64,6 +65,7 @@ import { workingFrom } from "../tenant/working-since";
 import {
   arrangementOf,
   calledOff,
+  leftWhereAsked,
   movedOff,
   removedSince,
 } from "../threads/called-off";
@@ -1215,8 +1217,28 @@ export function createApprovalResumeTick(deps: {
               validate: async (action, askedAt, decidedAt) => {
                 const { actorId, threadId } = action;
                 const machine = approvedFor(action);
-                const before = (is: () => Promise<boolean>) =>
-                  machine ? runAsTenant(actorId, is) : false;
+                if (!machine && !onTheirComputer(action, deps.machine))
+                  return approvalService.validateReentry(action, () =>
+                    executeApprovedAction(action),
+                  );
+                // Somebody else's, whose employee they use, is not theirs to leave, nor to take off the list.
+                const owner =
+                  (await ownerTenantOfBot(database, action.botId)) ?? actorId;
+                const left =
+                  owner === actorId && decidedAt
+                    ? await runAsTenant(actorId, () =>
+                        leftWhereAsked(
+                          database,
+                          actorId,
+                          { threadId, deviceId: machine },
+                          decidedAt,
+                        ),
+                      )
+                    : undefined;
+                if (left === "declined")
+                  throw new ApprovalRefusedError(
+                    "批准以后，本人选了先不连接电脑，这个批准不再算数。",
+                  );
                 /*
                  * Asked about one of their computers before they had its conversation go on with another: the
                  * one it names does nothing of that any more, whatever they answer. The Bot is told that
@@ -1224,31 +1246,30 @@ export function createApprovalResumeTick(deps: {
                  * the server may have started again since and know of no task's computer but this one.
                  */
                 if (
-                  await before(() =>
-                    movedOff(
-                      database,
-                      actorId,
-                      { threadId, deviceId: machine as string },
-                      askedAt,
-                    ),
-                  )
+                  owner === actorId &&
+                  (machine
+                    ? await runAsTenant(actorId, () =>
+                        movedOff(
+                          database,
+                          actorId,
+                          { threadId, deviceId: machine },
+                          askedAt,
+                        ),
+                      )
+                    : left)
                 )
                   throw new ApprovalRefusedError(
                     "The approved action or resolved target has changed.",
                   );
                 if (
+                  machine &&
                   decidedAt &&
-                  (await before(() =>
-                    removedSince(
-                      database,
-                      actorId,
-                      machine as string,
-                      decidedAt,
-                    ),
+                  (await runAsTenant(owner, () =>
+                    removedSince(database, owner, machine, decidedAt),
                   ))
                 )
                   throw new ApprovalRefusedError(
-                    "批准以后，本人移除了批准时用的那台电脑，这个批准不再算数。",
+                    `批准以后，${owner === actorId ? "本人移除了批准时用的那台电脑" : "批准时用的那台电脑被移除过"}，这个批准不再算数。`,
                   );
                 return approvalService.validateReentry(action, () =>
                   executeApprovedAction(action),
