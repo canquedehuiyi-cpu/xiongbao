@@ -1662,6 +1662,8 @@ export function createGroupConversations(deps: {
     agentId: string | null,
     text: string,
     sourceId: string,
+    /** This server's own line, of a Bot that may have left since (`ChannelActivity.fixed`). */
+    fixed?: boolean,
   ) => Promise<void>;
   busy?: (turn: GroupTurn, busy: boolean) => Promise<void>;
   /** Tell the group's members to read the transcript again (a status line changed). Content-free. */
@@ -2649,6 +2651,8 @@ export function createGroupConversations(deps: {
     via?: "device_acp";
     /** This server's own fixed words, under this id: nothing of anybody's to ask before sharing. */
     fixed?: string;
+    /** Whose frame this is, where the thread's owner has left the group: another of its people. */
+    member?: string;
   }): Promise<boolean> {
     const thread = await deps.store.threadRow(input.threadId);
     if (
@@ -2658,7 +2662,8 @@ export function createGroupConversations(deps: {
         : thread.ownerUserId !== input.actorId)
     )
       return false;
-    const bots = await orderedRoster(thread.ownerUserId, thread.channelId);
+    const member = input.member ?? thread.ownerUserId;
+    const bots = await orderedRoster(member, thread.channelId);
     const speaking = bots?.find((bot) => bot.id === thread.agentId);
     // Taken out since, or no longer theirs to see: only why its work stopped is still said, as theirs.
     if (!bots || (!speaking && !input.fixed)) return true;
@@ -2672,8 +2677,8 @@ export function createGroupConversations(deps: {
     const owner =
       input.via === "device_acp" && speaking?.hiredBy
         ? speaking.hiredBy
-        : thread.ownerUserId;
-    return owner === thread.ownerUserId
+        : member;
+    return owner === member
       ? postAnswer(input, thread, owner)
       : runAsTenant(owner, () => postAnswer(input, thread, owner));
   }
@@ -2749,6 +2754,7 @@ export function createGroupConversations(deps: {
         thread.agentId,
         input.text,
         `group:${id}`,
+        input.fixed !== undefined,
       );
     return true;
   }
@@ -3177,7 +3183,9 @@ export function createGroupConversations(deps: {
     },
     /**
      * One fixed line of this server's, in a Bot's voice, in the group whose thread this is: why work
-     * asked there stopped. False for a thread that is not that Bot's in a group.
+     * asked there stopped. False for a thread that is not that Bot's in a group, or a group nobody is in.
+     * Said as the one who asked; they may have left since, or the Bot's hirer whose frame this is, which
+     * then sees nothing of the group: as another of its people.
      */
     async sayFixed(input: {
       threadId: string;
@@ -3186,15 +3194,29 @@ export function createGroupConversations(deps: {
       text: string;
     }): Promise<boolean> {
       const { id, ...line } = input;
-      const thread = await deps.store.threadRow(input.threadId);
-      if (!thread || thread.agentId !== input.agentId) return false;
-      return runAsTenant(thread.ownerUserId, () =>
+      const found = await asPlatform(async () => {
+        const thread = await deps.store.threadRow(input.threadId);
+        return (
+          thread && {
+            thread,
+            people: await deps.store.people(thread.channelId),
+          }
+        );
+      });
+      if (!found || found.thread.agentId !== input.agentId) return false;
+      const { thread, people } = found;
+      const member = (
+        people.find(({ userId }) => userId === thread.ownerUserId) ?? people[0]
+      )?.userId;
+      if (!member) return false;
+      return runAsTenant(member, () =>
         announceHandoff({
           ...line,
           text: forEveryone(line.text),
           actorId: thread.ownerUserId,
           via: "device_acp",
           fixed: id,
+          member,
         }),
       );
     },

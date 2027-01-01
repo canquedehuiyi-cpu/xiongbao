@@ -10,14 +10,14 @@ import {
   TURN_OF_REMOVED_COMPUTER,
   TURN_WITHOUT_ITS_HIRER,
 } from "../src/agents/acp/account-cut";
-import { createAcpGroupTurn } from "../src/agents/acp/agent";
+import { createAcpGroupTurn, DeviceAcpAgent } from "../src/agents/acp/agent";
 import { createAcpDelivery } from "../src/agents/acp/delivery";
 import {
   EXTERNAL_HIRER_ONLY,
   externalEmployeesAmong,
   externalHirerOf,
 } from "../src/agents/acp/external";
-import { createAcpTurnStore } from "../src/agents/acp/turns";
+import { acpPromptOf, createAcpTurnStore } from "../src/agents/acp/turns";
 import { HANDOFF_KIND, handoffRunId } from "../src/agents/handoff";
 import { sayWhereTurnWasAsked } from "../src/agents/handoff-wiring";
 import { createAgentProfileStore } from "../src/agents/profile-store";
@@ -49,7 +49,9 @@ import {
 } from "../src/db/schema";
 import { teamBotAssignments } from "../src/db/schema/team-bots";
 import { createThreadResultPoster } from "../src/devices/queued-results";
+import { createTurnRunner } from "../src/routines/run-turn";
 import { createDelivery } from "../src/tasks/delivery";
+import { createNudgeRuns } from "../src/tasks/nudge-run";
 import { createTaskProjector } from "../src/tasks/projector";
 import {
   EXTERNAL_RETURNED,
@@ -57,6 +59,7 @@ import {
 } from "../src/team-bots/return-members-bots";
 import { createTeamBots } from "../src/team-bots/team-bots";
 import { runAsTenant } from "../src/tenant/context";
+import { createLocalThreadPlatform } from "../src/threads/local-platform";
 import {
   PostgresAgentRunner,
   whenRunPersisted,
@@ -94,19 +97,20 @@ const channelStore = createChannelStore(database, profiles, identity);
 const groupStore = createGroupStore(database, () => identity.mint());
 /** What an employee answers in a group; an external one's computer is off. */
 const answers = new Map<string, string>();
+const rounds = createAcpDelivery({
+  delivery,
+  gate: {
+    checkEvidence: async () => ({ ok: false as const, reason: "x" }),
+  },
+  dispatched: async () => false,
+});
 const atComputer = createAcpGroupTurn({
   turns,
   relay: { resumeQueued: async () => 0 },
   channel: { isReachable: () => false },
   employeeFor: (id) =>
     runAsTenant("platform", () => loadDeviceAcpEmployee(database, id)),
-  delivery: createAcpDelivery({
-    delivery,
-    gate: {
-      checkEvidence: async () => ({ ok: false as const, reason: "x" }),
-    },
-    dispatched: async () => false,
-  }),
+  delivery: rounds,
 });
 const groups = createGroupConversations({
   store: groupStore,
@@ -130,6 +134,13 @@ const groups = createGroupConversations({
   mayAddress: async () => true,
   auditStore: { insert: async () => undefined },
   externalHirer: (id) => externalHirerOf(database, id),
+  activity: (turn, agentId, text, sourceId, fixed) =>
+    channelStore.recordActivity(
+      { id: turn.ownerUserId, role: "user" },
+      turn.channelId,
+      { text, agentId, at: new Date(), ...(fixed ? { fixed } : {}) },
+      { id: sourceId },
+    ),
 });
 /** As the server starts it (`index.ts`). */
 const notices: Parameters<typeof createDroppedTurnNotices>[0] = {
@@ -715,8 +726,7 @@ for (const whose of ["a colleague's", "the hirer's own"] as const)
       );
       await tellDropped(hirer.id);
     } else {
-      await atStart();
-      for (const id of await dropTurnsOfOthers(database)) await tellDropped(id);
+      await serverStarts();
     }
 
     expect(await queuedOf(hirer, external)).toEqual([{ status: "cancelled" }]);
@@ -731,7 +741,8 @@ for (const whose of ["a colleague's", "the hirer's own"] as const)
     ).not.toContain("running");
   });
 
-test("never published, and its hirer is taken out of a colleague's group while it waits: the group is told why, and the hirer's card is over", async () => {
+/** A colleague's group; its hirer is in it, and brought the employee. Never published. */
+const brought = async () => {
   const hirer = await person();
   const teammate = await person();
   const external = await bot(hirer, "小码", true);
@@ -748,30 +759,204 @@ test("never published, and its hirer is taken out of a colleague's group while i
   await runAsTenant(hirer.id, () =>
     groups.addBots(hirer.id, channel.id, [external]),
   );
-  await writes(teammate, channel.id, external, "@小码 看下构建为什么失败");
-  const cardOf = async () =>
-    (await inGroup(teammate, channel.id)).cards.filter(
-      ({ by }) => by === external,
+  const work = () =>
+    runAsTenant(hirer.id, () =>
+      database
+        .select()
+        .from(acpTurns)
+        .where(eq(acpTurns.agentId, external))
+        .orderBy(acpTurns.createdAt),
     );
-  // Its hirer's, and followed: nudged until it is over.
-  expect(await cardOf()).toMatchObject([{ of: hirer.id, status: "running" }]);
-  await runAsTenant(teammate.id, () =>
-    groups.removeMember(teammate.id, channel.id, hirer.id),
-  );
-
+  return {
+    hirer,
+    teammate,
+    external,
+    asks: (text: string) => writes(teammate, channel.id, external, text),
+    work,
+    statuses: async () => (await work()).map(({ status }) => status),
+    /** The hirer's, and followed: nudged until it is over. */
+    cards: async () =>
+      (await inGroup(teammate, channel.id)).cards.filter(
+        ({ by }) => by === external,
+      ),
+    /** The computer is on for a moment, and takes on what waits. */
+    begins: async () => {
+      const [turn] = await work();
+      if (!turn) throw new Error("nothing waits");
+      await turns.claim(hirer.id, turn.turnId);
+      await turns.setStatus(hirer.id, turn.turnId, "running");
+      await rounds.started({
+        tenantId: hirer.id,
+        agentId: external,
+        threadId: turn.threadId,
+        runId: `acp-${turn.turnId}`,
+        cardRef: acpPromptOf(turn).runRef ?? "",
+      });
+      return turn;
+    },
+    hirerLeaves: () =>
+      runAsTenant(teammate.id, () =>
+        groups.removeMember(teammate.id, channel.id, hirer.id),
+      ),
+    said: async () => (await inGroup(teammate, channel.id)).said,
+    preview: async () =>
+      (
+        await runAsTenant(teammate.id, () => channelStore.list(teammate))
+      ).channels.find(({ id }) => id === channel.id)?.lastMessage,
+  };
+};
+const serverStarts = async () => {
   await atStart();
   for (const id of await dropTurnsOfOthers(database)) await tellDropped(id);
+};
+/** Its hirer presses 再催 on the card; the computer is off. */
+const nudged = async (hirer: AgentActor, agentId: string) => {
+  const [card] = await runAsTenant(hirer.id, () =>
+    database.select().from(tasks).where(eq(tasks.executorAgentId, agentId)),
+  );
+  const runner = new PostgresAgentRunner(database, projector);
+  const nudges = createNudgeRuns({
+    database,
+    delivery,
+    runner,
+    isExternal: async () => true,
+    runTurn: createTurnRunner({
+      intelligence: createLocalThreadPlatform(runner),
+      runner,
+      buildAgentFor: async () =>
+        new DeviceAcpAgent({
+          agentId,
+          ownerUserId: hirer.id,
+          tenantId: hirer.id,
+          deviceId: "laptop",
+          harness: "claude-code",
+          workdirRef: "fld_work",
+          name: "小码",
+          turns,
+          relay: { resumeQueued: async () => 0 } as never,
+          reachable: () => false,
+          context: async () => [],
+          delivery: rounds,
+        }),
+      toolsForTurn: async () => [],
+    } as unknown as Parameters<typeof createTurnRunner>[0]),
+  });
+  const before = (await turnsOf(hirer, agentId)).length;
+  await nudges.nudgeNow(hirer.id, card?.id ?? "", {
+    actor: `user:${hirer.id}`,
+    now: new Date(Date.now() + 120_000),
+    timeZone: "Asia/Shanghai",
+  });
+  while ((await turnsOf(hirer, agentId)).length === before) await Bun.sleep(20);
+};
+const turnsOf = (who: AgentActor, agentId: string) =>
+  runAsTenant(who.id, () =>
+    database.select().from(acpTurns).where(eq(acpTurns.agentId, agentId)),
+  );
 
-  expect(await queuedOf(hirer, external)).toEqual([{ status: "cancelled" }]);
-  expect(await cardOf()).toEqual([
+test("never published, and its hirer is taken out of a colleague's group while it waits: the group is told why, and the hirer's card is over", async () => {
+  const here = await brought();
+  await here.asks("@小码 看下构建为什么失败");
+  expect(await here.cards()).toMatchObject([
+    { of: here.hirer.id, status: "running" },
+  ]);
+  await here.hirerLeaves();
+  await serverStarts();
+
+  expect(await here.statuses()).toEqual(["cancelled"]);
+  expect(await here.cards()).toEqual([
     {
-      of: hirer.id,
-      by: external,
+      of: here.hirer.id,
+      by: here.external,
       status: "cancelled",
       why: TURN_WITHOUT_ITS_HIRER,
     },
   ]);
-  expect((await inGroup(teammate, channel.id)).said.at(-1)).toBe(
+  expect((await here.said()).at(-1)).toBe(TURN_WITHOUT_ITS_HIRER);
+  expect(await here.preview()).toBe(TURN_WITHOUT_ITS_HIRER);
+  // Told at once: nothing is left for a second try.
+  expect(await dropTurnsOfOthers(database)).not.toContain(here.hirer.id);
+});
+
+for (const first of ["running", "done"] as const)
+  test(`the same with more asked after work it had begun (${first}, nothing handed in): only that is given up, and the card of the work stays`, async () => {
+    const here = await brought();
+    await here.asks("@小码 修构建");
+    const turn = await here.begins();
+    if (first === "done")
+      await turns.setStatus(here.hirer.id, turn.turnId, first);
+    await here.asks("@小码 再看下依赖");
+    expect(await here.statuses()).toEqual([first, "queued"]);
+    await here.hirerLeaves();
+    await serverStarts();
+    expect(await here.statuses()).toEqual([first, "cancelled"]);
+    expect(await here.cards()).toMatchObject([
+      { status: "running", why: null },
+    ]);
+    expect((await here.said()).at(-1)).toBe(TURN_WITHOUT_ITS_HIRER);
+  });
+
+test("its hirer has left the group and nudges their own card: that round is theirs, and stays", async () => {
+  const here = await brought();
+  await here.asks("@小码 修构建");
+  const turn = await here.begins();
+  // Answered without handing anything in.
+  await turns.setStatus(here.hirer.id, turn.turnId, "done");
+  await here.hirerLeaves();
+  await nudged(here.hirer, here.external);
+  const before = await here.said();
+  await serverStarts();
+  expect(await here.statuses()).toEqual(["done", "queued"]);
+  expect(await here.cards()).toMatchObject([{ status: "running", why: null }]);
+  expect(await here.said()).toEqual(before);
+});
+
+test("the same where the work never began: what was asked in the group is given up, and the card stays for the hirer's own round", async () => {
+  const here = await brought();
+  await here.asks("@小码 修构建");
+  await here.hirerLeaves();
+  await nudged(here.hirer, here.external);
+  await serverStarts();
+  expect(await here.statuses()).toEqual(["cancelled", "queued"]);
+  expect((await here.cards()).map(({ status }) => status)).toEqual(["running"]);
+  expect((await here.said()).at(-1)).toBe(TURN_WITHOUT_ITS_HIRER);
+});
+
+test("its hirer has left the group, and removes the computer: the group is told that it is given up", async () => {
+  const here = await brought();
+  await here.asks("@小码 修构建");
+  await here.hirerLeaves();
+  await runAsTenant(here.hirer.id, () =>
+    dropAcpTurnsOf(database, { tenantId: here.hirer.id, deviceId: "laptop" }),
+  );
+  await tellDropped(here.hirer.id);
+  expect((await here.said()).at(-1)).toBe(
+    forEveryone(TURN_OF_REMOVED_COMPUTER),
+  );
+});
+
+test("the one who asked has left the group: those still in it are told", async () => {
+  const hirer = await person();
+  const creator = await person();
+  const asker = await person();
+  const external = await bot(hirer, "小码", true);
+  const assistant = await bot(creator, "我的助手");
+  await publishedBefore(hirer, external);
+  const channel = await runAsTenant(creator.id, () =>
+    channelStore.create(creator, [external, assistant], { shared: true }),
+  );
+  await runAsTenant(creator.id, () =>
+    groups.addMember(creator.id, channel.id, {
+      email: `${asker.id}@example.test`,
+    }),
+  );
+  await writes(asker, channel.id, external, "@小码 看下构建为什么失败");
+  await runAsTenant(asker.id, () =>
+    groups.removeMember(asker.id, channel.id, asker.id),
+  );
+  await serverStarts();
+  expect(await queuedOf(hirer, external)).toEqual([{ status: "cancelled" }]);
+  expect((await inGroup(creator, channel.id)).said.at(-1)).toBe(
     TURN_WITHOUT_ITS_HIRER,
   );
 });

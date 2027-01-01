@@ -6389,11 +6389,11 @@ await startupLifecycle.run(async (startup) => {
     workspaceFilesOf: (tenantId, runRef) =>
       evidenceGate.workspaceFilesOf({ tenantId, runRef }),
     eventsPersisted: (runId) => whenRunPersisted(runId),
-    activity: async (turn, agentId, text, sourceId) =>
+    activity: async (turn, agentId, text, sourceId, fixed) =>
       channelStore.recordActivity(
         await actorFor(turn.ownerUserId),
         turn.channelId,
-        { text, agentId, at: new Date() },
+        { text, agentId, at: new Date(), ...(fixed ? { fixed } : {}) },
         { id: sourceId },
       ),
     // A status line changed (an external employee's permission, Task 12): members read it again.

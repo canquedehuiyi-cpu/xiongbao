@@ -125,6 +125,8 @@ export type ChannelActivity = {
   /** The agent that said it, or null when a person did. */
   agentId: string | null;
   at: Date;
+  /** This server's own line in an agent's voice: also of one that has left the channel since. */
+  fixed?: true;
 };
 
 /** One page of somebody's channels, newest activity first. */
@@ -1443,7 +1445,8 @@ export function createChannelStore(
                   eq(channelAgents.agentId, activity.agentId),
                 ),
               );
-            if (!linked) throw new AgentNotFoundError(activity.agentId);
+            if (!linked && !activity.fixed)
+              throw new AgentNotFoundError(activity.agentId);
           }
 
           // Every member reads this line, so a turn that ended with somebody's account does not say so

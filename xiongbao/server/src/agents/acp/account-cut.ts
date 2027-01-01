@@ -5,6 +5,7 @@ import {
   isNotNull,
   isNull,
   ne,
+  notExists,
   notInArray,
   or,
   sql,
@@ -16,6 +17,7 @@ import {
   agents,
   channelMemberships,
   groupBotThreads,
+  threadRuns,
 } from "../../db/schema";
 import type { Delivery } from "../../tasks/delivery";
 import { asPlatform, runAsTenant } from "../../tenant/context";
@@ -97,7 +99,8 @@ export const TURN_WITHOUT_ITS_HIRER =
 /**
  * 外部员工以前能公开给团队（`team-bots/return-members-bots.ts`），同事找它、还排着的活作废，答哪些人名下有要说的，上次没
  * 说完的也算。单独找它的排在同事名下，谁的电脑都不会来接；招它的人不在的群里问的（没公开过、他后来退了群的也一样）排在
- * 招它的人名下，做完了回答也没有人收得到。
+ * 招它的人名下，做完了回答也没有人收得到。招它的人自己催的、系统替他催的也在那个对话里，是他的，留着：那是对话里的一轮，
+ * 群里问的不是。
  */
 export async function dropTurnsOfOthers(database: Database): Promise<string[]> {
   const hirer = agentProfiles.ownerUserId;
@@ -134,6 +137,14 @@ export async function dropTurnsOfOthers(database: Database): Promise<string[]> {
                 and(
                   ne(groupBotThreads.ownerUserId, hirer),
                   isNull(channelMemberships.userId),
+                  notExists(
+                    database
+                      .select({ id: threadRuns.id })
+                      .from(threadRuns)
+                      .where(
+                        sql`${threadRuns.id} = ${acpTurns.prompt}->>'runRef'`,
+                      ),
+                  ),
                 ),
               ),
             ),
@@ -182,7 +193,7 @@ export type DroppedTurn = {
   text: string;
 };
 
-/** `createDroppedTurnNotices` 的 `giveUpCard`。已经换人接手的卡不动。 */
+/** `createDroppedTurnNotices` 的 `giveUpCard`。已经换人接手的卡不动，已经接下、做过一些的也不动。 */
 export const endFollowedCard =
   (
     delivery: Pick<Delivery, "cardOfExternalTurn" | "runEnded" | "cancelTask">,
@@ -203,7 +214,8 @@ export const endFollowedCard =
       agentId,
       threadId,
     });
-    if (!card?.tracked || card.status === "awaiting_review") return;
+    if (!card?.tracked || card.acceptedAt || card.status === "awaiting_review")
+      return;
     await delivery.runEnded(tenantId, card.id, {
       // 排上队的那一轮已经记过一次结束，再记它就写不上原因了。
       runId: `acp-dropped-${turnId}`,
@@ -262,6 +274,27 @@ export function createDroppedTurnNotices(deps: {
         )
         .orderBy(asc(acpTurns.createdAt)),
     );
+  /** 同一个对话里它还有没结束的活：那张卡是两件共用的（后一句话只找到前一件的卡）。 */
+  const stillAtIt = ({
+    tenantId,
+    agentId,
+    threadId,
+  }: Pick<DroppedTurn, "tenantId" | "agentId" | "threadId">) =>
+    runAsTenant(tenantId, async () => {
+      const open = await database
+        .select({ turnId: acpTurns.turnId })
+        .from(acpTurns)
+        .where(
+          and(
+            eq(acpTurns.tenantId, tenantId),
+            eq(acpTurns.agentId, agentId),
+            eq(acpTurns.threadId, threadId),
+            notInArray(acpTurns.status, [...FINAL_ACP_TURN_STATUSES]),
+          ),
+        )
+        .limit(1);
+      return open.length > 0;
+    });
   const waiting = new Set<string>();
   const again = (tenantId: string, times: number) => {
     if (times === 0 || waiting.has(tenantId)) return;
@@ -292,10 +325,11 @@ export function createDroppedTurnNotices(deps: {
       const turn = { ...row, tenantId: askedBy, runRef, text };
       try {
         // 群里问的，卡在问的人那里，招它的人当时在群里的就在他那里。
+        const over = notTheirs && !(await stillAtIt(row));
         if (runRef)
           for (const holder of new Set([askedBy, tenantId])) {
             await deps.closeCard(holder, runRef);
-            if (notTheirs)
+            if (over)
               await deps.giveUpCard?.(
                 { ...turn, tenantId: holder, runRef },
                 text,

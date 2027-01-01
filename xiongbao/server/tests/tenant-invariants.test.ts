@@ -199,7 +199,9 @@ const SRC_DOORS: Record<string, Record<string, number>> = {
   "src/auth/invitations.ts": { "asPlatform(": 1 },
   "src/auth/role-writer-lifecycle.ts": { 'runAsTenant("platform"': 3 },
   // 等本人同意新协议的那条群聊消息里，断在半路的员工的位置：认不出是谁的，所以一次看全部，只收尾这几行。
-  "src/channels/group.ts": { "asPlatform(": 1 },
+  // 再一个：群里问的活停下了，要在群里说一声，可是问的人、招它的人可能已经退了群，在他那一帧里看不见。只读是哪个群、群里有
+  // 谁，写的时候在还在群里的人的帧里。
+  "src/channels/group.ts": { "asPlatform(": 2 },
   "src/channels/summary.ts": { 'runAsTenant("platform"': 2 },
   "src/computer/policy-store.ts": { 'runAsTenant("platform"': 1 },
   "src/computer/routes.ts": { "asAdminPlatform(": 1 },
