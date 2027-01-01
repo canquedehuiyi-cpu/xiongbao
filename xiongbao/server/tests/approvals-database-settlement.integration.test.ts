@@ -29,6 +29,7 @@ import { createDatabase } from "../src/db/client";
 import { approvalRequests } from "../src/db/schema/approvals";
 import { users } from "../src/db/schema/core";
 import { workItems } from "../src/db/schema/work";
+import { createPrivateShareCheck } from "../src/proactive/private-share";
 import { runAsTenant } from "../src/tenant/context";
 import { TEST_POOL, testDatabaseUrl } from "./support/database";
 
@@ -224,8 +225,8 @@ test("a routine's hand-off they are asked about is handed over as from when they
   const call = { ...snapshot(), toolName: HANDOFF_TOOL, args, initiator };
   const tool = handoffTool({
     desk: {
-      send: async ({ from }) => {
-        sent.push(from.initiator);
+      send: async ({ from, allowedAt }) => {
+        sent.push(from.initiator, allowedAt);
         return { ok: true, to: "target", toName: "Target" };
       },
     },
@@ -262,8 +263,43 @@ test("a routine's hand-off they are asked about is handed over as from when they
   if (!at) throw new Error("no time of decision");
   expect(sent).toEqual([
     { ...initiator, resumed: { at: new Date(at).toISOString() } },
+    new Date(at),
   ]);
 });
+
+for (const decision of ["allow_once", "allow_always"] as const)
+  test(`a share they allow (${decision}) is allowed as from when they did`, async () => {
+    const check = createPrivateShareCheck({ approvals: realStore });
+    const call = snapshot();
+    const shares = (content: string) =>
+      asOwner(() =>
+        check({
+          ownerUserId: owner,
+          botId,
+          audience: {
+            kind: "handoff",
+            id: `${stranger}-${decision}`,
+            recipientUserIds: [stranger],
+            label: "Target",
+          },
+          content,
+          origin: { kind: "private_conversation" },
+          // The turn that goes on calls the tool again.
+          continuation: { ...call, toolCallId: crypto.randomUUID() },
+        }),
+      );
+    const asked = await shares("the outage window");
+    if (asked.status !== "pending") throw new Error("not asked");
+    await asOwner(() =>
+      currentService.decide(owner, asked.approvalId, decision, "web"),
+    );
+    const { decidedAt } = await row(asked.approvalId);
+    if (!decidedAt) throw new Error("no time of decision");
+    expect(await shares("the outage window")).toMatchObject({
+      status: "allowed",
+      decidedAt: new Date(decidedAt),
+    });
+  });
 
 test("approve runs the held command exactly once, through the gateway, and the conversation continues with its result", async () => {
   commands.length = 0;

@@ -551,6 +551,7 @@ export function createHandoffDelivery(options: {
                   resumed: work.initiator?.resumed,
                   // What goes back to the Bot that asked is still the work of its own turn.
                   sentAt: work.answerIn ? undefined : sentAt,
+                  allowedAt: work.allowedAt,
                 },
               });
 

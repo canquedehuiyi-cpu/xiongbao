@@ -91,6 +91,11 @@ export type Work = {
   cameBackAt?: Moment | undefined;
   /** When this employee was sent it by another one: a pause of theirs from before then is not about it. */
   sentAt?: Moment | undefined;
+  /**
+   * When the person allowed just that, where they were asked: theirs from then on, though it may have waited
+   * its turn before it was sent, and whatever they had switched off before.
+   */
+  allowedAt?: Moment | undefined;
   /** The computer it would run on, where that is known. */
   deviceId?: string | undefined;
 };
@@ -509,15 +514,24 @@ export async function askedAt(
   return (asked as { at: string }).at;
 }
 
-/** When a colleague was sent what this turn of theirs does. In the frame of the person it is for. */
-export async function sentAt(
+/**
+ * When a colleague was sent what this turn of theirs does, and when its person allowed just that, where they
+ * were asked. In the frame of that person.
+ */
+export async function handOver(
   handle: Handle,
   { runId, turn }: Asked,
-): Promise<string | undefined> {
-  const [sent] = await handle.execute<{ at: string | null }>(sql`
-    select max(payload->>'sentAt') as at from ${workItems}
+): Promise<{ sentAt?: string; allowedAt?: string }> {
+  const [sent] = await handle.execute<{
+    sent: string | null;
+    allowed: string | null;
+  }>(sql`
+    select max(payload->>'sentAt') as sent, max(payload->>'allowedAt') as allowed from ${workItems}
     where kind = ${HANDED_ON} and key in (${runId ?? ""}, ${turn ?? ""})`);
-  return sent?.at ?? undefined;
+  return {
+    ...(sent?.sent ? { sentAt: sent.sent } : {}),
+    ...(sent?.allowed ? { allowedAt: sent.allowed } : {}),
+  };
 }
 
 /** A colleague takes on, with the turn `runId`, what this turn handed them. In the person's own frame. */
@@ -530,6 +544,8 @@ export async function handedOn(
     resumed?: Resumed | undefined;
     /** When they were sent it, which may be long after the turn that did began. */
     sentAt?: Date | undefined;
+    /** When the person allowed it. One from before the turn that did began was about an earlier time. */
+    allowedAt?: string | undefined;
   },
 ): Promise<void> {
   const asked = await askedAt(handle, {
@@ -537,10 +553,13 @@ export async function handedOn(
     turn: by.resumed?.turn,
     decidedAt: by.resumed?.at,
   });
+  const allowed = sql`${by.allowedAt ?? null}::text`;
   await handle.execute(sql`
     insert into ${workItems} (tenant_id, kind, key, finished_at, payload)
-    values (${tenantId}, ${HANDED_ON}, ${runId}, ${moment(asked)},
-      ${JSON.stringify(by.sentAt ? { sentAt: by.sentAt.toISOString() } : {})}::text::jsonb)
+    values (${tenantId}, ${HANDED_ON}, ${runId},
+      greatest(${moment(asked)}, ${allowed}::timestamptz),
+      jsonb_strip_nulls(jsonb_build_object('sentAt', ${by.sentAt?.toISOString() ?? null}::text,
+        'allowedAt', case when ${allowed}::timestamptz >= ${moment(asked)} then ${allowed} end)))
     on conflict (kind, key) do nothing`);
 }
 
@@ -683,6 +702,7 @@ export async function calledOff(
     by,
     decidedAt,
     cameBackAt,
+    allowedAt,
     sentAt: sent,
     deviceId,
   } = work;
@@ -712,7 +732,7 @@ export async function calledOff(
    * again.
    */
   const offStill =
-    about === "waiting" && !decidedAt
+    about === "waiting" && !decidedAt && !allowedAt
       ? sql` or (mark.payload->>'again' is null and not ${arranged?.on ?? sql`true`}
           ${arranged?.began ? sql`and mark.finished_at >= ${arranged.began}` : sql``})`
       : sql``;
@@ -721,9 +741,10 @@ export async function calledOff(
     ? sql`and not (mark.payload->>'why' = 'paused' and mark.finished_at < ${moment(cameBackAt)})`
     : sql``;
   // In the middle of the turn that sent it to them they may have been paused, and back at work by then.
-  const sentSince = sent
-    ? sql`and not (mark.key = ${keyOf(tenantId, `bot:${agentId}`)} and mark.finished_at < ${moment(sent)})`
-    : sql``;
+  const sentSince =
+    sent && !allowedAt
+      ? sql`and not (mark.key = ${keyOf(tenantId, `bot:${agentId}`)} and mark.finished_at < ${moment(sent)})`
+      : sql``;
   const sinceBack = cameBackAt
     ? sql` and mark.finished_at >= ${moment(cameBackAt)}`
     : sql``;

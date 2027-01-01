@@ -52,6 +52,8 @@ export type HandoffWork = {
   depth: number;
   /** What started the original run, preserved across queued delivery and relay hops. */
   initiator?: AuditInitiator;
+  /** When the person allowed this hop, where they were asked. It may have waited its turn since. */
+  allowedAt?: string;
   task: string;
   constraints?: string;
   expecting?: string;

@@ -11,7 +11,7 @@ import { createDatabase } from "../src/db/client";
 import { tasks, workItems } from "../src/db/schema";
 import { createTaskProjector } from "../src/tasks/projector";
 import { runAsTenant } from "../src/tenant/context";
-import { askedAt, sentAt } from "../src/threads/called-off";
+import { askedAt, handOver } from "../src/threads/called-off";
 import { TEST_POOL, testDatabaseUrl } from "./support/database";
 
 /**
@@ -147,12 +147,16 @@ test("a hop that answered is one card, under the turn that asked", async () => {
 test("a hop is from when the turn that asked was told to go on, however late it begins", async () => {
   const at = "2026-12-01T08:00:00.000Z";
   const sent = "2026-12-01T09:00:00.000Z";
-  const begins = async (runId: string, answerIn?: string) => {
+  const begins = async (
+    runId: string,
+    { answerIn, allowedAt }: { answerIn?: string; allowedAt?: string } = {},
+  ) => {
     await runAsTenant(person, () =>
       harness(FINISHED, true, runId).deliver({
         work: {
           ...WORK,
           ...(answerIn ? { answerIn } : {}),
+          ...(allowedAt ? { allowedAt } : {}),
           runId: `${WORK.runId}-late`,
           initiator: carriedOnBy(PERSON_INITIATOR, { at }),
         },
@@ -164,15 +168,25 @@ test("a hop is from when the turn that asked was told to go on, however late it 
     );
     return runAsTenant(person, async () => [
       new Date(await askedAt(database, { runId })).toISOString(),
-      await sentAt(database, { runId }),
+      await handOver(database, { runId }),
     ]);
   };
-  expect(await begins(`${hopRunId}-late`)).toEqual([at, sent]);
+  expect(await begins(`${hopRunId}-late`)).toEqual([at, { sentAt: sent }]);
   // What goes back to the one who asked is no new work of theirs: a pause since they asked is about it.
-  expect(await begins(`${hopRunId}-back`, WORK.threadId)).toEqual([
-    at,
-    undefined,
-  ]);
+  expect(await begins(`${hopRunId}-back`, { answerIn: WORK.threadId })).toEqual(
+    [at, {}],
+  );
+  // One they were asked about is from when they allowed it. What they allowed before that turn began, as a
+  // share that holds for a while is, was for an earlier time.
+  const later = "2026-12-01T08:30:00.000Z";
+  for (const allowedAt of [at, later])
+    expect(await begins(`${hopRunId}-${allowedAt}`, { allowedAt })).toEqual([
+      allowedAt,
+      { sentAt: sent, allowedAt },
+    ]);
+  expect(
+    await begins(`${hopRunId}-old`, { allowedAt: "2026-12-01T07:59:59.999Z" }),
+  ).toEqual([at, { sentAt: sent }]);
 });
 
 /**

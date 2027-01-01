@@ -223,8 +223,9 @@ export function handoffTool(options: {
        * it waits or after a no.
        */
       const audience = await privateShare?.audienceFor(from, parsed.data.bot);
+      let allowedAt = decidedAt;
       if (privateShare && audience) {
-        const held = await sharePermission(privateShare, {
+        const permission = await sharePermission(privateShare, {
           from,
           audience,
           origin: { kind: "private_conversation" },
@@ -235,7 +236,8 @@ export function handoffTool(options: {
           ],
           refused: "That handoff was not sent",
         });
-        if (held) return held;
+        if (permission.held) return permission.held;
+        allowedAt ??= permission.decidedAt;
       }
       const outcome = await desk.send({
         from: decidedAt
@@ -247,6 +249,7 @@ export function handoffTool(options: {
               ),
             }
           : from,
+        ...(allowedAt ? { allowedAt } : {}),
         target: parsed.data.bot,
         envelope: {
           task: parsed.data.task,
@@ -307,7 +310,7 @@ async function sharePermission(
     content: (string | undefined)[];
     refused: string;
   },
-): Promise<string | undefined> {
+): Promise<{ held?: string; decidedAt?: Date | undefined }> {
   const continuation = currentApprovalContext();
   const verdict = await gate.check({
     ownerUserId: input.from.actorId,
@@ -317,12 +320,14 @@ async function sharePermission(
     origin: input.origin,
     ...(continuation ? { continuation } : {}),
   });
-  if (verdict.status === "allowed") return undefined;
+  if (verdict.status === "allowed") return { decidedAt: verdict.decidedAt };
   if (verdict.status === "denied")
-    return `${input.refused}: ${verdict.message}`;
+    return { held: `${input.refused}: ${verdict.message}` };
   const initiator = continuation?.initiator;
   if (initiator && initiator.kind !== "person") throw verdict.suspension;
-  return `${input.refused} yet: ${verdict.message} Tell the person you are waiting for their permission on your page in the app.`;
+  return {
+    held: `${input.refused} yet: ${verdict.message} Tell the person you are waiting for their permission on your page in the app.`,
+  };
 }
 
 /** Re-exported so callers of this module do not need to know where it is declared. */
@@ -466,7 +471,7 @@ export function createCoordinationTools(options: {
         const reach = await questionAudience(from);
         if (reach) {
           const input = (args ?? {}) as { question?: unknown; why?: unknown };
-          const held = await sharePermission(gate, {
+          const { held } = await sharePermission(gate, {
             from,
             audience: reach.audience,
             origin: reach.origin,
