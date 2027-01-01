@@ -24,7 +24,9 @@ import {
 import {
   DROPPED_TURN,
   HOP_OF_CHANGED_COMPUTER,
+  TURN_OF_ANOTHERS_EMPLOYEE,
   TURN_OF_REMOVED_COMPUTER,
+  TURN_WITHOUT_ITS_HIRER,
 } from "../agents/acp/account-cut";
 import { HANDOFF_KIND, handoffRunId } from "../agents/handoff";
 import { BOT_PAUSED_REASON } from "../agents/lifecycle";
@@ -125,6 +127,8 @@ const NOT_DELIVERED = new Set<string | null>([
   QUEUED_CUT_REASON,
   DROPPED_TURN,
   TURN_OF_REMOVED_COMPUTER,
+  TURN_OF_ANOTHERS_EMPLOYEE,
+  TURN_WITHOUT_ITS_HIRER,
   HOP_OF_CHANGED_COMPUTER,
   VOIDED_QUEUED,
   VOIDED_QUEUED_ACTED,

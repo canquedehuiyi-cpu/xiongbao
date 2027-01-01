@@ -40,13 +40,18 @@ import { connectorName } from "@xiongbao/shared/tool-name";
 import { and, eq, inArray, isNull, ne, or, sql } from "drizzle-orm";
 import { capabilityRefusal } from "../admin/capabilities";
 import { enterpriseControls } from "../admin/controls";
+import { EXTERNAL_HIRER_ONLY } from "../agents/acp/external";
 import {
   moveToOwner,
   moveToTeam,
   OwnerlessBotPrivateError,
 } from "../agents/profile-store";
 import type { AgentActor } from "../agents/profile-types";
-import { createAuditStore, recordAuditEvent } from "../audit";
+import {
+  createAuditStore,
+  DEPLOYMENT_INITIATOR,
+  recordAuditEvent,
+} from "../audit";
 import type { Database } from "../db/client";
 import { agents, users } from "../db/schema/core";
 import { agentProfiles } from "../db/schema/coworker";
@@ -325,6 +330,7 @@ export function createTeamBots(options: {
         ownerUserId: agentProfiles.ownerUserId,
         stamp: agentProfiles.tenantId,
         visibility: agentProfiles.visibility,
+        type: agents.type,
       })
       .from(agents)
       .innerJoin(agentProfiles, eq(agentProfiles.agentId, agents.id))
@@ -654,6 +660,9 @@ export function createTeamBots(options: {
       if (!(await ownerIsAdmin(database, actor.id)))
         throw new TeamBotForbiddenError(PUBLISH_ADMIN_ONLY);
       const bot = await owned(actor, botId, false);
+      // It works on its hirer's computer, which takes nobody else's work.
+      if (bot.type === "device_acp")
+        throw new TeamBotRefusedError(EXTERNAL_HIRER_ONLY);
       // Only a Bot kept under the owner's own account (or already in `team`) moves to `team`. One
       // still stamped `system` from before G01-E is the deployment's row, which the owner's frame
       // can read but never move.
@@ -785,7 +794,7 @@ export function createTeamBots(options: {
      * deletes it there, or makes it public. Better, unpublish or hand over a person's Bots before
      * deleting their account.
      */
-    async unpublish(actor: AgentActor, botId: string) {
+    async unpublish(actor: AgentActor, botId: string, reason?: string) {
       const bot = await owned(actor, botId, true);
       const frame = currentTenant();
       // Anywhere else every delete below would match nothing and report success (I9).
@@ -804,9 +813,15 @@ export function createTeamBots(options: {
         // Thrown inside the transaction, so the delete above is rolled back.
         if (!ownerUserId && bot.visibility !== "public")
           throw new OwnerlessBotPrivateError(botId);
-        await tx
+        const reached = await tx
           .delete(teamBotAudience)
-          .where(eq(teamBotAudience.agentId, botId));
+          .where(eq(teamBotAudience.agentId, botId))
+          .returning({
+            kind: teamBotAudience.kind,
+            value: teamBotAudience.value,
+          });
+        const named = (kind: "user" | "group") =>
+          reached.filter((row) => row.kind === kind).map((row) => row.value);
         if (
           ownerUserId &&
           bot.stamp === TEAM_TENANT &&
@@ -819,9 +834,15 @@ export function createTeamBots(options: {
           targetType: "agent",
           targetId: botId,
           actorUserId: actor.id,
+          // With a reason, this server's own doing and not the owner's.
+          ...(reason ? { initiator: DEPLOYMENT_INITIATOR } : {}),
           payload: {
             name: bot.name,
             audience: removed[0]?.audience,
+            // To whom, as `team_bot.published` has it, to publish it to them again.
+            ...(reason
+              ? { reason, people: named("user").sort(), groups: named("group") }
+              : {}),
             owner: ownerUserId,
             // A public Bot stays reachable unpublished; a private one goes back to its owner.
             visibility: bot.visibility,
@@ -981,7 +1002,7 @@ export function createTeamBots(options: {
     /**
      * The owner's own Bots that could be published, for the publish list: kept under their own
      * account or already in `team`, the only stamps `publish` moves or keeps. A Bot still stamped
-     * `system` from before G01-E is left off; `publish` refuses it.
+     * `system` from before G01-E is left off, and so is an external employee; `publish` refuses both.
      */
     async publishable(actor: AgentActor) {
       // 只有管理员能发布（规格 §5.2a）：别人的发布列表是空的，页面上就没有发布的入口。
@@ -1004,6 +1025,7 @@ export function createTeamBots(options: {
             inArray(agentProfiles.tenantId, [actor.id, TEAM_TENANT]),
             isNull(agentProfiles.deletedAt),
             isNull(teamBotPublications.agentId),
+            ne(agents.type, "device_acp"),
           ),
         )
         .orderBy(agents.name);

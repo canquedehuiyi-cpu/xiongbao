@@ -2122,6 +2122,8 @@ export function createGroupConversations(deps: {
     agentId: string | null,
     text: string,
     sourceId: string,
+    /** This server's own line, of a Bot that may have left since (`ChannelActivity.fixed`). */
+    fixed?: boolean,
   ) => Promise<void>;
   busy?: (turn: GroupTurn, busy: boolean) => Promise<void>;
   /** Tell the group's members to read the transcript again (a status line changed). Content-free. */
@@ -3314,7 +3316,8 @@ export function createGroupConversations(deps: {
   /**
    * Who may add or remove these Bots: the group's creator for ordinary Bots, and for an external
    * employee its hirer and nobody else, the creator included. A change naming only the caller's own
-   * external employees needs them to be in the group, not to have started it.
+   * external employees needs them to be in the group, not to have started it. One whose hirer is not in
+   * the group (it could once be published to the team) is the creator's to take out: nobody else can.
    */
   const hirerOrCreator = async (
     owner: string,
@@ -3323,9 +3326,13 @@ export function createGroupConversations(deps: {
     change: "add" | "remove",
   ) => {
     let others = false;
+    const people = (await deps.store.people(channel)).map(
+      ({ userId }) => userId,
+    );
     for (const id of agentIds) {
       const hirer = (await deps.externalHirer?.(id)) ?? null;
-      if (hirer === null) others = true;
+      if (hirer === null || (change === "remove" && !people.includes(hirer)))
+        others = true;
       else if (hirer !== owner)
         throw new GroupRefusedError(
           change === "add"
@@ -3366,6 +3373,8 @@ export function createGroupConversations(deps: {
     fixed?: string;
     /** `HandoffWork.answerId`. */
     answerId?: string;
+    /** Whose frame this is, where the thread's owner has left the group: another of its people. */
+    member?: string;
   }): Promise<boolean> {
     const thread = await deps.store.threadRow(input.threadId);
     if (
@@ -3375,9 +3384,11 @@ export function createGroupConversations(deps: {
         : thread.ownerUserId !== input.actorId)
     )
       return false;
-    const bots = await orderedRoster(thread.ownerUserId, thread.channelId);
+    const member = input.member ?? thread.ownerUserId;
+    const bots = await orderedRoster(member, thread.channelId);
     const speaking = bots?.find((bot) => bot.id === thread.agentId);
-    if (!speaking) return true;
+    // Taken out since, or no longer theirs to see: only why its work stopped is still said, as theirs.
+    if (!bots || (!speaking && !input.fixed)) return true;
     /*
      * Whose words these are. An external employee answers from its hirer's computer and files, so
      * its hirer is asked whether they may reach the group, and its line is the hirer's: written in
@@ -3386,10 +3397,10 @@ export function createGroupConversations(deps: {
      * thread owner's, as before.
      */
     const owner =
-      input.via === "device_acp" && speaking.hiredBy
+      input.via === "device_acp" && speaking?.hiredBy
         ? speaking.hiredBy
-        : thread.ownerUserId;
-    return owner === thread.ownerUserId
+        : member;
+    return owner === member
       ? postAnswer(input, thread, owner)
       : runAsTenant(owner, () => postAnswer(input, thread, owner));
   }
@@ -3481,6 +3492,7 @@ export function createGroupConversations(deps: {
         thread.agentId,
         input.text,
         `group:${id}`,
+        input.fixed !== undefined,
       );
     return true;
   }
@@ -4108,24 +4120,44 @@ export function createGroupConversations(deps: {
     },
     /**
      * One fixed line of this server's, in a Bot's voice, in the group whose thread this is: why work
-     * asked there stopped. False for a thread that is not that Bot's in a group.
+     * asked there stopped. False for a thread that is not that Bot's in a group, or a group nobody is in.
+     * Said as the one who asked; they may have left since, or the Bot's hirer whose frame this is, which
+     * then sees nothing of the group: as another of its people. Not a round that somebody who has left it
+     * started on their own card (`ownRoundOf`): nobody in the group asked for that.
      */
     async sayFixed(input: {
       threadId: string;
       agentId: string;
       id: string;
       text: string;
+      ownRoundOf?: string;
     }): Promise<boolean> {
-      const { id, ...line } = input;
-      const thread = await deps.store.threadRow(input.threadId);
-      if (!thread || thread.agentId !== input.agentId) return false;
-      return runAsTenant(thread.ownerUserId, () =>
+      const { id, ownRoundOf, ...line } = input;
+      const found = await asPlatform(async () => {
+        const thread = await deps.store.threadRow(input.threadId);
+        return (
+          thread && {
+            thread,
+            people: await deps.store.people(thread.channelId),
+          }
+        );
+      });
+      if (!found || found.thread.agentId !== input.agentId) return false;
+      const { thread, people } = found;
+      if (ownRoundOf && !people.some(({ userId }) => userId === ownRoundOf))
+        return false;
+      const member = (
+        people.find(({ userId }) => userId === thread.ownerUserId) ?? people[0]
+      )?.userId;
+      if (!member) return false;
+      return runAsTenant(member, () =>
         announceHandoff({
           ...line,
           text: forEveryone(line.text),
           actorId: thread.ownerUserId,
           via: "device_acp",
           fixed: id,
+          member,
         }),
       );
     },

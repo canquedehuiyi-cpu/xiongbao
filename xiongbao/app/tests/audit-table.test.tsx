@@ -229,6 +229,19 @@ test("a Team Bot publication says who it reaches, and a change of audience says 
   expect(whatText(unpublished)).toBe("取消发布团队 Bot");
   expect(subjectText(unpublished)).toBe("");
   expect(decisionText(unpublished)).toBe("已取消发布，队友不能再用");
+  // Given back by the server itself: why, and to whom it had been published, to publish it again.
+  const givenBack = {
+    ...unpublished,
+    payload: {
+      ...unpublished.payload,
+      reason: "external_employee",
+      audience: "people",
+      people: ["u1", "u2"],
+      groups: ["eng"],
+    },
+  } as AuditEvent;
+  expect(subjectText(givenBack)).toBe("2 人，组：eng");
+  expect(decisionText(givenBack)).toBe("外部员工不再公开，已交还给招它的人");
   // Unpublished, a private Bot goes back to its owner, out of the administrator's roster: the row
   // still names it, by the name it had.
   expect(botText(unpublished, () => GONE_BOT)).toBe("Release Helper");

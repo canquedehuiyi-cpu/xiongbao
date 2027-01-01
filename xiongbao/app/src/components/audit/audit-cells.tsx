@@ -331,6 +331,11 @@ function audienceWords(payload: Record<string, unknown>): string {
     .join("，");
 }
 
+/** An external employee published before that was refused, given back to its hirer as the server started. */
+const givenBack = (event: AuditEvent) =>
+  event.eventType === "team_bot.unpublished" &&
+  event.payload?.reason === "external_employee";
+
 /**
  * The data functions a component row names: one it read or was refused (`function`), or every one
  * XiongBao Personal gave it in one row (`functions`).
@@ -370,8 +375,9 @@ export function subjectText(event: AuditEvent, storedNames = true): string {
   // Which permission, for whom: one sentence can save several switches, each a row of its own.
   if (event.eventType === "capability.changed")
     return permissionSubject(payload);
-  // Who a Team Bot was published to; the Bot itself is under Bot.
-  if (event.eventType === "team_bot.published") return audienceWords(payload);
+  // Who a Team Bot was published to, or had been before the server gave it back; the Bot itself is under Bot.
+  if (event.eventType === "team_bot.published" || givenBack(event))
+    return audienceWords(payload);
   if (!storedNames) {
     const words = subjectWords(event);
     if (words !== undefined) return words;
@@ -604,6 +610,7 @@ export function decisionText(event: AuditEvent, storedNames = true): string {
     payload.visibility === "public"
       ? "已取消发布，公开的员工大家仍能用"
       : undefined) ??
+    (givenBack(event) ? "外部员工不再公开，已交还给招它的人" : undefined) ??
     (legacy ? undefined : DECISIONS[event.eventType]) ??
     (outcome === "refused"
       ? "已拦截"

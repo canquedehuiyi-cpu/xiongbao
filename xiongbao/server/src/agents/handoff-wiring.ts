@@ -21,7 +21,7 @@ import {
 } from "../db/schema";
 import type { QuotaService } from "../quota/limits";
 import type { TaskProjector } from "../tasks/projector";
-import { runAsTenant } from "../tenant/context";
+import { asPlatform, runAsTenant } from "../tenant/context";
 import { isInSharedGroup, voidPutBack } from "../tenant/void-records";
 import { VOIDED_QUEUED, VOIDED_QUEUED_ACTED } from "../tenant/voided";
 import { computerChangedSince } from "../threads/called-off";
@@ -34,6 +34,7 @@ import {
 } from "../work/queue";
 import { forEveryone, QUEUED_CUT_REASON } from "../xiongbao-account/sign-in";
 import {
+  DROPPED_TURN,
   type DroppedTurn,
   HOP_OF_CHANGED_COMPUTER,
   TURN_OF_REMOVED_COMPUTER,
@@ -107,6 +108,7 @@ type Line = {
   threadId: string;
   id: string;
   text: string;
+  ownRoundOf?: string;
 };
 
 /**
@@ -126,8 +128,13 @@ export const sayWhereHopWasAsked =
         .from(threads)
         .where(eq(threads.id, line.threadId))
         .limit(1);
-      const names = handedTo && (await botNamesFrom(database)([handedTo]));
-      return { thread, name: names ? names.get(handedTo) : undefined };
+      // In its own conversation the employee speaks of itself, also before its first run made the row.
+      const other =
+        (thread?.agentId ?? line.agentId) === handedTo ? undefined : handedTo;
+      // Read past the frame: one that is its hirer's alone again was still theirs to hand work to.
+      const names =
+        other && (await asPlatform(() => botNamesFrom(database)([other])));
+      return { thread, name: names ? names.get(other) : undefined };
     });
     return say({
       ...line,
@@ -141,26 +148,37 @@ export const sayWhereHopWasAsked =
     });
   };
 
-/** How `DROPPED_TURN`, `TURN_OF_REMOVED_COMPUTER`, `HOP_OF_CHANGED_COMPUTER` and `VOIDED_QUEUED` begin. */
+/** How `DROPPED_TURN`, `TURN_OF_*`, `HOP_OF_CHANGED_COMPUTER` and `VOIDED_QUEUED` begin. */
 const HANDED_OVER = /^(账号停用过，)?(?:之前排队|转交出去)的这件活/;
 
 /**
  * Says that an external employee's waiting turn was given up, where it was asked: for work handed to
  * it, the conversation that handed it on, by the card its hop opened there, and not the scratch thread
- * nobody reads. Its hop, over since the turn was queued, then no longer reads as delivered. Queued by a
- * second try, some of it may be done: it is not said to be unbegun.
+ * nobody reads; for work given with @, the conversation it was given in, whoever's that is. Work one
+ * employee hands another in a group is filed the same way, but under the group: said there, as every other
+ * line of it. Its hop, over
+ * since the turn was queued, then no longer reads as delivered. Queued by a second try, some of it may be
+ * done: it is not said to be unbegun.
  */
 export const sayWhereTurnWasAsked =
   (database: Database, say: (line: Line) => Promise<boolean>) =>
   async (turn: DroppedTurn): Promise<boolean> => {
-    const { tenantId, agentId, threadId, turnId, runRef, text } = turn;
-    const line = { tenantId, agentId, id: `acp-dropped-${turnId}`, text };
+    const { tenantId, agentId, threadId, turnId, runRef, text, ownRoundOf } =
+      turn;
+    const line = {
+      tenantId,
+      agentId,
+      id: `acp-dropped-${turnId}`,
+      text,
+      ...(ownRoundOf ? { ownRoundOf } : {}),
+    };
     const asked =
       runRef &&
       (await runAsTenant(tenantId, async () => {
-        const [card] = await database
-          .select()
+        const [found] = await database
+          .select({ card: tasks, threadId: threads.id })
           .from(tasks)
+          .innerJoin(threads, eq(threads.id, tasks.channelRef))
           .where(
             and(
               eq(tasks.tenantId, tenantId),
@@ -169,7 +187,8 @@ export const sayWhereTurnWasAsked =
             ),
           )
           .limit(1);
-        if (!card?.channelRef) return null;
+        if (!found) return null;
+        const { card } = found;
         const hops = await database
           .select({ key: workItems.key, attempts: workItems.attempts })
           .from(workItems)
@@ -201,7 +220,9 @@ export const sayWhereTurnWasAsked =
             ? HOP_OF_CHANGED_COMPUTER
             : text === VOIDED_QUEUED || text === VOIDED_QUEUED_ACTED
               ? VOIDED_QUEUED_ACTED
-              : QUEUED_CUT_REASON;
+              : text === DROPPED_TURN
+                ? QUEUED_CUT_REASON
+                : text;
         if (hop) {
           const row = (key: string) =>
             and(eq(workItems.kind, HANDOFF_KIND), eq(workItems.key, key));
@@ -221,14 +242,12 @@ export const sayWhereTurnWasAsked =
               ),
             );
         }
-        return { threadId: card.channelRef, text: why };
+        return { threadId: found.threadId, text: why };
       }));
-    return asked
-      ? sayWhereHopWasAsked(
-          database,
-          say,
-        )({ ...line, ...asked, handedTo: agentId })
-      : say({ ...line, threadId });
+    return sayWhereHopWasAsked(
+      database,
+      say,
+    )({ ...line, threadId, ...asked, handedTo: agentId });
   };
 
 /** Whether an earlier try of a card's hop went wrong, by the card it left: the hop's row is gone in a day. */

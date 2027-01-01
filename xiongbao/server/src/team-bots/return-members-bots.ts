@@ -19,6 +19,7 @@ import { SYSTEM_MARKER_PREFIX } from "@xiongbao/shared/xiongbao-actor";
 import { and, eq, isNull } from "drizzle-orm";
 import type { Database } from "../db/client";
 import { enterpriseSettings } from "../db/schema/admin";
+import { agents } from "../db/schema/core";
 import { agentProfiles } from "../db/schema/coworker";
 import { teamBotPublications } from "../db/schema/team-bots";
 import { TEAM_TENANT } from "../db/schema/tenant";
@@ -57,33 +58,14 @@ export async function returnMembersTeamBots(
     )
     .orderBy(teamBotPublications.agentId);
 
-  // 取消发布不问谁连了什么账号，用不到连接。
-  const teamBots = createTeamBots({
-    database,
-    connectedServers: async () => new Set(),
-  });
-  const returned: string[] = [];
-  const failed: string[] = [];
-  for (const { agentId, ownerUserId } of published) {
-    // 没有主人的员工是站点自己的（`botMayUseSiteAccount`），没有人可退给。
-    if (!isPersonTenant(ownerUserId)) continue;
-    if (await ownerIsAdmin(database, ownerUserId)) continue;
-    try {
-      await runAsTenant(ownerUserId, () =>
-        teamBots.unpublish({ id: ownerUserId, role: "user" }, agentId),
-      );
-      returned.push(agentId);
-    } catch (error) {
-      failed.push(agentId);
-      console.warn(
-        JSON.stringify({
-          type: "team-bots-return-failed",
-          bot: agentId,
-          errorType: error instanceof Error ? error.name : typeof error,
-        }),
-      );
-    }
-  }
+  const members: Published[] = [];
+  for (const bot of published)
+    if (
+      isPersonTenant(bot.ownerUserId) &&
+      !(await ownerIsAdmin(database, bot.ownerUserId))
+    )
+      members.push(bot);
+  const { returned, failed } = await returnToOwners(database, members);
   if (returned.length || failed.length)
     console.info(
       JSON.stringify({
@@ -101,4 +83,87 @@ export async function returnMembersTeamBots(
     })
     .onConflictDoNothing();
   return { returned, failed };
+}
+
+type Published = { agentId: string; ownerUserId: string | null };
+
+/** 一位一位退回主人。没有主人的员工是站点自己的（`botMayUseSiteAccount`），没有人可退给。 */
+async function returnToOwners(
+  database: Database,
+  bots: Published[],
+  reason?: string,
+): Promise<{ returned: string[]; failed: string[] }> {
+  // 取消发布不问谁连了什么账号，用不到连接。
+  const teamBots = createTeamBots({
+    database,
+    connectedServers: async () => new Set(),
+  });
+  const returned: string[] = [];
+  const failed: string[] = [];
+  for (const { agentId, ownerUserId } of bots) {
+    if (!isPersonTenant(ownerUserId)) continue;
+    try {
+      await runAsTenant(ownerUserId, () =>
+        teamBots.unpublish({ id: ownerUserId, role: "user" }, agentId, reason),
+      );
+      returned.push(agentId);
+    } catch (error) {
+      failed.push(agentId);
+      console.warn(
+        JSON.stringify({
+          type: "team-bots-return-failed",
+          bot: agentId,
+          errorType: error instanceof Error ? error.name : typeof error,
+        }),
+      );
+    }
+  }
+  return { returned, failed };
+}
+
+/** 审计里取消发布那一条的 `reason`：不是谁点的，是这里退回的。 */
+export const EXTERNAL_RETURNED = "external_employee";
+
+/**
+ * 外部员工只归招它的人（`EXTERNAL_HIRER_ONLY`），以前却能发布给团队：同事单独找它、转给它的活谁的电脑都不会接，群里 @ 它
+ * 也常常收不到回答。已经发布的，服务器启动时退回招它的人；新的发布不了，所以退完以后每次都没有可退的，不用记号，失败的
+ * 下次再退。
+ *
+ * 可以照原样再发布：每退回一位，审计里有一条 `team_bot.unpublished`，`reason` 是 {@link EXTERNAL_RETURNED}，写着它原来发布给
+ * 谁；管理员给分组的指派没有动，重新发布就又生效。
+ *
+ * 和 {@link returnMembersTeamBots} 一样在 `platform` 帧里调用。
+ */
+export async function returnExternalEmployees(
+  database: Database,
+): Promise<{ returned: string[]; failed: string[] }> {
+  const published = await database
+    .select({
+      agentId: teamBotPublications.agentId,
+      ownerUserId: agentProfiles.ownerUserId,
+    })
+    .from(teamBotPublications)
+    .innerJoin(
+      agentProfiles,
+      eq(agentProfiles.agentId, teamBotPublications.agentId),
+    )
+    .innerJoin(agents, eq(agents.id, teamBotPublications.agentId))
+    .where(
+      and(
+        eq(teamBotPublications.tenantId, TEAM_TENANT),
+        eq(agents.type, "device_acp"),
+        isNull(agentProfiles.deletedAt),
+      ),
+    )
+    .orderBy(teamBotPublications.agentId);
+  const done = await returnToOwners(database, published, EXTERNAL_RETURNED);
+  if (done.returned.length || done.failed.length)
+    console.info(
+      JSON.stringify({
+        type: "external-employees-returned-to-hirers",
+        bots: done.returned,
+        failed: done.failed,
+      }),
+    );
+  return done;
 }

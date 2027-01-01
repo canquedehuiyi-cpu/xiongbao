@@ -40,6 +40,7 @@ import {
 } from "../team-bots/access";
 import { asPlatform, currentTenant, isPersonTenant } from "../tenant/context";
 import { avatarAgentId } from "../tenant/provisioning";
+import { EXTERNAL_HIRER_ONLY } from "./acp/external";
 import {
   authFromConfiguration,
   retireReplacedKey,
@@ -1370,9 +1371,7 @@ export function createAgentProfileStore(
             if (profile.ownerUserId !== actor.id)
               throw new AgentNotManageableError(id);
             if (input.visibility !== "private")
-              throw new ExternalAgentRefusedError(
-                "外部员工只归招它的人，不能公开或分享。",
-              );
+              throw new ExternalAgentRefusedError(EXTERNAL_HIRER_ONLY);
             if (
               (input.endpoint !== undefined && input.endpoint !== "") ||
               input.auth ||

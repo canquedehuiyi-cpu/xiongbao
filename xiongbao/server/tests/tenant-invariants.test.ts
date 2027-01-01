@@ -163,11 +163,19 @@ const SRC_DOORS: Record<string, Record<string, number>> = {
   // said there.
   "src/agents/acp/agent.ts": { 'runAsTenant("platform"': 4 },
   "src/agents/acp/external.ts": { "asPlatform(": 1 },
+  // Which people have work waiting at an external employee somebody else hired (it could once be published
+  // to the team): only their ids leave, and their rows are given up in each one's own frame.
+  "src/agents/acp/account-cut.ts": { "asPlatform(": 1 },
   "src/agents/bot-owner.ts": { "asPlatform(": 2 },
   "src/agents/handoff-runner.ts": { 'runAsTenant("platform"': 1 },
   // Whether an answer goes home into a group others are in: one yes or no, by the conversation's id. Its
   // person may be out, and then no longer sees that group.
-  "src/agents/handoff-wiring.ts": { 'runAsTenant("platform"': 1 },
+  // The second: the name of a Bot a person handed work to, which may be its hirer's alone again by the time
+  // they are told it was given up.
+  "src/agents/handoff-wiring.ts": {
+    'runAsTenant("platform"': 1,
+    "asPlatform(": 1,
+  },
   // A Bot's audit trail for an administrator holding the capability (D07): finding another person's
   // private Bot as `platform` (as GET /api/agents/:agentId does), and reading its rows across tenants.
   "src/agents/lifecycle-routes.ts": { "asAdminPlatform(": 2 },
@@ -224,7 +232,9 @@ const SRC_DOORS: Record<string, Record<string, number>> = {
   // A group turn whose owner was out is ended for everyone in the group; the lines name that owner. Whether
   // that group is shared (one yes or no, by its id) is asked the same way: the owner can no longer read it.
   // 等本人同意新协议的那条群聊消息里，断在半路的员工的位置：认不出是谁的，所以一次看全部，只收尾这几行。
-  "src/channels/group.ts": { 'runAsTenant("platform"': 3, "asPlatform(": 1 },
+  // 再一个：群里问的活停下了，要在群里说一声，可是问的人、招它的人可能已经退了群，在他那一帧里看不见。只读是哪个群、群里有
+  // 谁，写的时候在还在群里的人的帧里。
+  "src/channels/group.ts": { 'runAsTenant("platform"': 3, "asPlatform(": 2 },
   "src/channels/summary.ts": { 'runAsTenant("platform"': 2 },
   "src/computer/policy-store.ts": { 'runAsTenant("platform"': 1 },
   "src/computer/routes.ts": { "asAdminPlatform(": 1 },

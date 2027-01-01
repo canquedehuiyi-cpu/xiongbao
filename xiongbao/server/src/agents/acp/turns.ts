@@ -82,6 +82,8 @@ export function acpPromptOf(row: Pick<AcpTurnRow, "prompt">): {
   voided?: true | "acted";
   /** When it was last handed to the computer, in epoch milliseconds (`claim`). */
   claimedAt?: number;
+  /** Cancelled because whoever asked (`askedBy`) did not hire the employee, and told the same way. */
+  notTheirs?: { askedBy: string };
 } {
   const { prompt } = row;
   if (Array.isArray(prompt)) return { content: prompt };
@@ -95,6 +97,7 @@ export function acpPromptOf(row: Pick<AcpTurnRow, "prompt">): {
       computerRemoved,
       voided,
       claimedAt,
+      notTheirs,
     } = prompt as {
       claimedAt?: unknown;
       content?: unknown;
@@ -104,6 +107,7 @@ export function acpPromptOf(row: Pick<AcpTurnRow, "prompt">): {
       accountCut?: unknown;
       computerRemoved?: unknown;
       voided?: unknown;
+      notTheirs?: unknown;
     };
     return {
       content: Array.isArray(content) ? content : [],
@@ -116,6 +120,7 @@ export function acpPromptOf(row: Pick<AcpTurnRow, "prompt">): {
       ...(computerRemoved ? { computerRemoved: true as const } : {}),
       ...(voided === true || voided === "acted" ? { voided } : {}),
       ...(typeof claimedAt === "number" ? { claimedAt } : {}),
+      ...(notTheirs ? { notTheirs: notTheirs as { askedBy: string } } : {}),
     };
   }
   return { content: [] };
