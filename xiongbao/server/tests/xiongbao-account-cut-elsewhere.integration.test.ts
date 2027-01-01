@@ -14,7 +14,7 @@ import { computerActionOrigin } from "../src/computer/action-identity";
 import { groupBotThreads, threads } from "../src/db/schema";
 import { endAskedElsewhere } from "../src/devices/asked-elsewhere";
 import { createDeviceChannel } from "../src/devices/channel";
-import { createDeviceQueue } from "../src/devices/queue";
+import { ACTION_CUT, createDeviceQueue } from "../src/devices/queue";
 import {
   createQueuedResultNotices,
   createThreadResultPoster,
@@ -61,12 +61,20 @@ async function away(asker: Person, owner: Person) {
   return {
     target,
     ran,
-    ask: (command: string, via: SignedInWith, actorId = asker.id) =>
-      withWorkSignIn(actorId, via, () =>
-        computerActionOrigin.run({ botId: owner.bot, actorId, threadId }, () =>
-          channel.dispatch(target, "exec", { command }),
-        ),
-      ),
+    /** `until`：这一轮已经收下了，做到这一步以前等着的。 */
+    ask: (
+      command: string,
+      via: SignedInWith,
+      actorId = asker.id,
+      until?: Promise<void>,
+    ) =>
+      withWorkSignIn(actorId, via, async () => {
+        await until;
+        return computerActionOrigin.run(
+          { botId: owner.bot, actorId, threadId },
+          () => channel.dispatch(target, "exec", { command }),
+        );
+      }),
     /** 电脑开了：排着的都发给它，做完、说完才答。 */
     open: async () => {
       channel.attach(target, {
@@ -141,6 +149,29 @@ test.each([
     expect(at.ran).toHaveLength(3);
   },
 );
+
+test("断开以后才要排到同事电脑上的一步（在别处收下的那一轮还没停）：不收；恢复以后新交代的照收", async () => {
+  const [asker, owner] = [
+    await person({ bound: true }),
+    await person({ bound: true }),
+  ];
+  const at = await away(asker, owner);
+  const late = (command: string, until?: Promise<void>) =>
+    at.ask(command, "xiongbao", asker.id, until).then(
+      () => "queued",
+      (error: Error) => error.message,
+    );
+  const { promise: working, resolve: begin } = Promise.withResolvers<void>();
+  const before = late("echo old", working);
+  await asker.cut();
+  expect(await late("echo cut")).toBe(ACTION_CUT);
+  await asker.uncut();
+  begin();
+  expect(await before).toBe(ACTION_CUT);
+  expect(await late("echo new")).toBe("queued");
+  await at.open();
+  expect(at.ran).toEqual(["echo new"]);
+});
 
 test("同事自己断开：别人请他的员工做的，凭什么登录请的不算数，照旧按看不出的作废", async () => {
   const [asker, owner] = [

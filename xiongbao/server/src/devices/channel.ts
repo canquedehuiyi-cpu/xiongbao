@@ -2,8 +2,9 @@ import { randomUUID } from "node:crypto";
 import { changesNothing } from "../../../shared/runner-actions";
 import { computerActionOrigin } from "../computer/action-identity";
 import { consentDue } from "../legal/gate";
-import { arrangedNow } from "../xiongbao-account/sign-in";
+import { arrangedNow, cutSinceAsked } from "../xiongbao-account/sign-in";
 import {
+  ACTION_CUT,
   actionFingerprint,
   DEVICE_PAUSED,
   DeviceDeliveryError,
@@ -500,15 +501,17 @@ export function createDeviceChannel(options?: {
           return (async () => {
             const origin = computerActionOrigin.getStore();
             const signedInWith = await arrangedNow(target.tenantId);
-            const asker = origin?.actorId;
+            const asker =
+              origin?.actorId === target.tenantId ? undefined : origin?.actorId;
+            const askedWith = asker ? await arrangedNow(asker) : undefined;
+            if (asker && askedWith && (await cutSinceAsked(asker, askedWith)))
+              throw new DeviceDeliveryError(ACTION_CUT, false);
             await queue.enqueue(target, {
               key,
               action,
               payload,
               signedInWith,
-              ...(asker && asker !== target.tenantId
-                ? { askedWith: await arrangedNow(asker) }
-                : {}),
+              ...(askedWith ? { askedWith } : {}),
               ...(origin ? { origin } : {}),
               ...(timeoutMs ? { timeoutMs } : {}),
             });

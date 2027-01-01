@@ -390,6 +390,20 @@ async function cutSince(
   return last !== undefined && Number(last.at) >= at;
 }
 
+/** 凭 `via` 做的一件活，收下以后断开了没有，后来又恢复的也算：做着做着要排到同事的电脑上时问，那里看不见他的账号。 */
+export async function cutSinceAsked(
+  userId: string,
+  via: SignedInWith,
+): Promise<boolean> {
+  const { database } = state;
+  if (via === "own" || !database) return false;
+  const since = workSince();
+  return (
+    (await accountCut(database, userId)) === true ||
+    (await cutSince(database, userId, since))
+  );
+}
+
 /**
  * 记着的这一轮断开过没有。断开过一次就一直算，账号很快又恢复了也一样，是别的进程断开的也一样；没记着的不算。
  */

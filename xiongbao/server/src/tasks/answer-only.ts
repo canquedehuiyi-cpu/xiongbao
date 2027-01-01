@@ -46,77 +46,114 @@ export function withAnswerAsked(
   };
 }
 
-/** 带着「份」「图」，说的却不是一样东西。「表示」不在内：「把订单表示例发我」要的就是表。 */
-const NOT_A_THING = /[月年股身省]份|份额|[企试意]图|图书/g;
-/** 要交的是一样东西：表、文件、报告、图。 */
+/** 在问、在叫它去看：「有几单」「查一下」「告诉我」。 */
+const ASKS =
+  /[？?几幾谁誰哪吗嗎呢查瞧问問]|看(?!板)|多[少久大]|什么|什麼|怎么|怎麼|为何|为什么|為什麼|是否|有没有|有沒有|是不是|还是|還是|告[诉訴知]我|说说|讲讲|介绍|解释|推荐|对比|比较|核对|汇报|\b(?:what|how|who|when|where|which|why|whether|is|are|was|were|do|does|did|check|look|see|find out|tell me|compare)\b/i;
+/** 去哪里看，后面没有再叫它做什么。 */
+const GOES =
+  /登[录錄陆陸入]|打[开開]|[进進][入到]|\b(?:log ?in|sign ?in|open|go to)\b/i;
+const ALSO_DOES =
+  /[买買付退改填删刪设設关關签簽批约約领領交提加补補抢搶]|[续續][费費]|[订訂](?![单單])/;
+/** 客气话、什么时候做，旁边有别的话才不用管。 */
+const ASIDE =
+  /^(?:请|請|麻烦[你您]?了?|辛苦[你您]?了?|多?[谢謝]{1,2}[你您了啦]?|please|thanks?(?: you)?|[每天日周月早晚上中下午点點半分时時星期一二三四五六七八九十今明昨\d\s:：]+)$/i;
+const GREETS = /^(?:[你您]好|在吗|早|hi|hello|hey)$/i;
+/** 要它动手、要它交出来：交东西、发给谁、点一下。「几点」「发货」不算。 */
+const HANDS =
+  /把|[并並](?!且|不|[告向说說])|[顺順][手便](?![查看问問告说說])|[导導匯]|(?<![出开批沙])[发發](?![货貨生现現展薪])|[传傳寄]|[给給](?!我?[查看说說讲講算])|[做写寫建出拟擬弄搞列拉画畫](?:[个個一成份好到进進]|$)|截(?![止至])|拍|[录錄][屏音像个個一]|整理|[汇彙][总總]|下[载載]|保存|存[到成进進]|生成|制作|製作|设计|設計|归档|打包|起草|打印|[扫掃]描|回[复覆復](?!我)|提醒|通知(?!我)|补货|補貨|(?<![几幾0-9一二三四五六七八九十两兩零半早晚整重地差网網])[点點](?![钟鐘半0-9一二三四五六七八九十左前以之])|一[份版张張套]|\b(?:send|e-?mail|give|get me|forward|share|attach|put|make|create|build|write|draft|export|download|upload|fill|add|change|update|delete|remove|reply|post|publish|buy|pay|book|renew|cancel|click|press|submit|save|print|scan|record|take|draw|design|prepare|generate|compile|organi[sz]e|convert|turn|need|want)\b|\band (?!tell|let|check|look|see|find|what|how|when|where|who|which|why|whether)/i;
+/** 说到一样东西：表、文件、单据、图。 */
 const THING =
-  /文件|檔案|文[档檔稿]|稿|[表錶]|[报報](?:告|表)|[周日月季年简]报|簡報|幻灯|投影片|课件|演示|海报|海報|[图圖]|照片|相片|截[屏圖]|视频|影片|音频|录[音像]|附件|压缩包|[清名][单單]|\b(?:files?|documents?|docx?|reports?|tables?|(?:spread)?sheets?|workbooks?|excel|xlsx?|csv|pdf|word|pptx?|slides?|decks?|presentations?|charts?|graphs?|images?|pictures?|photos?|screenshots?|posters?|videos?|audio|recordings?|attachments?|exports?|downloads?)\b/i;
-/** 也可能只是去看的地方：同一段话里说了要做，才算。 */
-const PLACE =
-  /网[页站]|網[頁站]|页面|頁面|程[序式]|应用|應用|软件|軟體|脚本|代码|\b(?:pages?|web ?sites?|apps?|programs?|scripts?|code)\b/i;
-const MAKES =
-  /[做写寫弄搞建搭画畫改]|设计|設計|生成|制作|製作|\b(?:make|create|build|write|design|generate|draw)\b/i;
-/** 没说是什么东西，说的是要一样东西的话：「导出来」「整理一下发我」「来一份」。 */
-const HAND_OVER =
-  /[导匯][出成]|下[载載]|[存做弄写寫]成|保存|生成|制作|製作|设计|設計|[画畫份]|整理|[汇彙][总總]|归档|打包|[做弄搞写寫][个個一]|一[版张張套]/;
-const namesThing = (words: string): boolean => {
-  const plain = words.replace(NOT_A_THING, " ");
-  return THING.test(plain) || (PLACE.test(plain) && MAKES.test(plain));
-};
-const asksForThing = (words: string): boolean =>
-  namesThing(words) || HAND_OVER.test(words.replace(NOT_A_THING, " "));
+  /文件|檔案|文[档檔稿]|稿|[表錶]|[报報](?:告|表)|[周日月季年简]报|簡報|幻灯|投影片|课件|演示|海报|海報|(?<![企试意])[图圖](?!书)|照片|相片|截[屏圖]|录屏|视频|影片|音频|录[音像]|附件|压缩包|(?<![订訂下])[单單](?:子|据)|[清名账帳价價资資购購货貨][单單]|[发發]票|合同|协议|明细|明細|扫描件|电子版|执照|证书|模板|方案|标书|二维码|[\u4e00-\u9fff]版(?![本块])|\b(?:files?|documents?|docx?s?|reports?|tables?|(?:spread)?sheets?|workbooks?|excel|xlsx?|csvs?|pdfs?|word|pptx?|slides?|decks?|presentations?|charts?|graphs?|images?|pictures?|photos?|png|jpe?g|logo|screenshots?|posters?|videos?|audio|recordings?|attachments?|invoices?|contracts?|receipts?|statements?|proposals?|templates?)\b/i;
+const LINK = /https?:\/\/[^\s，。；、\u4e00-\u9fff]+/gi;
+
+/** 这一句从头到尾都只是在问：每一小段要么在问、叫它去看，要么说去哪里看。别的都不是。 */
+function onlyAsks(said: string): boolean {
+  // 写了这么长，不会只是在问；也不在长话里逐字找。
+  if (said.length > 1_000) return false;
+  const parts = said
+    .replace(LINK, " ")
+    .split(/[，。！!；;：\n]|,(?!\d)|[.:](?=\s|$)|(?<=[？?])/)
+    .map((part) => part.replace(/[\s~～呀啊哦吧]+$/u, "").trim())
+    .filter((part) => part !== "");
+  if (parts.length > 0 && parts.every((part) => GREETS.test(part))) return true;
+  const asks = (part: string) => ASKS.test(part) && !HANDS.test(part);
+  return (
+    !THING.test(said) &&
+    parts.some(asks) &&
+    parts.every(
+      (part) =>
+        asks(part) ||
+        GREETS.test(part) ||
+        ASIDE.test(part) ||
+        (GOES.test(part) && !HANDS.test(part) && !ALSO_DOES.test(part)),
+    )
+  );
+}
+
+/** 员工问过要不要做一样东西，他可能答应了。 */
+const OFFERS =
+  /[？?吗]|要不要|需要|可以|我能|的话|打算|准备|\b(?:want me|shall i|should i|i can|i could|would you like|let me know)\b/i;
+const offersThing = (said: string): boolean =>
+  THING.test(said) || (OFFERS.test(said) && HANDS.test(said));
 
 /** 到点的交代里带着这些，说的就不只是它自己：「照上次的样子」「把刚才那件做完」。 */
 const LOOKS_BACK =
   /[刚剛]才|上[次回面]|[之以]前|前面|那[个個份张張件些]|照|同上|老样子|一[样樣]|[继繼][续續]|接着|要求|说[过好的]|\b(?:previous|last|earlier|before|same|that|those|continue|as (?:agreed|asked))\b/i;
+/** 自动任务、流程的一步，前后包着的说明。 */
+const WRAPPED =
+  /^(?:自动任务「[^」\n]*」已触发，请按以下要求执行：|这是组里一次流程派给你的一个步骤[^\n]*)\n\n/;
 
 /**
- * 交代里要的是表格、文件这样一样东西，只说话就不算交了。
+ * 要的从头到尾只是一句答复：这段对话里他说的每一句都只是在问、叫它去看。
  *
- * 不去分辨哪一句说的是手上这件活。分过几遍，每一遍都有漏的：「我登录好了，你再看看」「为什么少了两单？补上」「整理一下发我」
- * 接的都是前面要的那张表。所以这段对话里他要过、员工提过（他可能答应了）、群聊里别人说过的，都当要，说了「不用」的也一样，
- * 已经交过的也一样（可能还要改）。只有到点由服务器交代的那一轮每次都把话说全，只看它自己。
+ * 反过来认过几遍，列要表格、要文件的说法，每一遍都有漏的：「截个屏发我」「我登录好了，你再看看」「为什么少了两单？补上」。
+ * 所以只认看得明白的问话，别的一律当还要别的：答应了一声、答了员工问的、附了东西来、前面压缩成摘要看不见了的，也都算。
+ * 也不去分辨哪一句说的是手上这件活，整段对话一起看。只有到点由服务器交代的那一轮每次都把话说全，只看它自己。
  *
- * 看多了，最多是答全了的也记没做完，话还在对话里；看漏了，没交的就成了待查收。
+ * 看严了，最多是答全了的也记没做完，话还在对话里；看漏了，没交的就成了待查收。
  */
-function wantsThing({ messages, context }: Conversation): boolean {
+function wordsWereAll({ messages, context }: Conversation): boolean {
   const asked = messages.findLastIndex(({ role }) => role === "user");
-  const firing = readFiring(
-    groupWords(textOf(messages[asked]?.content)).trim(),
-  );
+  const wordsOf = (content: unknown) => {
+    const words = groupWords(textOf(content)).trim();
+    return (readFiring(words) ?? words).replace(WRAPPED, "");
+  };
+  const last = groupWords(textOf(messages[asked]?.content)).trim();
   const alone =
-    firing !== null &&
-    !firing.startsWith(FOLLOW_UP_OPENS) &&
-    !LOOKS_BACK.test(firing);
-  const summaries = alone
-    ? []
-    : (context ?? []).filter(
+    (readFiring(last) !== null || WRAPPED.test(last)) &&
+    !wordsOf(last).startsWith(FOLLOW_UP_OPENS) &&
+    !LOOKS_BACK.test(wordsOf(last));
+  if (
+    asked < 0 ||
+    (!alone &&
+      context?.some(
         ({ description }) => description === COMPACTION_SUMMARY_CONTEXT,
-      );
-  return (
-    summaries.some(({ value }) => namesThing(value)) ||
-    messages.slice(alone ? asked : 0).some((message, at) => {
-      if (message.role === "user") {
-        const { content } = message;
-        return (
-          asksForThing(groupSaid(textOf(content))) ||
-          // 他附了东西来：多半是要照着做、改好。
-          (Array.isArray(content) &&
-            content.some(({ type }) => type !== "text"))
-        );
-      }
-      if (message.role !== "assistant") return false;
+      ))
+  )
+    return false;
+  return messages.slice(alone ? asked : 0).every((message, at) => {
+    if (message.role === "user") {
+      const { content } = message;
       return (
-        // 这一轮里说的，他还没有看到，不会是答应了。
-        (!alone && at < asked && namesThing(textOf(message.content))) ||
-        // 接活、提问时写的。看电脑的那些，写的是去看哪里。
-        (message.toolCalls ?? []).some(
-          ({ function: call }) =>
-            !call.name.startsWith("computer_") && namesThing(call.arguments),
-        )
+        onlyAsks(wordsOf(content)) &&
+        // 群聊里别人说过的、别的员工转来时带着的。
+        !THING.test(groupSaid(textOf(content))) &&
+        // 附了东西来，多半是要照着做、改好。
+        (!Array.isArray(content) ||
+          content.every(({ type }) => type === "text"))
       );
-    })
-  );
+    }
+    if (message.role !== "assistant") return true;
+    return (
+      // 这一轮里说的，他还没有看到，不会是答应了。
+      (alone || at > asked || !offersThing(textOf(message.content))) &&
+      // 接活、提问时写的。看电脑的那些，写的是去看哪里。
+      (message.toolCalls ?? []).every(
+        ({ function: call }) =>
+          call.name.startsWith("computer_") || !THING.test(call.arguments),
+      )
+    );
+  });
 }
 
 /** 员工最后说的那一段话：最后一次用工具以后、分几段说的只看最后一段。前面写过、后来又改口的不算。 */
@@ -183,6 +220,6 @@ export function answerHandedIn(
   return (
     isHandIn(lines.at(-1) ?? "") &&
     lines.some((line) => /^(?:[-*•]\s*)?自查\s*[：:]\s*\S/.test(line)) &&
-    !wantsThing(conversation)
+    wordsWereAll(conversation)
   );
 }

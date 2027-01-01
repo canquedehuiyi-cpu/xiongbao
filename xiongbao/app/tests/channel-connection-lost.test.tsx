@@ -981,6 +981,9 @@ for (const [how, says] of [
     else {
       await new Promise((resolve) => setTimeout(resolve, 3_000));
       expect(page.queryByText(STOPPED_THERE)).toBeNull();
+      expect(page.queryAllByText(/停在等你处理的这一步上/)).toHaveLength(
+        how.includes("登录") ? 1 : 0,
+      );
     }
     expect(runs).toHaveLength(1);
     if (!says) return;

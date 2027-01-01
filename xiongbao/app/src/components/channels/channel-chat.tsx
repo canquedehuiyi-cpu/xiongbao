@@ -613,7 +613,12 @@ function notCarriedOn(error: unknown, status: number): string {
 const LEFT_ON_A_STEP =
   "断线的时候员工停在这一步上，没有接着做。先看看做到哪了，要它接着做就说一句「继续」。";
 
-/** Steps that wait for the person themselves: their cards say so, and the server goes on once they are done. */
+/**
+ * On a step that waits for the person themselves. Where the request had got here, or to the server, the step
+ * has its buttons, and the work goes on once they are done; where the line went first, nothing was asked.
+ */
+const LEFT_TO_PERSON =
+  "断线的时候员工停在等你处理的这一步上。这一步上有按钮的，照着处理就行；没有按钮，就说一句「继续」。";
 const WAITS_FOR_PERSON = new Set([
   "computer_request_help",
   "computer_request_secret",
@@ -1467,12 +1472,7 @@ export function ChannelChat({
       const movedOn = () =>
         turnsBegun.current !== begun || stoppedByPerson.current;
       const step = openStepOf(agentRef.current.messages);
-      if (
-        !step ||
-        movedOn() ||
-        step.calls.some((call) => WAITS_FOR_PERSON.has(call.function.name))
-      )
-        return;
+      if (!step || movedOn()) return;
       // One put to the person has its card, and the server takes it from there.
       const inbox = await queryClient
         .fetchQuery({ ...approvalInboxOptions(), staleTime: 0 })
@@ -2442,12 +2442,17 @@ export function ChannelChat({
     following !== null;
   /** What the server has said so far of the turn that was lost is drawn; before that there is nothing to draw. */
   const followed = following === "taken" || following === "asking";
+  const openStep = leftOn === null ? undefined : openStepOf(agent.messages);
   const left =
-    leftOn !== null &&
-    !working &&
+    !openStep ||
+    openStep.id !== leftOn ||
+    working ||
     // The server has a turn of its own going: once they signed in on another page, say.
-    !channel.work?.some(({ kind }) => kind === "turn") &&
-    openStepOf(agent.messages)?.id === leftOn;
+    channel.work?.some(({ kind }) => kind === "turn")
+      ? undefined
+      : openStep.calls.some((call) => WAITS_FOR_PERSON.has(call.function.name))
+        ? LEFT_TO_PERSON
+        : LEFT_ON_A_STEP;
   const lastMessageId = agent.messages.at(-1)?.id ?? "";
   if (!working && !composerEmpty && typedAfter !== lastMessageId)
     setTypedAfter(lastMessageId);
@@ -2984,7 +2989,7 @@ export function ChannelChat({
              * streaming says so, because the deployment's stall watchdog writes that sentence into the
              * run before closing it; see server/src/channels/stall-guard.ts.
              */
-            stopped={runError ?? (left ? LEFT_ON_A_STEP : undefined)}
+            stopped={runError ?? left}
             /*
              * What the server says this conversation waits on: a Bot its Bot asked, a routine.
              * Hidden while this tab's own turn is going, which already shows itself and would
