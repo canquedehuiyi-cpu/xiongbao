@@ -1,6 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef } from "react";
 import {
   type AcpApprovalCard,
   AcpPermissionCard,
@@ -13,6 +13,7 @@ import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Textarea } from "@/components/ui/textarea";
 import { useBotNames } from "@/lib/agents/bot-names";
+import { useAnswerDraft } from "@/lib/answer-drafts";
 import {
   type ApprovalDecision,
   answerPersonQuestion,
@@ -29,6 +30,37 @@ import { afterChinese } from "./waiting";
 /** Something that waits on the person: tactile governance plate with a clear left signal strip. */
 const ATTENTION_CARD =
   "relative overflow-hidden rounded-[14px] border border-signal/35 border-l-[3px] border-l-signal bg-signal-soft shadow-[inset_0_1px_0_rgb(255_255_255/0.04)] transition-colors";
+
+/** 一个提问下面的回答框和按钮。字在送到以前都留着（`answer-drafts.ts`）。 */
+function AnswerBox({
+  questionId,
+  pending,
+  onAnswer,
+}: {
+  questionId: string;
+  pending: boolean;
+  onAnswer: (response: string) => void;
+}) {
+  const [text, setText] = useAnswerDraft(questionId);
+  return (
+    <>
+      <Textarea
+        aria-label="你的回答"
+        onChange={(event) => setText(event.target.value)}
+        placeholder="你的回答"
+        value={text}
+      />
+      <div>
+        <Button
+          disabled={pending || !text.trim()}
+          onClick={() => onAnswer(text)}
+        >
+          {pending ? "正在发送…" : "发送回答"}
+        </Button>
+      </div>
+    </>
+  );
+}
 
 /**
  * What waits on the person: questions to answer and actions to approve. 待审批（`/approvals`）只剩待办；
@@ -51,7 +83,6 @@ export function ApprovalInbox({
       decideApproval(id, choice),
     onSuccess: refresh,
   });
-  const [answers, setAnswers] = useState<Record<string, string>>({});
   const answer = useMutation({
     mutationFn: ({ id, response }: { id: string; response: string }) =>
       answerPersonQuestion(id, response),
@@ -118,30 +149,13 @@ export function ApprovalInbox({
                   {question.why}
                 </p>
               ) : null}
-              <Textarea
-                aria-label="你的回答"
-                placeholder="你的回答"
-                value={answers[question.id] ?? ""}
-                onChange={(event) =>
-                  setAnswers((prior) => ({
-                    ...prior,
-                    [question.id]: event.target.value,
-                  }))
+              <AnswerBox
+                onAnswer={(response) =>
+                  answer.mutate({ id: question.id, response })
                 }
+                pending={answer.isPending}
+                questionId={question.id}
               />
-              <div>
-                <Button
-                  disabled={answer.isPending || !answers[question.id]?.trim()}
-                  onClick={() =>
-                    answer.mutate({
-                      id: question.id,
-                      response: answers[question.id] ?? "",
-                    })
-                  }
-                >
-                  {answer.isPending ? "正在发送…" : "发送回答"}
-                </Button>
-              </div>
             </article>
           ))}
           {inbox.isLoading ? (

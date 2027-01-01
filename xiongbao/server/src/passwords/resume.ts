@@ -15,10 +15,11 @@ import type { AuditInitiator } from "../audit";
 import { firingOfInitiator } from "../automations/initiator";
 import { exhausted } from "../automations/store";
 import {
+  brokeOffInStep,
   NOT_BEGUN_ASKED_IN_STEP,
   NOT_BEGUN_IN_STEP,
   NOT_COMING_BACK,
-  wentOnNote,
+  STILL_FOLLOWED_IN_STEP,
 } from "../computer/nobody-came";
 import type { Database } from "../db/client";
 import {
@@ -44,9 +45,10 @@ import {
   noteOnParkedStep,
   runCalledOff,
 } from "../pipeline/parked";
-import { rateLimited } from "../provider-error";
+import { lastingRefusal, rateLimited } from "../provider-error";
 import { endAnsweredRun } from "../responsibilities/account-cut";
 import { gotTo } from "../tasks/acted";
+import { askedBeforeWait } from "../tasks/delivery-stream";
 import type { TaskProjector } from "../tasks/projector";
 import {
   currentSignIn,
@@ -69,16 +71,58 @@ import {
 import { signInToolResult } from "./service";
 import type { SignInRequestRecord } from "./types";
 
+/** What to do about work that goes on by itself on a card that is still followed. */
+const STILL_FOLLOWED =
+  "这件活还在跟进，到时间会再叫员工接着做，不用重新交代；不想再做，就在看板上取消它。";
+const ASKED_YOU = "它问了你一句话，还在等你答：答了它就接着做。";
+
+const MAY_BE_DONE = "有的动作可能已经做成，请先看看做到哪了";
+
 /** Said of a turn that was carried on, did something, and then stopped without a word of how it went. */
-export const STOPPED_HALF_WAY =
-  "员工接着往下做了，但没说做成没有就停了。有的动作可能已经做成，请先看看做到哪了，再决定要不要重新交代。";
+export const STOPPED_HALF_WAY = `员工接着往下做了，但没说做成没有就停了。${MAY_BE_DONE}，再决定要不要重新交代。`;
+
+/** The same, where the work is still followed. */
+export const STOPPED_HALF_WAY_FOLLOWED = `员工接着往下做了，但没说做成没有就停了。${MAY_BE_DONE}。${STILL_FOLLOWED}`;
+
+const whyItBroke = (error: unknown): string => {
+  if (rateLimited(error)) return "模型这会儿太忙，限流了";
+  const refused = lastingRefusal(error);
+  return `员工接着做的时候出错停了${refused ? `：${refused}` : ""}`;
+};
 
 /**
  * Said of one that surely had not begun: it only looked, took the work on, or asked its person something
- * (`asked`), and then the model was too busy or the connection dropped.
+ * (`asked`), and then the model was too busy or the connection dropped. `followed`: the card of this work
+ * is still followed.
  */
-export const notBegun = (error: unknown, asked: boolean): string =>
-  `${rateLimited(error) ? "模型这会儿太忙，限流了" : "员工接着做的时候出错停了"}。还没开始做，什么都没有改动。${asked ? "它问了你一句话，还在等你答：答了它就接着做。" : "还要做的话，过一会儿重新交代一次就行。"}`;
+export const notBegun = (
+  error: unknown,
+  asked: boolean,
+  followed = false,
+): string =>
+  `${whyItBroke(error)}。还没开始做，什么都没有改动。${
+    asked
+      ? ASKED_YOU
+      : followed
+        ? STILL_FOLLOWED
+        : lastingRefusal(error)
+          ? "处理好以后，重新交代一次就行。"
+          : "还要做的话，过一会儿重新交代一次就行。"
+  }`;
+
+/** Said of one that did nothing since its person came, and had acted before it stopped for them. */
+export const actedBefore = (
+  error: unknown,
+  asked: boolean,
+  followed = false,
+): string =>
+  `${whyItBroke(error)}。停下来等你以前，它已经动过手，${MAY_BE_DONE}${
+    asked
+      ? `。${ASKED_YOU}`
+      : followed
+        ? `。${STILL_FOLLOWED}`
+        : "，再决定要不要重新交代。"
+  }`;
 
 /**
  * What a turn that waited on a person's answer at the computer does once it comes (期九·三), whichever
@@ -108,6 +152,28 @@ export type WaitAnswer = {
   /** It is not tried again after this: a turn that breaks is told of in the conversation now or never. */
   lastTry?: boolean;
 };
+
+/** A followed card of this conversation goes on by itself: its person is not to hand the work out anew. */
+async function stillFollowed(
+  database: Pick<Database, "select">,
+  { ownerUserId, botId }: WaitAnswer,
+  threadId: string,
+): Promise<boolean> {
+  const [card] = await database
+    .select({ id: tasks.id })
+    .from(tasks)
+    .where(
+      and(
+        eq(tasks.tenantId, ownerUserId),
+        eq(tasks.tracked, true),
+        eq(tasks.threadRef, threadId),
+        eq(tasks.executorAgentId, botId),
+        inArray(tasks.status, ["running", "needs_action"]),
+      ),
+    )
+    .limit(1);
+  return card !== undefined;
+}
 
 export function createWaitResumer(deps: {
   database: Database;
@@ -293,8 +359,13 @@ export function createWaitResumer(deps: {
     // Over and not done, with nobody left to hear of it: said in the conversation.
     let gaveUp: string | undefined;
     /** How far one that gave up had got; nothing for one that was not to go on at all. */
-    let gotAsFarAs: "half way" | "not begun" | undefined;
+    let gotAsFarAs: "half way" | "acted before" | "not begun" | undefined;
     let asked = false;
+    /** It goes on by itself on a card that is still followed: its person is not to have it done anew. */
+    let followed = false;
+    const isFollowed = () =>
+      stillFollowed(deps.database, answer, snapshot.threadId);
+    const followedBefore = await isFollowed();
     try {
       outcome = await inAccount();
     } catch (error) {
@@ -313,15 +384,32 @@ export function createWaitResumer(deps: {
         else if (got === "not begun" || answer.lastTry || (ran && unheard))
           gotAsFarAs = "not begun";
         else if (!unheard) throw error;
+        // Carrying on from the wait repeats nothing of what came before it; handing the work out anew does.
+        if (
+          gotAsFarAs === "not begun" &&
+          (await gotTo(deps.database, askedBeforeWait(snapshot.messages))) ===
+            "unclear"
+        )
+          gotAsFarAs = "acted before";
         asked = tools.some(({ name, result }) =>
           askedPerson(name, result ?? ""),
         );
+        // One it took on only now is closed with a turn that had not begun (`notBegun` in `tasks/delivery.ts`),
+        // and followed after any other.
+        followed =
+          gotAsFarAs === "not begun" ? followedBefore : await isFollowed();
         gaveUp =
-          gotAsFarAs === "half way"
-            ? STOPPED_HALF_WAY
-            : gotAsFarAs === "not begun"
-              ? notBegun(error, asked)
-              : unheard;
+          gotAsFarAs === undefined
+            ? unheard
+            : gotAsFarAs === "half way"
+              ? followed
+                ? STOPPED_HALF_WAY_FOLLOWED
+                : STOPPED_HALF_WAY
+              : (gotAsFarAs === "not begun" ? notBegun : actedBefore)(
+                  error,
+                  asked,
+                  followed,
+                );
         console.error(
           JSON.stringify({
             type: "wait-turn-gave-up",
@@ -387,13 +475,19 @@ export function createWaitResumer(deps: {
         runRef,
         reason: cut
           ? FLOW_WAIT_CUT_REASON
-          : gotAsFarAs === "half way"
-            ? wentOnNote("")
-            : gotAsFarAs === undefined
-              ? NOT_COMING_BACK
+          : gotAsFarAs === undefined
+            ? NOT_COMING_BACK
+            : gotAsFarAs !== "not begun"
+              ? brokeOffInStep({
+                  before: gotAsFarAs === "acted before",
+                  asked,
+                  followed,
+                })
               : asked
                 ? NOT_BEGUN_ASKED_IN_STEP
-                : NOT_BEGUN_IN_STEP,
+                : followed
+                  ? STILL_FOLLOWED_IN_STEP
+                  : NOT_BEGUN_IN_STEP,
       });
     // The group kept its row for a turn that found its conversation in use and was to come again.
     if (neverStarted && cut) await deps.endGroupWait?.(answer.id);

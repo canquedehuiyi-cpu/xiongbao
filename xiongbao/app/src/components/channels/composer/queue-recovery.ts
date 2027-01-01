@@ -48,6 +48,15 @@ export class SendFailureError extends Error {
 
 export const BUSY_UNSENT_REASON =
   "服务器正忙，没有收下这句话，员工没有看到。原文和附件都在。";
+/** 浏览器存满了、或者不让存的那一条，另写一句：它只在这一页里。 */
+export const HERE_ONLY_NOTE =
+  "浏览器存不下它，关掉或刷新这一页就没了，请先复制。";
+const BEGUN = "这一轮员工已经开始了，先看看做到哪了，再决定要不要重新发送。";
+/** 出错收尾、话要还给输入框的那一轮，员工已经开始了：原话再发一次，做过的会再做一遍，所以接着出错的原因说一句。 */
+export function begunBeforeItBroke(reason: string): string {
+  if (/[。！？]$/.test(reason)) return `${reason}${BEGUN}`;
+  return `${reason}${/[.!?]$/.test(reason) ? " " : "。"}${BEGUN}`;
+}
 export const DISCONNECTED_UNSENT_REASON =
   "账号已断开或登录失效，消息未发送，已保留原文和附件。";
 export const DISCONNECTED_UNKNOWN_REASON =
@@ -76,8 +85,10 @@ export function isAccountCutMessage(message: string): boolean {
 export function isUnheard(error: unknown): boolean {
   const status = httpStatusOfError(error);
   if (status !== undefined) return status >= 500 || status === 408;
-  const name = (error as { name?: unknown } | null | undefined)?.name;
+  const { name, cause } = (error ?? {}) as { name?: unknown; cause?: unknown };
   return (
+    // 换成一句人话再抛出来的，原来的错误在 `cause` 里。
+    (cause !== undefined && cause !== error && isUnheard(cause)) ||
     error instanceof TypeError ||
     name === "TypeError" ||
     name === "NetworkError" ||

@@ -395,9 +395,13 @@ function asFound(stored: Stored): UnsentMessage {
 /** 这段对话里没发出去的、说不准的，先发的在前。正排着队、正在发的不在里面。 */
 export function unsentAt(place: UnsentPlace): UnsentMessage[] {
   return keysUnder(prefixOf(place))
-    .flatMap((key) => read(key) ?? [])
-    .filter((stored) => !isHeld(stored))
-    .map(asFound)
+    .flatMap((key) => {
+      const stored = read(key);
+      if (!stored || isHeld(stored)) return [];
+      const { hereOnly: _, ...message } = asFound(stored);
+      // 存没存进浏览器，读的时候看，不信写下的。
+      return memory.has(key) ? { ...message, hereOnly: true } : message;
+    })
     .sort((a, b) => a.at - b.at);
 }
 
@@ -429,6 +433,8 @@ type Taken = {
   taken: string[];
   unclear: boolean;
   gone: string[];
+  /** 已经到了服务器、正在准备或刚开工，还没落库的。升级时旧的进程不答这一项。 */
+  arriving?: string[];
 };
 
 /** 问服务器：这些编号收到没有，这些附件还在不在，现在有没有一轮在跑。只问，不改。 */
@@ -489,8 +495,9 @@ export async function settleUnsent(
       message.attachments.some((file) => attachmentRow(file) !== undefined),
   );
   if (place.pageOnly || asking.length === 0) return NOTHING;
+  const ids = asking.flatMap((message) => message.sentAs);
   const answer = await askTaken(place.channelId, {
-    ids: asking.flatMap((message) => message.sentAs),
+    ids,
     since: Math.min(...asking.map((message) => message.at)),
     files: asking.flatMap((message) =>
       message.attachments.flatMap((file) => attachmentRow(file) ?? []),
@@ -498,6 +505,8 @@ export async function settleUnsent(
   });
   const taken = new Set(answer.taken);
   const gone = new Set(answer.gone);
+  // 不答这一项的，有一轮在跑就当它正在路上：宁可多等一会儿，不能请人再发一遍。
+  const arriving = new Set(answer.arriving ?? (answer.running ? ids : []));
   const settled: Settled = { taken: [], missing: [], running: false };
   for (const message of asking) {
     // 问的这一会儿，本人可能已经删掉它，别的窗口可能已经在重发。
@@ -519,17 +528,19 @@ export async function settleUnsent(
         .map((file) => file.filename ?? "附件"),
     ];
     const { status, reason } = message;
-    // 已经确定没送到的不再改口：在跑的是别的一轮。
+    // 确定没送到的，只有服务器说「在路上」才改口；别的一轮在跑，不算。
     const verdict: Pick<UnsentMessage, "status" | "reason"> =
-      status === "unsent" || message.untraceable
-        ? { status, reason }
-        : answer.running
-          ? status === "unknown"
-            ? { status, reason }
-            : { status: "checking", reason: ASKING_REASON }
-          : answer.unclear
-            ? { status: "unknown", reason: UNCLEAR_REASON }
-            : { status: "unsent", reason: NOT_TAKEN_REASON };
+      message.sentAs.some((id) => arriving.has(id))
+        ? { status: "checking", reason: ASKING_REASON }
+        : status === "unsent" || message.untraceable
+          ? { status, reason }
+          : answer.running
+            ? status === "unknown"
+              ? { status, reason }
+              : { status: "checking", reason: ASKING_REASON }
+            : answer.unclear
+              ? { status: "unknown", reason: UNCLEAR_REASON }
+              : { status: "unsent", reason: NOT_TAKEN_REASON };
     if (verdict.status === "checking") settled.running = true;
     else settled.missing.push(...message.sentAs);
     keepUnsent(place, {

@@ -1,7 +1,12 @@
 import { describe, expect, test } from "bun:test";
 import { type BaseEvent, EventType } from "@ag-ui/client";
 import { Observable } from "rxjs";
-import { providerFailureAsRunError, rateLimited } from "../src/provider-error";
+import { notBegun } from "../src/passwords/resume";
+import {
+  lastingRefusal,
+  providerFailureAsRunError,
+  rateLimited,
+} from "../src/provider-error";
 
 /**
  * A provider's refusal has to arrive as a sentence, not as a disconnected stream (audit N3).
@@ -194,7 +199,53 @@ describe("只是模型太忙，还是别的出错", () => {
 
   test("没经过这一层的原话也认得，别的错不算", () => {
     expect(rateLimited(new Error("429 Too Many Requests"))).toBe(true);
+    expect(rateLimited(new Error("Request failed with status code 429"))).toBe(
+      true,
+    );
     expect(rateLimited(new Error("socket hang up"))).toBe(false);
     expect(rateLimited("429")).toBe(false);
+  });
+
+  test("服务商的原话里碰巧有 429 或 rate limit，认的是状态码，不是那句话", async () => {
+    for (const [status, body] of [
+      [400, '{"error":{"message":"max_tokens must be less than 429"}}'],
+      [403, '{"error":{"message":"rate limit tier too low for this model"}}'],
+    ] as const)
+      expect(rateLimited(await said(status, body))).toBe(false);
+    expect(rateLimited(new Error("第 429 行读不懂"))).toBe(false);
+  });
+
+  test("等也等不好的，说是为什么，不带服务商的原话；过一会儿就好的不算", async () => {
+    const broke = lastingRefusal(
+      await said(402, '{"error":{"message":"Insufficient Balance"}}'),
+    );
+    expect(broke).toContain("余额");
+    expect(broke).not.toContain("Insufficient");
+    expect(
+      lastingRefusal(await said(404, '{"error":{"message":"no such model"}}')),
+    ).toBeTruthy();
+    for (const [status, body] of [
+      [429, '{"error":{"message":"slow down"}}'],
+      [503, '{"error":{"message":"oops"}}'],
+    ] as const)
+      expect(lastingRefusal(await said(status, body))).toBeUndefined();
+    expect(lastingRefusal(new Error("socket hang up"))).toBeUndefined();
+  });
+
+  test("在对话里怎么说：不是限流就不写限流，等不好的不叫他过一会儿再来", async () => {
+    const limited = notBegun(
+      await said(429, '{"error":{"message":"slow down"}}'),
+      false,
+    );
+    expect(limited).toContain("限流");
+    expect(limited).toContain("过一会儿重新交代一次就行");
+    const broke = notBegun(
+      await said(402, '{"error":{"message":"Insufficient Balance"}}'),
+      false,
+    );
+    expect(broke).toContain("余额");
+    expect(broke).toContain("处理好以后");
+    for (const wrong of ["限流", "过一会儿"])
+      expect(broke).not.toContain(wrong);
   });
 });

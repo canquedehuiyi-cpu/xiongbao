@@ -27,9 +27,11 @@ import { HumanHasControlError } from "../src/computer/client";
 import { personSeat } from "../src/computer/computer-key";
 import { createHeadlessComputerTools } from "../src/computer/headless-tools";
 import {
+  brokeOffInStep,
   NOT_BEGUN_ASKED_IN_STEP,
   NOT_BEGUN_IN_STEP,
   NOT_COMING_BACK,
+  STILL_FOLLOWED_IN_STEP,
   wentOnNote,
 } from "../src/computer/nobody-came";
 import {
@@ -56,10 +58,12 @@ import {
   workItems,
 } from "../src/db/schema";
 import {
+  actedBefore,
   createSignInResumer,
   createWaitResumer,
   notBegun,
   STOPPED_HALF_WAY,
+  STOPPED_HALF_WAY_FOLLOWED,
 } from "../src/passwords/resume";
 import { createSignInService } from "../src/passwords/service";
 import { createPasswordStore } from "../src/passwords/store";
@@ -135,6 +139,7 @@ const SAYS = {
   说出答案: "查到了：公开网页上写着，明天北京晴，最高 8 度，最低零下 3 度。",
   问一句: "用哪一版报价？",
   不说话: "",
+  说到一半: "查到了：公开网页上写着，明天北京晴，最高 8 度，最低",
 };
 type Says = keyof typeof SAYS;
 type Calls =
@@ -224,7 +229,15 @@ class Scripted extends AbstractAgent {
                 : []),
               ...(move === "不说话" ? [] : says(SAYS[move as Says])),
             ]),
-      { type: EventType.RUN_FINISHED, threadId, runId },
+      {
+        type: EventType.RUN_FINISHED,
+        threadId,
+        runId,
+        // 到了长度上限，收尾的事件里就带着这一句。
+        ...(move === "说到一半"
+          ? { metadata: { finishReason: "length" } }
+          : {}),
+      },
     ] as BaseEvent[];
     const { pause } = script;
     if (!pause) return from(events);
@@ -943,6 +956,11 @@ describe("他来了，员工接着做到一半停了", () => {
       await s.answers("completed")();
       await Bun.sleep(100);
       expect([s.did[what], s.script.played]).toEqual([1, 3]);
+      expect(s.told).toEqual([
+        what === "发邮件"
+          ? STOPPED_HALF_WAY
+          : notBegun(new Error(LIMITED), true),
+      ]);
       expect(await s.look()).toEqual(FAILED);
     },
     30_000,
@@ -1017,7 +1035,7 @@ describe("他来了，员工还没动手，模型就限流了", () => {
     ]);
   }, 30_000);
 
-  test("接下活、又发了邮件才限流：可能动过手了，请他先核对，那张卡照旧跟着", async () => {
+  test("接下活、又发了邮件才限流：可能动过手了，请他先核对；那张卡照旧跟着，不叫他重新交代", async () => {
     const s = await start("自动任务", [
       "请他来",
       "接下活",
@@ -1026,7 +1044,7 @@ describe("他来了，员工还没动手，模型就限流了", () => {
     ]);
     await s.carriesOn(s.answers("completed"));
     await Bun.sleep(100);
-    expect(s.told).toEqual([STOPPED_HALF_WAY]);
+    expect(s.told).toEqual([STOPPED_HALF_WAY_FOLLOWED]);
     expect(await s.takenOn()).toMatchObject([{ 还在跟: true }]);
   }, 30_000);
 
@@ -1061,6 +1079,90 @@ describe("他来了，员工还没动手，模型就限流了", () => {
   }, 30_000);
 });
 
+describe("请他来以前已经动过手，他来了以后一动手模型就限流", () => {
+  const limited = new Error(LIMITED);
+  const before = { before: true, asked: false, followed: false };
+
+  test("发过邮件，一直限流：写以前动过手、请他先看看，不说什么都没有改动", async () => {
+    const s = await start("自动任务", [
+      "发邮件",
+      "请他来",
+      ...Array.from({ length: MAX_RESUME_ATTEMPTS }, () => "模型断了" as const),
+    ]);
+    for (let tried = 1; tried <= MAX_RESUME_ATTEMPTS; tried += 1) {
+      await s.answers("completed")();
+      await Bun.sleep(50);
+    }
+    expect(s.did.发邮件).toBe(1);
+    expect(s.told).toEqual([actedBefore(limited, false)]);
+    expect(s.told[0]).not.toContain("什么都没有改动");
+    expect(s.told[0]).toContain("限流");
+    expect(await s.look()).toEqual(FAILED);
+  }, 30_000);
+
+  test.each([
+    ["又问了他一句", ["发邮件", "请他来", "问本人", "模型断了"], true],
+    ["请他登录，头一次就限流", ["发邮件", "请他登录", "模型断了"], false],
+  ] as [string, Move[], boolean][])(
+    "群组流程，发过邮件，%s：那一步上写以前动过手",
+    async (_, moves, asked) => {
+      const s = await start("群组流程", moves);
+      s.script.unheard = "这一轮没有做完";
+      await s.carriesOn(
+        moves[1] === "请他登录" ? s.signsIn : s.answers("completed"),
+      );
+      await Bun.sleep(100);
+      const { 写着 } = await s.look();
+      expect(写着).toBe(brokeOffInStep({ ...before, asked }));
+      expect(写着).toContain("已经动过手");
+      expect(写着).not.toContain("什么都没有改动");
+    },
+    30_000,
+  );
+
+  test("以前批准过的动作已经替他做了：那一步上也写动过手", async () => {
+    const s = await start("群组流程", ["请他登录", "模型断了"], true);
+    await s.carriesOn(s.approve);
+    s.script.unheard = "这一轮没有做完";
+    await s.carriesOn(s.signsIn);
+    await Bun.sleep(100);
+    expect(await s.look()).toMatchObject({
+      流程: "awaiting_action",
+      写着: brokeOffInStep(before),
+    });
+  }, 30_000);
+});
+
+describe("活早就接下了、卡还在跟，他来了以后员工还没动手就限流", () => {
+  test("自动任务：说它到时间会自己接着做，不叫他重新交代，那张卡照旧跟着", async () => {
+    const s = await start("自动任务", [
+      "接下活",
+      "请他来",
+      ...Array.from({ length: MAX_RESUME_ATTEMPTS }, () => "模型断了" as const),
+    ]);
+    for (let tried = 1; tried <= MAX_RESUME_ATTEMPTS; tried += 1) {
+      await s.answers("completed")();
+      await Bun.sleep(50);
+    }
+    expect(s.told).toEqual([notBegun(new Error(LIMITED), false, true)]);
+    expect(s.told[0]).toContain("不用重新交代");
+    expect(await s.takenOn()).toMatchObject([{ 还在跟: true }]);
+  }, 30_000);
+
+  test("群组流程：那一步上写先不要重新开，免得做两遍", async () => {
+    const s = await start("群组流程", ["接下活", "请他登录", "模型断了"]);
+    s.script.unheard = "这一轮没有做完";
+    await s.carriesOn(s.signsIn);
+    await Bun.sleep(100);
+    expect(await s.look()).toMatchObject({
+      流程: "awaiting_action",
+      写着: STILL_FOLLOWED_IN_STEP,
+    });
+    expect(STILL_FOLLOWED_IN_STEP).toContain("先不要重新开");
+    expect(await s.takenOn()).toMatchObject([{ 还在跟: true }]);
+  }, 30_000);
+});
+
 describe("本人没来，员工用一段话作答", () => {
   const ASK = "登录后台，查一下明天北京的天气";
   const ANSWERED = { ...DONE, 交了: false };
@@ -1079,6 +1181,12 @@ describe("本人没来，员工用一段话作答", () => {
       "还要动手，只说了话：没做完",
       `${ASK}，发给客户`,
       ["看一眼", "说出答案"],
+      FAILED,
+    ],
+    [
+      "要的是答复，话说到一半被截断：没做完",
+      ASK,
+      ["看一眼", "说到一半"],
       FAILED,
     ],
     [

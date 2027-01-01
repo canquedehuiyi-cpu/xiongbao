@@ -43,6 +43,7 @@ import { ComposerModel } from "@/components/channels/composer/model-picker";
 import { NextStepChips } from "@/components/channels/composer/next-step-chips";
 import {
   BUSY_UNSENT_REASON,
+  begunBeforeItBroke,
   DISCONNECTED_UNKNOWN_REASON,
   DISCONNECTED_UNSENT_REASON,
   httpStatusOfError,
@@ -1644,7 +1645,25 @@ export function ChannelChat({
     if (!onScreen.current && !stoppedByPerson.current)
       turnFailure.current ??= missed;
 
-    if (turnFailure.current !== null) throw turnFailure.current;
+    const broke = turnFailure.current as SendFailureError | null;
+    if (broke !== null) {
+      /*
+       * The words of a turn the server ended with an error go back to where they were sent from, as if
+       * they had never left. When the Bot had begun on them, sending them again does the same work
+       * twice, so it is said, here and to whoever sent them.
+       */
+      const begun =
+        broke.ended &&
+        !broke.accountCut &&
+        target.messages.some(
+          (message) =>
+            message.role === "assistant" && !existingMessageIds.has(message.id),
+        );
+      if (!begun) throw broke;
+      const reason = begunBeforeItBroke(broke.message);
+      setRunError((shown) => (shown === broke.message ? reason : shown));
+      throw new SendFailureError(reason, broke);
+    }
     return target.messages
       .filter(
         (message) =>
@@ -2011,7 +2030,8 @@ export function ChannelChat({
   sayRef.current = say;
   /**
    * `say`, for words that came from somewhere other than the composer: kept until they are known to have
-   * arrived, as the composer's are, and listed as not sent when they did not.
+   * arrived, as the composer's are, and listed as not sent when they did not. What `say` came to is
+   * handed back: the reply, or why there is none, for a caller that has to tell somebody.
    */
   const sayKept = useCallback(
     async (
@@ -2020,13 +2040,20 @@ export function ChannelChat({
       kept?: UnsentMessage,
       /** Refused, it throws and the words go back to what sent them, which offers them again itself. */
       { back = false }: { back?: boolean } = {},
-    ) => {
-      const send = (sending?: Sending) =>
-        sayRef.current(
-          text,
-          attachments,
-          sending && userMessage(sending.id, text, attachments),
-        );
+    ): Promise<{ reply: string; failed?: unknown }> => {
+      const came: { reply: string; failed?: unknown } = { reply: "" };
+      const send = async (sending?: Sending) => {
+        try {
+          came.reply = await sayRef.current(
+            text,
+            attachments,
+            sending && userMessage(sending.id, text, attachments),
+          );
+        } catch (error) {
+          came.failed = error;
+          throw error;
+        }
+      };
       if (place === null) await send();
       else {
         const message = kept ?? newUnsent({ text, attachments });
@@ -2037,6 +2064,7 @@ export function ChannelChat({
           tell: onSettled,
         });
       }
+      return came;
     },
     [onSettled, place],
   );
@@ -2057,7 +2085,8 @@ export function ChannelChat({
       const started = stopEpoch.current;
       const answer = await askChannelAgent(request, signal, {
         busy: () => turnsRef.current > 0 || agentRef.current.isRunning,
-        send: (text) => sayRef.current(text),
+        // Kept as typed words are: a connection that drops takes nothing the person asked for with it.
+        send: (text) => sayKept(text, [], undefined, { back: true }),
       });
       if (started !== stopEpoch.current)
         throw new Error("The user stopped this task before it completed.");
@@ -2654,10 +2683,16 @@ export function ChannelChat({
              * this is the one place the narrower fact is the honest one to draw a button from.
              */
             /*
+             * And a turn this screen lost sight of (`following`): Stop goes to the server by the
+             * conversation there, so it reaches that turn with no run of its own here. Without it, a
+             * person whose connection dropped could only queue "stop" behind the work they wanted stopped.
+             *
              * Not while the server carries the conversation on after an approval: this tab has no
              * run of its own for Stop to reach then, and a Stop that does nothing is worse than none.
              */
-            stoppable={agent.isRunning || runsInFlight > 0}
+            stoppable={
+              agent.isRunning || runsInFlight > 0 || following !== null
+            }
             /*
              * At the END OF THE TRANSCRIPT rather than above the composer, which is where this used to
              * be. A turn that ends without an answer leaves a gap exactly where the reply was going to

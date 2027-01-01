@@ -8,6 +8,7 @@ const defaultAnswer: Taken = {
   running: false,
   unclear: false,
   taken: [],
+  arriving: [],
   gone: [],
 };
 

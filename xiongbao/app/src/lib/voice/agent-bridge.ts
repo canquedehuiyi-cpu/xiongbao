@@ -37,7 +37,8 @@ export async function askChannelAgent(
   signal: AbortSignal,
   channel: {
     busy(): boolean;
-    send(request: string): Promise<string>;
+    /** `failed`: nobody heard what became of it, and the chat keeps it and is asking. A refusal throws. */
+    send(request: string): Promise<{ reply: string; failed?: unknown }>;
   },
 ): Promise<string> {
   signal.throwIfAborted();
@@ -45,10 +46,15 @@ export async function askChannelAgent(
     throw new Error(
       "The agent is still working. Wait for its result or use the stop button in chat before asking it to do something else.",
     );
-  const answer = await channel.send(request);
+  const { reply, failed } = await channel.send(request);
   signal.throwIfAborted();
+  // The one on the call asks again when it is only told of an error, and the work would be done twice.
+  if (failed !== undefined)
+    throw new Error(
+      "It is not known yet whether the agent received this. The chat is checking and lists it there. Ask the caller to look at the chat, and do not send it again yourself.",
+    );
   return (
-    answer ||
+    reply ||
     "The agent finished without a text response. Ask the caller to check the chat for any visual output."
   );
 }

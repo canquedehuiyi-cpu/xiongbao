@@ -5,7 +5,8 @@
 import { afterAll, beforeAll, expect, test } from "bun:test";
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
-import { type BaseEvent, EventType } from "@ag-ui/client";
+import { type BaseEvent, EventType, type Message } from "@ag-ui/client";
+import { PUT_TO } from "@xiongbao/shared/handoff-markers";
 import { Glob } from "bun";
 import { eq } from "drizzle-orm";
 import { DEFERRED_TOOLS, TOOL_BRIEFS } from "../src/agents/prompt-slim";
@@ -20,7 +21,7 @@ import {
   gotTo,
   mayHaveActed,
 } from "../src/tasks/acted";
-import { toolsAsked } from "../src/tasks/delivery-stream";
+import { askedBeforeWait, toolsAsked } from "../src/tasks/delivery-stream";
 import { asPlatform, runAsTenant } from "../src/tenant/context";
 import { TEST_POOL, testDatabaseUrl } from "./support/database";
 
@@ -191,6 +192,49 @@ test.each([
     ).toBe(then);
   },
 );
+
+/** 请本人来以前的对话：`人`是一句交代或回答，别的是员工叫过的工具，冒号后面是它的答复。 */
+const talked = (...turns: string[]): Message[] =>
+  turns.flatMap((turn, at): Message[] => {
+    if (turn === "人")
+      return [{ id: `${at}`, role: "user", content: "说的话" }];
+    const [name = "", content = "ok"] = turn.split(":");
+    return [
+      {
+        id: `${at}`,
+        role: "assistant",
+        content: "",
+        toolCalls: [
+          {
+            id: `call-${at}`,
+            type: "function",
+            function: { name, arguments: "{}" },
+          },
+        ],
+      },
+      { id: `${at}-r`, role: "tool", toolCallId: `call-${at}`, content },
+    ];
+  });
+
+test.each([
+  ["只看过", ["人", "computer_snapshot"], false],
+  ["发过邮件", ["人", "mail_send", "computer_snapshot"], true],
+  ["上一件活发过，这一件没有", ["人", "mail_send", "人", "look"], false],
+  [
+    "发过以后问了他一句，他答了：还是同一件活",
+    ["人", "mail_send", `ask_person:${PUT_TO}本人`, "人", "look"],
+    true,
+  ],
+  [
+    "再往前那一件发过，问答只连着这一件",
+    ["人", "mail_send", "人", `ask_person:${PUT_TO}本人`, "人", "look"],
+    false,
+  ],
+])("请本人来以前动过手没有：%s", (_name, turns, sent) => {
+  expect(
+    askedBeforeWait(talked(...turns)).some(({ name }) => name === "mail_send"),
+  ).toBe(sent);
+});
 
 test("查不到工具会不会改东西的，按可能动过手算", async () => {
   const broken = {

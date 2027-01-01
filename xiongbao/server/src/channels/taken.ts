@@ -34,6 +34,11 @@ export type Taken = {
    * moments): whether it was this message's cannot be told.
    */
   unclear: boolean;
+  /**
+   * Of the ids asked about, those that are here with a turn being got ready, or just begun: not on record
+   * yet, and not to be sent again.
+   */
+  arriving: string[];
   /** Of the files asked about, those that are not there any more. */
   gone: string[];
 };
@@ -60,7 +65,7 @@ export type ThreadTook = (
   threadId: string,
   ids: readonly string[],
   since: number,
-) => Promise<Pick<Taken, "running" | "taken" | "unclear">>;
+) => Promise<Pick<Taken, "running" | "taken" | "unclear" | "arriving">>;
 
 export function createTakenCheck(deps: {
   database: Database;
@@ -167,6 +172,7 @@ export function createTakenCheck(deps: {
       running: turn.running,
       unclear: turn.unclear,
       taken: [...taken],
+      arriving: turn.arriving.filter((id) => !taken.has(id)),
       gone: files.filter((id) => !there.has(id)),
     };
   };

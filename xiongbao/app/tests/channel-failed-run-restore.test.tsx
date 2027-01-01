@@ -10,6 +10,7 @@ import { type InfiniteData, QueryClientProvider } from "@tanstack/react-query";
 import { cleanup, render, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { ChannelChat } from "@/components/channels/channel-chat";
+import { begunBeforeItBroke } from "@/components/channels/composer/queue-recovery";
 import {
   type AgentChannel,
   type ChannelPage,
@@ -431,7 +432,10 @@ test("a turn that fails in a run after its browser steps says so, as one that fa
   const live = open();
   await send(live, "Sign me up on the garden form");
   const shown = await live.findByTestId("transcript-stopped");
-  expect(shown.textContent).toBe(OUT_OF_TIME);
+  // And the words are back in the box by then, so it says the work had begun.
+  await waitFor(() =>
+    expect(shown.textContent).toBe(begunBeforeItBroke(OUT_OF_TIME)),
+  );
   expect(stepsRun).toBe(2);
   await waitFor(() =>
     expect(live.queryByRole("button", { name: "停止员工" })).toBeNull(),

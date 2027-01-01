@@ -136,6 +136,7 @@ import {
 } from "./chat-messages";
 import { personImOriginLabel, splitChatOrigin } from "./chat-origin";
 import type { QueuedMessage } from "./composer";
+import { HERE_ONLY_NOTE } from "./composer/queue-recovery";
 import { useIntroScrolledAway } from "./conversation-intro";
 import { FollowScroll, RESUME_PX, useFollowIntent } from "./follow-intent";
 import { LateRenderersContext, LateRenderersWatch } from "./late-renderers";
@@ -696,6 +697,7 @@ export function Queued({
   status,
   reason,
   lostFiles = [],
+  hereOnly = false,
   onRemove,
   onRetry,
   retryDisabled = false,
@@ -706,6 +708,8 @@ export function Queued({
   reason?: string;
   /** Files it had that are not on the server any more, by name. */
   lostFiles?: readonly string[] | undefined;
+  /** Not stored by the browser, so closing the page loses it. */
+  hereOnly?: boolean | undefined;
   onRemove?: (() => void) | undefined;
   onRetry?: (() => void) | undefined;
   retryDisabled?: boolean;
@@ -749,6 +753,11 @@ export function Queued({
           ) : (
             <span role="status">排队中</span>
           )}
+          {hereOnly && (isUnknown || isUnsent || status === "checking") ? (
+            <span className="ml-2 text-destructive" role="alert">
+              {HERE_ONLY_NOTE}
+            </span>
+          ) : null}
           {lostFiles.length > 0 ? (
             <span className="ml-2 text-destructive" role="alert">
               附件过期了，重新发送时不会带上：{lostFiles.join("、")}
@@ -2850,6 +2859,7 @@ export function ChatTranscript({
               onRetry={
                 onRetryQueued ? () => onRetryQueued(message.id) : undefined
               }
+              hereOnly={message.hereOnly}
               lostFiles={message.lostFiles}
               reason={message.reason}
               retryDisabled={retryDisabled}
@@ -3089,6 +3099,7 @@ export function ChatTranscript({
                               ? () => onRetryQueued(message.id)
                               : undefined
                           }
+                          hereOnly={message.hereOnly}
                           lostFiles={message.lostFiles}
                           reason={message.reason}
                           retryDisabled={retryDisabled}

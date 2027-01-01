@@ -59,6 +59,15 @@ export function lastWordsOf(events: readonly BaseEvent[]): string {
   return said.trim();
 }
 
+/** 模型到了长度上限，话被截断了（`RUN_FINISHED` 带的 `finishReason`）。 */
+export const cutShort = (events: readonly BaseEvent[]): boolean =>
+  events.some(
+    (event) =>
+      event.type === EventType.RUN_FINISHED &&
+      (event as { metadata?: { finishReason?: unknown } }).metadata
+        ?.finishReason === "length",
+  );
+
 /** 问、查、看、算、比、讲。 */
 const WANTS_WORDS =
   /[?？]|什么|多少|哪|谁|[几](?:个|点|号|天|次|家|位|月)|怎么|为啥|是不是|是否|有没有|查|看|找|搜|了解|告诉我|跟我说|说说|说一下|讲|介绍|解释|总结|概括|归纳|汇总|统计|分析|比较|对比|算|估|翻译|列出|列一下|推荐|建议|评价|核对|调研|\b(?:what|which|who|when|where|how|why|check|look|find|search|tell me|summari[sz]e|compare|translate)\b/i;
@@ -75,7 +84,7 @@ const WANTS_MORE = new RegExp(
     "寄|递交|上交|交给|交付|转(?:给|告|达|账|成|换|为|发)|传(?:给|到)|导出|导入|回(?:复|信|电|他|她|邮件|消息)",
     "通知(?!里|中|的|说)|提醒|联系(?!方式|人|电话)|催|邀请|告诉(?!我)|约(?:个|一|他|她|时间)",
     "写(?!了什么|的是什么|着)|改(?!了什么|了哪)|删|保存|存(?:成|到|进|为|好)|记(?:到|进|下|一笔|账)|记录(?:下|到|进|一下)|录(?:入|制|屏|下)|填|新?建(?!议|筑|设)|做(?!什么|法)|制作|生成|画(?:一|个|张|出|成)|拍(?:照|一|张|下)|剪辑|打印|排版|整理|合并|拆分|替换|添加|加(?:到|入|上|进|购)|移(?:到|动|走)|清(?:理|空|除)|归档|设(?:为|成|定)|调(?:整|高|低|价)|修(?:复|改|好)|启动|重启|关(?:掉|闭|机)",
-    "买|下单|下(?:一?个?)订单|订(?!单|阅)|付(?:给|掉|清)|缴|退(?:订|掉)|签(?:收|字|署|名)|领(?:取|券)|抢|开(?:票|发票|户|具)|安排(?:一下|个|好|人)|办(?:理|好|完|一)|完成|搞定|跟进|盯|监控",
+    "买|下单|(?<![一查看找])下(?:一?个?)订单|订(?!单|阅)|付(?:给|掉|清)|缴|退(?:订|掉)|签(?:收|字|署|名)|领(?:取|券)|抢|开(?:票|发票|户|具)|安排(?:一下|个|好|人)|办(?:理|好|完|一)|完成|搞定|跟进|盯|监控",
     "(?:成|给我|要|出|(?<![这那])[份张篇个版])[^，。；\\n]{0,12}(?:文件|文档|表格|报告|附件|图片|图表|截图|视频|音频|海报|幻灯片|方案|脚本|excel|word|ppt|pdf|csv)",
     "\\b(?:send|e-?mail|reply|post|submit|buy|order|book|pay|write|create|make|update|edit|delete|upload|download|fill|install|run|schedule|cancel|sign up|register)\\b",
   ].join("|"),
@@ -98,9 +107,65 @@ const PERSON_DID_NOT =
 const OFFER =
   /^(?:如果|如|若|要是|需要|要不要|想|还需要|还想|有需要|有别的|随时)[^\n]*(?:告诉我|跟我说|说一声|叫我|找我|随时|我(?:可以|再|来)|吗|即可|就行)[^\n]*$/;
 
+/** 说的是在哪儿看，自己不是一件事。「到了」「打开自动续费」不是。 */
+const ONLY_WHERE =
+  /^(?:请|麻烦|帮我|先|再|你|您)*(?:登录|登陆|打开|进入?|到(?!了|账|货|期)|去)[^，。点按选]{0,10}(?:后台|网站|网页|官网|页面|系统|平台|公众号|邮箱|淘宝|京东)(?:里|上)?$|^(?:please )?(?:log|sign) ?in(?:to)?(?: to)?[\w .'-]{0,30}$/i;
+
+/** 客气话，和「有的话」这样自己不说事的半句。 */
+const SAYS_NOTHING =
+  /^(?:谢谢|多谢|辛苦了?|麻烦了|拜托了?|好吗|可以吗|行吗|thanks?(?: you)?|please)$|^(?:请|麻烦|帮我|你|您)+$/i;
+
+/** 每一小句都得是要一句话。有一句认不出来的，可能就是要动手：认不出的动作列不完，宁可漏。 */
+function everyPartWantsWords(ask: string): boolean {
+  // 流程里后面跟着的整件事只是交代来由，照旧只看有没有要动手的词。
+  const parts = (ask.split("\n\n")[0] as string)
+    .split(/[，,。；;！!\n]|然后|接着|并且|\b(?:and then|and|then)\b/i)
+    .map((part) => part.trim())
+    .filter((part) => part && !SAYS_NOTHING.test(part));
+  return parts.every((part) => WANTS_WORDS.test(part) || ONLY_WHERE.test(part));
+}
+
+const ASKS =
+  "查|看|找|搜|算|数|读|说|讲|念|列|比|估|总结|对比|比较|分析|统计|翻译|解释|介绍|核对|核实|检查|了解|概括|归纳|汇总|推荐|评价|评估|调研|搜索|告诉我";
+
+/**
+ * 一小句里夹着要动手的意思：不靠列动词，看句子怎么搭。「把……怎么样」「不够就……」「并……」「都……了」「给他……」「……一下」
+ * 「打个……」「……掉」，后面跟着的又不是问和查。
+ */
+const DOES_SOMETHING = new RegExp(
+  [
+    "(?:把|将(?!要|会|来|在|近))(?![^，。；\\n]*(?:翻译|总结|概括|归纳|汇总|统计|列|解释|对比|比较|分析|介绍|讲|说|念|算))(?![^，。；\\n]{0,6}告诉我)",
+    `就(?!是|行|可以|好|有|在|会|能|要|这|那|想|${ASKS})`,
+    `(?<![合一])并(?!且|不|没|非|购|发症|列|入|${ASKS})`,
+    `都(?!有|是|在|说|讲|能|会|要|去|来|用|卖|包|写|买|做了|谁|哪|什么|多少|怎么|没|不|市|${ASKS})`,
+    "给(?!我|出|了|的|过)",
+    `(?<!${ASKS}|想问|请问|[有断停慢卡过等想])一下(?!子)`,
+    "(?:打|做|弄|搞|点|留|拉|开|贴|画|补|换|加)个",
+    "掉(?!了?(?:多少|什么|几|线|电|价|的|没))",
+    "(?:换|改|调|变|设|升|降|弄|做|搞|转|拼|合|缩|剪|标|统计|整理|归)成",
+    "截(?:个|张)?(?:图|屏)|[张幅][^，。；\\n]{0,8}图|给我[^，。；\\n]{0,6}[图表]|点(?:击|开|选|赞)|按下|勾选|切换|重置|作废|禁用|停机|拉黑|屏蔽|收藏|接单|结账|询价|问价|砍价|充\\s*\\d|转\\s*\\d|拖(?:到|进|动)|腾出|空出|加上(?:他|她|管|好友)|挪",
+    "\\b(?:check ?out|put|call|click|share|remove|merge|mark|switch|give me an?|move|reserve|restart|close|message|turn (?:on|off)|refund|renew|reset|add|disable|enable|block|approve|reject|fix|print|set|change|start|stop|forward|invite|notify|ask)\\b",
+  ].join("|"),
+  "i",
+);
+
+/** 停在半句上：冒号、逗号、顿号，或者没有收尾的标点又停在数字、列表号、刚起头的一两个字上。 */
+const BROKEN_OFF =
+  /(?:[:：，,、]|\d[.、]?|[（(「『"“]|\d[^，。、]*[，、][\u4e00-\u9fff]{1,2})$/;
+
+/** 说的是登录、验证这一关，不是要的那个答案。 */
+const ABOUT_THE_DOOR =
+  /验证码|登录页|锁定|只有登录|(?:账号|密码)[^，。\n]{0,4}缺|没(?:有)?(?:点|办|续|登)|(?:登录|登陆|任务|这件活|这次)[^，。\n]{0,8}(?:取消|结束|到此)|(?:结束|取消)了|已取消|[:：]\s*(?:登录|登陆)|\b(?:40[134]|50[0-4])\b(?! ?(?:[单元个件条人份笔块家次天吨米万]|公里|%))|应该(?:是|已经)|大概率|估计|照平时|\b(?:log ?in|sign[- ]?in|cancel+ed|skipped|did not|didn't|no results?|forbidden|not found)\b/i;
+
+/** 什么都没查到。问的就是有没有、有多少，这才是答案。 */
+const FOUND_NOTHING = /(?:查|找|搜)到 ?(?:了 ?)?(?:0|零) ?[条个份笔封家项]/;
+const ASKS_WHETHER = /有没有|有无|是否|多少|几[个条份笔封家项]/;
+
 /** 员工这样说，是不是把 `ask` 要的答复完整说了出来。看不准的都答不是。 */
 export function answersInFull(ask: string, said: string): boolean {
   if (!WANTS_WORDS.test(ask) || WANTS_MORE.test(ask)) return false;
+  if (!everyPartWantsWords(ask)) return false;
+  if (DOES_SOMETHING.test(ask.split("\n\n")[0] as string)) return false;
   const lines = said
     .trim()
     .replace(PERSON_DID_NOT, "")
@@ -108,6 +173,13 @@ export function answersInFull(ask: string, said: string): boolean {
     .map((line) => line.trim())
     .filter(Boolean);
   while (lines.length > 1 && OFFER.test(lines.at(-1) as string)) lines.pop();
-  const words = lines.join("\n");
-  return SAYS_SOMETHING.test(words) && !FALLS_SHORT.test(words);
+  // 网址不是答案。
+  const words = lines.join("\n").replace(/https?:\/\/[^\s，。）)]+/g, "");
+  return (
+    SAYS_SOMETHING.test(words) &&
+    !FALLS_SHORT.test(words) &&
+    !BROKEN_OFF.test(words) &&
+    !ABOUT_THE_DOOR.test(words) &&
+    (!FOUND_NOTHING.test(words) || ASKS_WHETHER.test(ask))
+  );
 }

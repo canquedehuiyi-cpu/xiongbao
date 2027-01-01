@@ -261,7 +261,10 @@ import {
   stoppingCompactionOnAbort,
 } from "./threads/compaction";
 import type { RecordContextBreakdown } from "./threads/context-usage";
-import type { PostgresAgentRunner } from "./threads/postgres-runner";
+import {
+  noteOnTheirWay,
+  type PostgresAgentRunner,
+} from "./threads/postgres-runner";
 import { withoutServerOnlyEvents } from "./threads/run-side-events";
 import { runsElsewhere } from "./threads/stopped-runs";
 import { keepStreamAlive } from "./threads/stream-keep-alive";
@@ -4317,6 +4320,34 @@ export function createRequestAgents(
   };
 }
 
+/** Notes the messages a run's request brings as on their way (`noteOnTheirWay`); answers how to take it back. */
+async function arrivedWith(
+  request: Request,
+  tenant: string,
+): Promise<() => void> {
+  const path = new URL(request.url).pathname.split("/").filter(Boolean);
+  if (request.method !== "POST" || path.at(-1) !== "run") return () => {};
+  const body: unknown = await request
+    .clone()
+    .json()
+    .catch(() => null);
+  if (
+    !isPlainObject(body) ||
+    typeof body.threadId !== "string" ||
+    !Array.isArray(body.messages)
+  )
+    return () => {};
+  return noteOnTheirWay(
+    tenant,
+    body.threadId,
+    body.messages.flatMap((message: unknown) =>
+      isPlainObject(message) && typeof message.id === "string"
+        ? [message.id]
+        : [],
+    ),
+  );
+}
+
 /**
  * Whether a runtime request runs a turn in a chat app group thread's own conversation, by the thread
  * its body names. A body that is not a run's, or names no thread, is not; a check that fails is not
@@ -4721,6 +4752,12 @@ export function mountCopilotRuntime(
      * makes a turn "a person's chat" for whoever watches turns end (automatic memory), instead of
      * guessing from what the turn did or did not file.
      */
+    // What the person sent is on its way from here on, before the thread is loaded or an agent is ready.
+    const arrived = await arrivedWith(request, actor.id);
+    // The page went, and the server heard: a turn the runner has not taken by now never starts, and one it
+    // has taken has a note of its own.
+    if (request.signal.aborted) arrived();
+    else request.signal.addEventListener("abort", arrived, { once: true });
     return runAsRuntimeActor(actor, () =>
       asPersonChat(async () => {
         if (!describesItself) await runner.hydrate();
@@ -4740,6 +4777,18 @@ export function mountCopilotRuntime(
             )
           : answer;
       }),
+    ).then(
+      (answer) => {
+        // The runtime answers before it asks the runner, which keeps a note of its own from there.
+        if (answer.headers.get("content-type")?.includes("text/event-stream"))
+          return endOnSignOut(answer, () => arrived);
+        arrived();
+        return answer;
+      },
+      (error) => {
+        arrived();
+        throw error;
+      },
     );
   });
 

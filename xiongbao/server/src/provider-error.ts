@@ -150,17 +150,53 @@ export function providerFailureAsRunError(
   );
 }
 
+/** The status {@link runError} writes into its sentence, read back below. */
+const STATUS_IN_SENTENCE = /（HTTP (\d{3})）/;
+
+/**
+ * What {@link runError} said of a refusal: the status, and the sentence without the provider's own words,
+ * which may well name another status or a rate limit. Undefined for any other failure.
+ */
+function refusalSaid(
+  error: unknown,
+): { status: number; sentence: string; passes: boolean } | undefined {
+  if (!(error instanceof Error) || !error.message.startsWith("模型供应商"))
+    return undefined;
+  const found = STATUS_IN_SENTENCE.exec(error.message);
+  if (!found) return undefined;
+  const status = Number(found[1]);
+  const sentence = error.message.slice(0, found.index);
+  return {
+    status,
+    sentence,
+    passes:
+      sentence !== BILLING_REFUSAL &&
+      (status === 408 || status === 429 || (status >= 500 && status < 600)),
+  };
+}
+
 /**
  * Whether the model was only too busy to take the turn: what a provider answers with a 429, unless that is
  * its way of saying the account is out of credit.
  */
-export const rateLimited = (error: unknown): boolean =>
-  error instanceof Error &&
-  !error.message.startsWith(BILLING_REFUSAL) &&
-  /（HTTP 429）|\b429\b|rate.?limit|too many requests/i.test(error.message);
+export function rateLimited(error: unknown): boolean {
+  const said = refusalSaid(error);
+  if (said) return said.status === 429 && said.passes;
+  const failure = findFailure(error);
+  if (failure) return failure.status === 429 && !BILLING.test(failure.body);
+  return (
+    error instanceof Error &&
+    /^[\s"([]*(?:HTTP[\s:/.\d]*)?429\b|\bstatus(?: code)?[\s:=]*429\b|\btoo many requests\b|\brate.?limit(?:ed| exceeded| reached)\b/i.test(
+      error.message,
+    )
+  );
+}
 
-/** The status {@link runError} writes into its sentence, read back by {@link worthTryingAgain}. */
-const STATUS_IN_SENTENCE = /（HTTP (\d{3})）/;
+/** Why a provider refused, where waiting does not help: somebody has to add credit or change a setting. */
+export const lastingRefusal = (error: unknown): string | undefined => {
+  const said = refusalSaid(error);
+  return said && !said.passes ? said.sentence : undefined;
+};
 
 /**
  * Whether a failed turn failed for a reason that passes: a connection that dropped or never opened,
@@ -182,9 +218,6 @@ export function worthTryingAgain(error: unknown): boolean {
    */
   if (typeof code !== "string" || !code.startsWith(runErrorCode("")))
     return droppedConnection(error);
-  if (!(error instanceof Error)) return false;
   if (!isRunErrorCode(code, "PROVIDER_REQUEST_REFUSED")) return false;
-  if (error.message.startsWith(BILLING_REFUSAL)) return false;
-  const status = Number(STATUS_IN_SENTENCE.exec(error.message)?.[1]);
-  return status === 408 || status === 429 || (status >= 500 && status < 600);
+  return refusalSaid(error)?.passes === true;
 }

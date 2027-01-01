@@ -12,9 +12,13 @@ import {
 } from "@ag-ui/client";
 import { eq, inArray } from "drizzle-orm";
 import { EMPTY, lastValueFrom } from "rxjs";
+import { createActorAgentResolver } from "../src/agents/agent-resolver";
+import { createAgentFetch } from "../src/agents/endpoint";
 import type { AgentActor } from "../src/agents/profile-types";
 import { CHANNEL_DISPATCH_KIND, dispatchRunId } from "../src/channels/dispatch";
 import { createTakenCheck } from "../src/channels/taken";
+import { loadConfig } from "../src/config";
+import { mountCopilotRuntime, registeredAgentFromRow } from "../src/copilot";
 import { createDatabase } from "../src/db/client";
 import {
   agents,
@@ -23,6 +27,7 @@ import {
   channels,
   groupMessages,
   intelligenceChannelMappings,
+  threadRunLiveness,
   threadRuns,
   threads,
   users,
@@ -41,6 +46,7 @@ import {
   NOT_STARTED_CUT_REASON,
 } from "../src/xiongbao-account/sign-in";
 import { TEST_POOL, testDatabaseUrl } from "./support/database";
+import { testEnvironment } from "./support/environment";
 
 /*
  * 网页上发出去、没等到回音的一句话，服务器收到没有。页面凭这个决定要不要让本人重新发一次，答错了就会做两遍，
@@ -194,6 +200,11 @@ function send(
   return { agent, runId, ended };
 }
 
+/** 等到成立为止，不成立就由测试自己的时限报。 */
+async function until(check: () => Promise<boolean>) {
+  while (!(await check())) await Bun.sleep(10);
+}
+
 const runner = new PostgresAgentRunner(database);
 const check = createTakenCheck({
   database,
@@ -217,7 +228,19 @@ const ask = (who: Person, ids: string[], files: string[] = []) =>
   runAsTenant(who.id, () =>
     check(who.actor, who.channelId, { ids, since: Date.now() - 1000, files }),
   );
-const nothing = { running: false, unclear: false, taken: [], gone: [] };
+const nothing = {
+  running: false,
+  unclear: false,
+  taken: [],
+  arriving: [],
+  gone: [],
+};
+/** 已经到了、还没落库：在跑，别再发。 */
+const onItsWay = (...ids: string[]) => ({
+  ...nothing,
+  running: true,
+  arriving: ids,
+});
 
 test("正在做的：说正在跑；做完的、跑到一半出错的：说收到了；没到的：说没收到", async () => {
   const who = await person();
@@ -225,7 +248,7 @@ test("正在做的：说正在跑；做完的、跑到一半出错的：说收�
   expect(await ask(who, [first.id])).toEqual(nothing);
   const turn = send(who, [first]);
   await turn.agent.began.promise;
-  expect((await ask(who, [first.id]))?.running).toBe(true);
+  expect(await ask(who, [first.id, "never-sent"])).toEqual(onItsWay(first.id));
   turn.agent.finish();
   expect(await turn.ended).toBeNull();
   expect(await ask(who, [first.id, "never-sent"])).toEqual({
@@ -243,6 +266,42 @@ test("正在做的：说正在跑；做完的、跑到一半出错的：说收�
     first.id,
     second.id,
   ]);
+});
+
+test("收下了、还在准备员工：说它在路上，不说没收到；挡下来以后才说没收到", async () => {
+  const who = await person();
+  const words = said("把报价发给客户");
+  const ready = Promise.withResolvers<Error | null>();
+  const turn = send(who, [words], () => ready.promise);
+  expect(await ask(who, [words.id, "never-sent"])).toEqual(onItsWay(words.id));
+  // 别人问同一个对话，什么都看不到。
+  const other = await person();
+  expect(
+    await runAsTenant(other.id, () =>
+      runner.tookMessages(who.threadId, [words.id], Date.now() - 1000),
+    ),
+  ).toMatchObject({ arriving: [] });
+  ready.resolve(new Error("没有模型"));
+  expect(await turn.ended).toBe("没有模型");
+  expect(await ask(who, [words.id])).toEqual(nothing);
+
+  const again = said("把报价发给客户");
+  const through = Promise.withResolvers<Error | null>();
+  const sent = send(who, [again], () => through.promise);
+  expect(await ask(who, [again.id])).toEqual(onItsWay(again.id));
+  through.resolve(null);
+  await sent.agent.began.promise;
+  expect(await ask(who, [again.id])).toEqual(onItsWay(again.id));
+  sent.agent.finish();
+  // 从收尾到落库，一刻也不会答成没收到。
+  for (let asked = 0; asked < 20; asked++) {
+    const now = await ask(who, [again.id]);
+    expect([...(now?.taken ?? []), ...(now?.arriving ?? [])]).toEqual([
+      again.id,
+    ]);
+  }
+  await sent.ended;
+  expect(await ask(who, [again.id])).toEqual({ ...nothing, taken: [again.id] });
 });
 
 test("还没开始就被挡下（没有模型可用、账号整个停用）：没收到，可以重新发", async () => {
@@ -303,6 +362,129 @@ test("服务器刚开跑就断电，没记下这一轮收到了什么：说不�
   });
   expect(await ask(who, ["m"])).toEqual({ ...nothing, unclear: true });
 });
+
+test("别的服务器上刚开跑、还没记下收到了什么：说它在路上；那边没了声音才说不准", async () => {
+  const who = await person();
+  const runId = randomUUID();
+  await runAsTenant(who.id, async () => {
+    await database
+      .insert(threads)
+      .values({ id: who.threadId, agentId: who.agentId });
+    await database
+      .insert(threadRuns)
+      .values({ id: runId, threadId: who.threadId, agentId: who.agentId });
+    await database.insert(threadRunLiveness).values({ runId });
+  });
+  expect(await ask(who, ["m"])).toEqual(onItsWay("m"));
+  await runAsTenant(who.id, () =>
+    database
+      .update(threadRunLiveness)
+      .set({ heartbeatAt: new Date(Date.now() - 60 * 60 * 1000) })
+      .where(eq(threadRunLiveness.runId, runId)),
+  );
+  expect(await ask(who, ["m"])).toEqual({ ...nothing, unclear: true });
+});
+
+/** 真的走 `/api/runtime/agent/:id/run`，员工是一个真的地址，记下它被叫到的话。 */
+function page(who: Person) {
+  const called: string[] = [];
+  const bot = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    async fetch(request) {
+      const { threadId, runId, messages } =
+        (await request.json()) as RunAgentInput;
+      called.push(String(messages.at(-1)?.id));
+      const events = [
+        { type: EventType.RUN_STARTED, threadId, runId },
+        { type: EventType.RUN_FINISHED, threadId, runId },
+      ];
+      return new Response(
+        events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join(""),
+        { headers: { "content-type": "text/event-stream" } },
+      );
+    },
+  });
+  const row = registeredAgentFromRow({
+    id: who.agentId,
+    name: "小助理",
+    type: "remote_ag_ui",
+    configuration: { endpoint: `http://127.0.0.1:${bot.port}/` },
+    title: "",
+    roleDescription: "Answer.",
+  });
+  if (!row) throw new Error("no bot");
+  const loading = { until: Promise.resolve() };
+  const { handler } = mountCopilotRuntime(
+    loadConfig(testEnvironment({})),
+    createActorAgentResolver({
+      model: { provider: "openai", defaultModel: "unused" },
+      loadAgents: async () => {
+        await loading.until;
+        return [row];
+      },
+      resolveModelApiKey: async () => null,
+      agentFetch: createAgentFetch({ allowPrivateHosts: true }),
+    }),
+    async () => ({ id: who.id, name: "本人" }),
+    async () => who.actor,
+    { localRunner: runner },
+  );
+  const post = (messages: Message[], signal?: AbortSignal) =>
+    Promise.resolve(
+      handler.fetch(
+        new Request(`http://127.0.0.1/api/runtime/agent/${who.agentId}/run`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            threadId: who.threadId,
+            runId: randomUUID(),
+            state: {},
+            messages,
+            tools: [],
+            context: [],
+            forwardedProps: {},
+          }),
+          ...(signal ? { signal } : {}),
+        }),
+      ),
+    )
+      .then((response) => response.text())
+      .catch(String);
+  return { called, loading, post, close: () => bot.stop(true) };
+}
+
+for (const heard of [false, true])
+  test(`请求刚到、还在读员工名单时浏览器断了，${heard ? "服务器听到了：不会开始，说没收到" : "服务器还不知道：会做，说它在路上"}`, async () => {
+    const who = await person();
+    const { called, loading, post, close } = page(who);
+    try {
+      const open = Promise.withResolvers<void>();
+      loading.until = open.promise;
+      const words = said("把报价发给客户");
+      const gone = new AbortController();
+      const sent = post([words], gone.signal);
+      const asked = async () => ask(who, [words.id]);
+      await until(async () => (await asked())?.running === true);
+      expect(await asked()).toEqual(onItsWay(words.id));
+      if (heard) {
+        gone.abort();
+        expect(await asked()).toEqual(nothing);
+      }
+      open.resolve();
+      if (heard) await Bun.sleep(300);
+      else {
+        await sent;
+        await until(async () => (await asked())?.taken.length === 1);
+      }
+      expect(called).toEqual(heard ? [] : [words.id]);
+      expect(await asked()).toEqual(
+        heard ? nothing : { ...nothing, taken: [words.id] },
+      );
+    } finally {
+      close();
+    }
+  }, 15_000);
 
 test("派给别的员工的、发在群组里的：按本人发出时的编号认得出", async () => {
   const who = await person();

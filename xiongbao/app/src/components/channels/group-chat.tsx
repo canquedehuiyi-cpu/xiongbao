@@ -606,6 +606,7 @@ export function GroupChat({ channelId }: { channelId: string }) {
             <Queued
               attachments={message.attachments}
               key={message.id}
+              hereOnly={message.hereOnly}
               lostFiles={message.lostFiles}
               onRemove={() => unsent.remove(message.id)}
               onRetry={() => void unsent.resend(message.id)}

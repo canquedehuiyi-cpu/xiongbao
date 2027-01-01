@@ -5,7 +5,7 @@
  * 和 TOOL_CALL_RESULT 配对；答复是 `delivered: true` 才算。被挡回、被拒、读不懂的都不算。
  * 服务器判这一轮成败（`threads/postgres-runner.ts`）和复盘（`learning/retrospect.ts`）都用这一处。
  */
-import type { BaseEvent } from "@ag-ui/client";
+import type { BaseEvent, Message } from "@ag-ui/client";
 import { EventType } from "@ag-ui/client";
 import type { AskedTool } from "@xiongbao/toolkit/run-turn";
 import { askedPerson } from "../agents/ask-end";
@@ -57,6 +57,32 @@ export function toolsAsked(events: readonly BaseEvent[]): AskedTool[] {
         typeof content === "string" ? content : JSON.stringify(content);
     asked.set(id, call);
   }
+  return [...asked.values()];
+}
+
+/**
+ * 请本人来以前，从这件活交代下来起叫过的工具：接着做的一轮带着整段对话，停下以前做过什么都在里面。员工问了一句、本人答的那句
+ * 不是新交代的，再往前看。
+ */
+export function askedBeforeWait(messages: readonly Message[]): AskedTool[] {
+  const asked = new Map<string, AskedTool>();
+  let questioned = false;
+  for (const message of messages)
+    if (message.role === "user") {
+      if (!questioned) asked.clear();
+      questioned = false;
+    } else if (message.role === "assistant")
+      for (const call of message.toolCalls ?? [])
+        asked.set(call.id, { name: call.function.name });
+    else if (message.role === "tool") {
+      const name = asked.get(message.toolCallId)?.name ?? "";
+      const result =
+        typeof message.content === "string"
+          ? message.content
+          : JSON.stringify(message.content);
+      asked.set(message.toolCallId, { name, result });
+      questioned ||= askedPerson(name, result);
+    }
   return [...asked.values()];
 }
 

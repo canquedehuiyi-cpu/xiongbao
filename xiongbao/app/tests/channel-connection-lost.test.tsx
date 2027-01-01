@@ -44,7 +44,12 @@ const opening = {
 let runs: RunAgentInput[] = [];
 let stored: Message[] = [];
 let answerRun: (input: RunAgentInput) => Response | Promise<Response>;
-let taken: (ids: string[]) => { running?: boolean; taken?: string[] } | null;
+let taken: (ids: string[]) => {
+  running?: boolean;
+  taken?: string[];
+  arriving?: string[];
+} | null;
+let stops: string[] = [];
 let originalFetch: typeof fetch;
 
 const frame = (event: unknown) => `data: ${JSON.stringify(event)}\n\n`;
@@ -126,8 +131,13 @@ beforeAll(() => {
           taken: [],
           unclear: false,
           gone: [],
+          arriving: [],
           ...said,
         });
+      }
+      if (/\/stop\/[^/]+$/.test(pathname)) {
+        stops.push(pathname);
+        return NativeResponse.json({ stopped: true });
       }
       if (/\/threads\/[^/]+\/messages$/.test(pathname))
         return NativeResponse.json({ messages: stored });
@@ -142,6 +152,7 @@ beforeAll(() => {
 
 beforeEach(() => {
   runs = [];
+  stops = [];
   stored = [opening];
   answerRun = finished;
   taken = () => ({});
@@ -238,6 +249,95 @@ for (const quietly of [false, true])
     await page.findByText("都整理好了");
     expect(page.queryByText(/还在做/)).toBeNull();
   }, 15_000);
+
+test("刚按发送就断了，服务器说它在路上：不写没送到，也没有重发的按钮；问清楚以后才算收到", async () => {
+  answerRun = () => {
+    throw new TypeError("Failed to fetch");
+  };
+  const page = open();
+  await page.findByText(opening.content);
+  // 第一次问得太早，答了没收到；按下重试时它已经到了。
+  await say(page, "把报价发给客户");
+  const retry = await page.findByRole("button", { name: /重试发送/ });
+  taken = (ids) => ({ running: true, arriving: ids });
+  retry.click();
+  await waitFor(() =>
+    expect(page.queryByRole("button", { name: /重试|重发/ })).toBeNull(),
+  );
+  await settleReactWork();
+  expect(runs).toHaveLength(1);
+  expect(
+    unsentAt({ accountId: "user-a", channelId: channel.id }),
+  ).toMatchObject([{ text: "把报价发给客户", status: "checking" }]);
+  expect(page.queryByText(/员工没有看到/)).toBeNull();
+
+  taken = (ids) => ({ taken: ids });
+  window.dispatchEvent(new Event("online"));
+  await waitFor(() =>
+    expect(unsentAt({ accountId: "user-a", channelId: channel.id })).toEqual(
+      [],
+    ),
+  );
+  expect(runs).toHaveLength(1);
+});
+
+test("断线以后员工还在做：有停止按钮，按下就叫服务器停这段对话", async () => {
+  answerRun = (input) => cutOff(input);
+  let running = true;
+  taken = (ids) => ({ running, taken: ids });
+  const page = open();
+  await page.findByText(opening.content);
+  await say(page, "给全部客户发报价");
+  await page.findByText(/收到了，还在做/);
+
+  (await page.findByRole("button", { name: "停止员工" })).click();
+  await waitFor(() => expect(stops).toHaveLength(1));
+  expect(stops[0]).toEndWith(`/stop/${channel.threadId}`);
+  running = false;
+  await waitFor(
+    () => expect(page.queryByRole("button", { name: "停止员工" })).toBeNull(),
+    { timeout: 8_000 },
+  );
+  expect(runs).toHaveLength(1);
+}, 15_000);
+
+for (const begun of [true, false])
+  test(`服务器说这一轮出错了，${begun ? "员工已经开始了：说先看看做到哪了" : "员工什么都没说没做：只说原因"}`, async () => {
+    answerRun = (input) =>
+      sse([
+        started(input),
+        ...(begun
+          ? [
+              {
+                type: "TEXT_MESSAGE_START",
+                messageId: "m-1",
+                role: "assistant",
+              },
+              {
+                type: "TEXT_MESSAGE_CONTENT",
+                messageId: "m-1",
+                delta: "华东三家已经发了",
+              },
+              { type: "TEXT_MESSAGE_END", messageId: "m-1" },
+            ]
+          : []),
+        { type: "RUN_ERROR", message: "模型限流了，请稍后再试。" },
+      ]);
+    const page = open();
+    await page.findByText(opening.content);
+    await say(page, "给全部客户发报价");
+    const why = await page.findByText(/模型限流了/);
+    await waitFor(() =>
+      expect(page.getByRole("textbox", { name: "消息" }).textContent).toBe(
+        "给全部客户发报价",
+      ),
+    );
+    expect(why.textContent).toBe(
+      begun
+        ? "模型限流了，请稍后再试。这一轮员工已经开始了，先看看做到哪了，再决定要不要重新发送。"
+        : "模型限流了，请稍后再试。",
+    );
+  });
 
 test("走开以后才断的：回来时列成未发送，没有悄悄没了", async () => {
   let cut: () => void = () => undefined;

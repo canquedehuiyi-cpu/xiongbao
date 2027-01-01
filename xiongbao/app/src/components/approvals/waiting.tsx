@@ -45,6 +45,7 @@ import { Separator } from "@/components/ui/separator";
 import { Textarea } from "@/components/ui/textarea";
 import { useBotNames } from "@/lib/agents/bot-names";
 import { agentListQueryOptions } from "@/lib/agents/queries";
+import { useAnswerDraft } from "@/lib/answer-drafts";
 import {
   type ApprovalDecision,
   type ApprovalInboxData,
@@ -107,7 +108,7 @@ function QuestionRow({
   question: WaitingQuestion;
   botName: string;
 }) {
-  const [text, setText] = useState("");
+  const [text, setText] = useAnswerDraft(question.id);
   const answer = useMutation(answerPersonQuestionMutationOptions(queryClient));
   return (
     <Item size="sm">
@@ -413,7 +414,7 @@ function AnswerDialog({
   open: boolean;
   onOpenChange: (open: boolean) => void;
 }) {
-  const [text, setText] = useState("");
+  const [text, setText] = useAnswerDraft(question.id);
   const answer = useMutation(answerPersonQuestionMutationOptions(queryClient));
   const agents = useQuery(agentListQueryOptions());
   const asker = question.conversationBotId ?? question.botId;
