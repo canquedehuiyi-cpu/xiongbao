@@ -1,5 +1,4 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { VOIDED_REASON } from "@xiongbao/shared/voided-work";
 import { type ReactNode, useContext, useState } from "react";
 import { AppOpenButton } from "@/components/channels/app-open-button";
 import type { TranscriptNote } from "@/components/channels/chat-transcript";
@@ -243,10 +242,12 @@ function AcceptedCard({
    * 批准后的续跑）时不说：新一轮服务器不写「开工」行，只有对话自己知道（`ConversationWorkingContext`）。
    */
   const working = useContext(ConversationWorkingContext);
-  const blocked =
+  const ended =
     !working && mine && card?.status === "running" && history
       ? blockedRound(history)
       : null;
+  // 停下的原因写在卡上，又排了一轮或者又做起来时擦掉：那就没有停着。
+  const blocked = ended?.voided && !card?.lastError ? null : ended;
   const editable = mine && card !== undefined && index >= 0 && canExtend(card);
   const criteria = card?.criteria ?? event.criteria;
   const currentDue = card?.dueAt ?? null;
@@ -286,9 +287,7 @@ function AcceptedCard({
         <ResultLine>这件活已经验收了</ResultLine>
       ) : null}
       {/* 停用时那个动作已经做了的、只断开熊宝账号的，卡上各有各的说法。 */}
-      {blocked?.voided ? (
-        <ResultLine>{card?.lastError || VOIDED_REASON}</ResultLine>
-      ) : null}
+      {blocked?.voided ? <ResultLine>{card?.lastError}</ResultLine> : null}
       {blocked?.lastStep ? (
         <ResultLine>{`最后成功的一步：${blocked.lastStep}`}</ResultLine>
       ) : null}

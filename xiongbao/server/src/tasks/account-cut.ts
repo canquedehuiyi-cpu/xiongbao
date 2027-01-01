@@ -6,12 +6,15 @@ import {
   gt,
   inArray,
   isNotNull,
+  isNull,
+  ne,
   not,
   or,
+  type SQL,
   sql,
 } from "drizzle-orm";
 import type { Database } from "../db/client";
-import { taskEvents, tasks } from "../db/schema";
+import { acpTurns, taskEvents, tasks } from "../db/schema";
 import { cardSays, onCard } from "../tenant/void-records";
 import { VOIDED_WORDS } from "../tenant/voided";
 import { forEveryone } from "../xiongbao-account/sign-in";
@@ -24,11 +27,17 @@ export const CARD_CUT_REASON =
 /** 断开的人请同事的外部员工做的，记在同事（招聘人）的卡上：停下了，但不说是谁的账号。 */
 export const ASKED_CARD_CUT_REASON =
   "这件活先停在这里，不催员工接着做。还要做的话，跟员工说一声，或者点「再催」，就会接着做。";
+/** 同上，员工还没接下过：原话随那一轮作废了，「再催」只带得上卡上的标题。 */
+export const ASKED_CARD_UNHEARD_REASON =
+  "这件活先停在这里，不催员工接着做。员工还没收到原来的要求，点「再催」只会带上这张卡的标题；要做的话，请把要求再跟员工说一遍，再取消这张卡。";
+const ASKED_WORDS = [ASKED_CARD_CUT_REASON, ASKED_CARD_UNHEARD_REASON];
 /** 同上，员工手上正有一轮：那一轮照常做完。 */
 const ASKED_ROUND_GOES_ON =
   "员工正在做的这一轮照常做完，之后先不催员工接着做。还要做的话，跟员工说一声，或者点「再催」，就会接着做。";
 /** 卡上那句「点「再催」，就会接着做」不再作数：已经催了、取消了。别的原因留着。 */
-export const cutLineGone = sql`case when ${cardSays([CARD_CUT_REASON, ASKED_CARD_CUT_REASON])} then null else ${tasks.lastError} end`;
+export const cutLineGone = sql`case when ${cardSays([CARD_CUT_REASON, ...ASKED_WORDS])} then null else ${tasks.lastError} end`;
+/** 同上，只管同事的卡上那一句：又有一轮排着要接着做它了。 */
+export const askedLineGone = sql`case when ${inArray(tasks.lastError, ASKED_WORDS)} then null else ${tasks.lastError} end`;
 /** 断开时正跑着的那一轮收尾时，记在卡的经过里。 */
 export const ROUND_CUT = "正在做的这一轮停下了，没有做完。";
 const isCut = sql<boolean>`coalesce(${taskEvents.detail}->>'reason' = ${ACCOUNT_CUT}, false)`;
@@ -104,7 +113,7 @@ export async function holdCards(
 }
 
 /** 卡上不再说停用作废了、同事的卡不再说停在这里，别的原因照旧留着：又有一轮接着做它。 */
-export const withoutVoid = sql`case when ${inArray(tasks.lastError, [...VOIDED_WORDS, ASKED_CARD_CUT_REASON])} then null else ${tasks.lastError} end`;
+export const withoutVoid = sql`case when ${inArray(tasks.lastError, [...VOIDED_WORDS, ...ASKED_WORDS])} then null else ${tasks.lastError} end`;
 
 /** 卡的这一行是不是说它停在这里、不再自动催。 */
 export const saysHeld = (line: { kind: string; detail: unknown }) =>
@@ -148,17 +157,24 @@ export async function voidedRound(
 
 /** 同事的卡上写停住的原因，也只写在员工手上的。 */
 export const askedOnCardFace = (otherwise: AnyColumn | null) =>
-  sql`case when ${tasks.status} = 'running' then ${ASKED_CARD_CUT_REASON}::text else ${otherwise} end`;
+  sql`case when ${tasks.status} <> 'running' then ${otherwise} when ${tasks.acceptedAt} is null then ${ASKED_CARD_UNHEARD_REASON}::text else ${ASKED_CARD_CUT_REASON}::text end`;
 
-const sayHeld = (
+/** 卡上写明停住了，答写了哪一句。 */
+async function sayHeld(
   transaction: Pick<Database, "update">,
   tenantId: string,
   taskId: string,
-) =>
-  transaction
+  only?: SQL,
+): Promise<string> {
+  const [card] = await transaction
     .update(tasks)
     .set({ lastError: askedOnCardFace(tasks.lastError) })
-    .where(and(eq(tasks.tenantId, tenantId), eq(tasks.id, taskId)));
+    .where(and(eq(tasks.tenantId, tenantId), eq(tasks.id, taskId), only))
+    .returning({ said: tasks.lastError });
+  return card?.said === ASKED_CARD_UNHEARD_REASON
+    ? ASKED_CARD_UNHEARD_REASON
+    : ASKED_CARD_CUT_REASON;
+}
 
 /**
  * 断开的人在群里请同事的外部员工做的，卡在同事那里跟着。只收排着的那一轮，检查交付的过几分钟又会自己开一轮去做它，所以卡
@@ -179,8 +195,15 @@ export async function holdAskedCard(
   const held = await holding(transaction, tenantId, taskId);
   const known = (run: string) =>
     held?.going?.some((before) => run.startsWith(before)) === true;
-  if (held && going.every(known)) return;
-  if (!working) await sayHeld(transaction, tenantId, taskId);
+  if (held && going.every(known)) {
+    // 又排了一轮，还没开始就又断开：那时擦掉的这一句写回去。别的原因留着。
+    if (!working)
+      await sayHeld(transaction, tenantId, taskId, isNull(tasks.lastError));
+    return;
+  }
+  const said = working
+    ? ASKED_ROUND_GOES_ON
+    : await sayHeld(transaction, tenantId, taskId);
   await appendTaskEvent(transaction, {
     tenantId,
     taskId,
@@ -188,8 +211,10 @@ export async function holdAskedCard(
     actor: "system",
     detail: {
       reason: ACCOUNT_CUT,
-      error: working ? ASKED_ROUND_GOES_ON : ASKED_CARD_CUT_REASON,
+      error: said,
       going,
+      // 网页的接活回执凭它分：还在做着，还是已经停在这里（`app/src/lib/tasks/delivery-chat.ts`）。
+      ...(working ? { goesOn: true } : {}),
     },
   });
 }
@@ -232,6 +257,17 @@ export async function holdUnseen(
   return await heldSinceCut(transaction, tenantId, taskId);
 }
 
+/** 这一轮是不是这张卡的（`card` 是它在查询里的名字）：开卡的那一轮，正做着的，和经过里记着的。 */
+export const roundOf = (card: SQL, run: SQL) =>
+  sql`(coalesce(${run} in (${card}.run_ref, ${card}.active_run_ref), false) or exists (select 1 from ${taskEvents} line where line.task_id = ${card}.id and line.detail->>'runId' = ${run}))`;
+
+/**
+ * 外部员工的一轮轮到时另起了编号（`acp-<turnId>-…`，`acpRunsOf`），记在这段对话里最新的一张卡上。排它进去的那一轮是别的卡
+ * 的，就不算有人接着做这张卡。
+ */
+const queuedForAnother = (taskId: string, run: SQL) =>
+  sql`exists (select 1 from ${acpTurns} turn join ${tasks} other on other.tenant_id = turn.tenant_id and other.thread_ref = turn.thread_id and other.id <> ${taskId} where ${run} like 'acp-%' and turn.turn_id = left(substr(${run}, 5), -9) and ${roundOf(sql.raw("other"), sql`turn.prompt->>'runRef'`)})`;
+
 /** 一直停着的那一笔，没有的答 undefined。`going`：断开时同事的员工正在做的那一轮。 */
 async function holding(
   database: Pick<Database, "select">,
@@ -265,13 +301,18 @@ async function holding(
           sql`(select cut.created_at from task_events cut where cut.id = ${cut.id})`,
         ),
         or(
-          sql`${taskEvents.actor} like 'user:%'`,
+          and(
+            sql`${taskEvents.actor} like 'user:%'`,
+            // 同事的卡上写着要点「再催」才接着做：只改了时间、标准的不算。
+            going ? ne(taskEvents.kind, "edited") : undefined,
+          ),
           and(
             isNotNull(runId),
             going
               ? // 那一轮照常做完的不算：还是断开的那个人要的。
                 and(
                   ...going.map((run) => sql`not starts_with(${runId}, ${run})`),
+                  not(queuedForAnother(taskId, runId)),
                 )
               : or(
                   // 停住这张卡时没写是哪一轮的（同上），它收尾的那一笔认得出：它写的别的行也不算又接着做了。
@@ -318,13 +359,28 @@ export async function heldNobodyAtIt(
   return held !== undefined;
 }
 
-/** 断开时同事的员工正在做的那一轮（`runId`）现在做完了：之后不再催，卡上这时写明。 */
-export const askedRoundOver = async (
+/**
+ * 断开时同事的员工正在做的那一轮（`runId`）现在做完了：之后不再催，卡上这时写明。为别的卡排的一轮记到这张卡上来，做完了也
+ * 一样：它开工时擦掉的那一句写回去。
+ */
+export async function askedRoundOver(
   transaction: Pick<Database, "select">,
   tenantId: string,
   taskId: string,
   runId: string,
-): Promise<boolean> =>
-  (await holding(transaction, tenantId, taskId))?.going?.some((run) =>
-    runId.startsWith(run),
-  ) === true;
+): Promise<boolean> {
+  const held = await holding(transaction, tenantId, taskId);
+  if (!held?.going) return false;
+  if (held.going.some((run) => runId.startsWith(run))) return true;
+  const [other] = await transaction
+    .select({ id: tasks.id })
+    .from(tasks)
+    .where(
+      and(
+        eq(tasks.tenantId, tenantId),
+        eq(tasks.id, taskId),
+        queuedForAnother(taskId, sql`${runId}::text`),
+      ),
+    );
+  return other !== undefined;
+}

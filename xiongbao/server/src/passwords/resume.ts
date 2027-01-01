@@ -140,6 +140,23 @@ export const notBegun = (
   }`;
 };
 
+/**
+ * Said of one that had not begun, where something was done in this conversation while it waited: its person may
+ * have had this very work done another way, so it is not said that it has not begun, nor to ask for it again.
+ */
+export const actedMeanwhile = (
+  error: unknown,
+  asked: boolean,
+  followed = false,
+): string =>
+  `${whyItBroke(error)}。停下来等你的时候，它可能另外动过手，${MAY_BE_DONE}${
+    asked
+      ? `。${ASKED_YOU}`
+      : followed
+        ? `。${STILL_FOLLOWED}`
+        : "，再决定要不要重新交代。"
+  }`;
+
 /** Said of one that did nothing since its person came, and had acted before it stopped for them. */
 export const actedBefore = (
   error: unknown,
@@ -486,6 +503,8 @@ export function createWaitResumer(deps: {
     let asked = false;
     /** One that had not begun, with something done in this conversation before it was handed out. */
     let earlier = false;
+    /** The same, done while it waited: it may have been this very work. */
+    let meanwhile = false;
     // After a takeover or a secret; a sign-in's turn was asked about before it got here (`carry-on.ts`).
     const takenBack =
       answer.key === "waitId" &&
@@ -544,18 +563,25 @@ export function createWaitResumer(deps: {
         );
         // What it did for something handed out earlier in this conversation is not taken back by saying that
         // nothing was changed, so that is said of this alone.
-        earlier =
-          gotAsFarAs === "not begun" &&
-          (await gotTo(deps.database, [
-            ...askedBeforeWait(snapshot.messages, snapshot.context, true),
-            // Nor is what it did while it waited, told to by its person in the meantime.
-            ...(await askedInOtherTurns(deps.database, {
-              threadId: snapshot.threadId,
-              stopped: snapshot,
-              runId: runThatFailed(error),
-              stored: () => storedMessages(deps.database, snapshot.threadId),
-            })),
-          ])) === "unclear";
+        if (gotAsFarAs === "not begun") {
+          const others = await askedInOtherTurns(deps.database, {
+            threadId: snapshot.threadId,
+            stopped: snapshot,
+            known: snapshot.messages,
+            runId: runThatFailed(error),
+            stored: () => storedMessages(deps.database, snapshot.threadId),
+          });
+          const acted = async (tools: readonly AskedTool[]) =>
+            (await gotTo(deps.database, tools)) === "unclear";
+          // Nor is what it did while it waited, told to by its person in the meantime.
+          meanwhile = await acted(others.filter(({ late }) => late));
+          earlier =
+            meanwhile ||
+            (await acted([
+              ...askedBeforeWait(snapshot.messages, snapshot.context, true),
+              ...others,
+            ]));
+        }
         // One it took on only now is closed with a turn that had not begun (`notBegun` in `tasks/delivery.ts`),
         // and followed after any other. Not knowing it must not lose the error, nor have the turn run again.
         const onlyNow = gotAsFarAs !== "not begun";
@@ -574,7 +600,9 @@ export function createWaitResumer(deps: {
                 ? STOPPED_HALF_WAY_FOLLOWED
                 : STOPPED_HALF_WAY
               : gotAsFarAs === "not begun"
-                ? notBegun(error, asked, followed, earlier)
+                ? meanwhile
+                  ? actedMeanwhile(error, asked, followed)
+                  : notBegun(error, asked, followed, earlier)
                 : actedBefore(error, asked, followed);
         console.error(
           JSON.stringify({

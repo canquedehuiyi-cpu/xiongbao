@@ -303,7 +303,9 @@ export function createAcpDelivery(options: {
       undefined,
       async (turn: AcpDeliveryTurn, from: AcpQueuedFrom) => {
         const card = await cardOf(turn);
-        if (!card || card.tracked) return;
+        if (!card) return;
+        // Another round of it is queued: its card no longer says to ask for one.
+        if (card.tracked) return delivery.roundQueued(turn.tenantId, card.id);
         // A question in its own conversation is not work handed to it: only a 派活's run is.
         if (
           from === "conversation" &&

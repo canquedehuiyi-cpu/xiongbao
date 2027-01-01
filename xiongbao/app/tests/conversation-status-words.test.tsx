@@ -408,6 +408,52 @@ describe("本轮结束，任务受阻", () => {
     }
   });
 
+  /** 请员工做事的同事断开熊宝时，服务器在卡上和经过里记的（`server/src/tasks/account-cut.ts`）。 */
+  const stopsHere = "这件活先停在这里，不催员工接着做。";
+  const begun = flow("accepted", "2026-11-30T01:40:00.000Z");
+  const cut = (detail: Record<string, unknown> = {}) =>
+    flow("run_failed", "2026-11-30T02:10:00.000Z", {
+      reason: "account_cut",
+      error: stopsHere,
+      ...detail,
+    });
+
+  test("断开熊宝时停下的卡：写「已停下」和原因，不说任务受阻", async () => {
+    serve({ card: card({ lastError: stopsHere }), events: [begun, cut()] });
+    const view = withQueries(
+      <DeliveryChatCard agentName="小周" event={accepted} />,
+    );
+    const receipt = await view.findByRole("group", { name: "接活回执" });
+    await within(receipt).findByText("已停下");
+    expect(within(receipt).getByText(stopsHere)).toBeDefined();
+    expect(within(receipt).queryByText("已接下")).toBeNull();
+    expect(receipt.textContent).not.toContain("任务受阻");
+    expect(receipt.hasAttribute("data-delivery-blocked")).toBe(false);
+  });
+
+  test("停下的卡又接着做了，卡上的原因擦掉了：不再写「已停下」", async () => {
+    serve({ card: card({ lastError: null }), events: [begun, cut()] });
+    const view = withQueries(
+      <DeliveryChatCard agentName="小周" event={accepted} />,
+    );
+    const receipt = await view.findByRole("group", { name: "接活回执" });
+    await loaded(receipt, false);
+    expect(within(receipt).getByText("已接下")).toBeDefined();
+    expect(receipt.textContent).not.toContain("已停下");
+  });
+
+  test("断开熊宝时正在做的一轮照常做完：还没停下，做完了才算停下", () => {
+    const voided = { lastStep: null, voided: true } as const;
+    expect(blockedRound([begun, cut()])).toEqual(voided);
+    expect(blockedRound([begun, cut({ goesOn: true })])).toBeNull();
+    const ended = (detail = {}) =>
+      flow("run_ended", "2026-11-30T02:20:00.000Z", { runId: RUN, ...detail });
+    expect(blockedRound([begun, ended({ reason: "account_cut" })])).toEqual(
+      voided,
+    );
+    expect(blockedRound([begun, ended()])).toBeNull();
+  });
+
   test("新一轮在跑时不画受阻，跑完仍受阻时再画出来", async () => {
     serve({ card: card(), events: failedRound() });
     const queryClient = new QueryClient({

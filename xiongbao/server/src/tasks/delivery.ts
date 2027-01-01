@@ -33,6 +33,7 @@ import {
 } from "../xiongbao-account/sign-in";
 import {
   ACCOUNT_CUT,
+  askedLineGone,
   askedOnCardFace,
   askedRoundOver,
   CARD_CUT_REASON,
@@ -80,6 +81,9 @@ const NOT_BEGUN_ON_CARD = "员工接下以后出错停了，还没开始做，�
 /** 同上，这段对话里更早动过手：那是不是这件活，只能看话，所以不说什么都没有改动（`work-began.ts`）。 */
 const NOT_BEGUN_THIS_ON_CARD =
   "员工接下以后出错停了，这次交代的还没开始做；以前做过的不用再交代。";
+/** 同上，停下来等本人的时候另外动过手：可能就是这件活，他换了个办法叫员工做的。 */
+const NOT_BEGUN_ACTED_MEANWHILE =
+  "员工接下以后出错停了；停下来等你的时候，它可能另外动过手，请先看看做到哪了，再决定要不要重新交代。";
 /** Said when a round failed without a message of its own. */
 const UNNAMED_FAILURE = "这一轮出错了";
 
@@ -141,6 +145,11 @@ export type Delivery = {
    */
   detachRun(tenantId: string, taskId: string, runId: string): Promise<void>;
   /**
+   * A round of a followed card waits for its computer: a card held where it was (`holdAskedCard`) no longer
+   * tells its person to ask for one.
+   */
+  roundQueued(tenantId: string, taskId: string): Promise<void>;
+  /**
    * What this round took on as its person's account was disabled and let back, unseen by the restore that
    * holds every followed card (`tenant/void-waiting.ts`), is held as those are.
    */
@@ -184,6 +193,8 @@ export type Delivery = {
       notBegun?: boolean;
       /** With `notBegun`: something was done in this conversation before they said this. */
       earlier?: boolean;
+      /** With `notBegun`: something was done in it while this waited for its person. */
+      meanwhile?: boolean;
     },
   ): Promise<void>;
   /**
@@ -1026,6 +1037,14 @@ export function createDelivery(database: Database): Delivery {
         }),
       ),
 
+    roundQueued: (tenantId, taskId) =>
+      runAsTenant(tenantId, async () => {
+        await database
+          .update(tasks)
+          .set({ lastError: askedLineGone })
+          .where(and(eq(tasks.tenantId, tenantId), eq(tasks.id, taskId)));
+      }),
+
     detachRun: (tenantId, taskId, runId) =>
       runAsTenant(tenantId, async () => {
         // Cleared when it was attached (`withoutVoid`), and this round did not go on with it after all.
@@ -1126,9 +1145,15 @@ export function createDelivery(database: Database): Delivery {
             !(await wasDispatched(transaction, tenantId, taskId));
           const error = !notBegun
             ? broke
-            : round.earlier
-              ? NOT_BEGUN_THIS_ON_CARD
-              : NOT_BEGUN_ON_CARD;
+            : round.meanwhile
+              ? NOT_BEGUN_ACTED_MEANWHILE
+              : round.earlier
+                ? NOT_BEGUN_THIS_ON_CARD
+                : NOT_BEGUN_ON_CARD;
+          // The round a colleague's cut let go on to its end: the card stops here now.
+          const lastRound =
+            error === null &&
+            (await askedRoundOver(transaction, tenantId, taskId, round.runId));
           // The card is followed and open, and this run has not already been recorded on it.
           const [card] = await transaction
             .update(tasks)
@@ -1138,13 +1163,7 @@ export function createDelivery(database: Database): Delivery {
                 held ??
                 (cut
                   ? cutOnCardFace(null)
-                  : error === null &&
-                      (await askedRoundOver(
-                        transaction,
-                        tenantId,
-                        taskId,
-                        round.runId,
-                      ))
+                  : lastRound
                     ? askedOnCardFace(null)
                     : error),
               ...(notBegun
@@ -1191,7 +1210,10 @@ export function createDelivery(database: Database): Delivery {
             actor: "system",
             detail:
               error === null
-                ? { ...of, ...(cut ? { reason: ACCOUNT_CUT } : {}) }
+                ? {
+                    ...of,
+                    ...(cut || lastRound ? { reason: ACCOUNT_CUT } : {}),
+                  }
                 : {
                     ...of,
                     ...(cut

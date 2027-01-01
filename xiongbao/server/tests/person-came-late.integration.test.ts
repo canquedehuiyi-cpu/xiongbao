@@ -66,6 +66,7 @@ import {
 } from "../src/db/schema";
 import {
   actedBefore,
+  actedMeanwhile,
   createSignInResumer,
   createWaitResumer,
   notBegun,
@@ -203,6 +204,7 @@ type Says = keyof typeof SAYS;
 type Calls =
   | "请他来"
   | "请他来，同时派子代理"
+  | "请他来，同时发邮件"
   | "请他登录"
   | "打开网页"
   | "看一眼"
@@ -211,7 +213,12 @@ type Calls =
   | "接下活"
   | "问本人"
   | "发邮件";
-type Move = Says | Calls | "交图" | "模型断了";
+/** 在别处运行的员工自己做、自己报的几步，编号每一轮都从 `call_0` 编起；请他来要服务器做，排在最后。 */
+const BY_ITSELF = {
+  自己发邮件: ["发邮件"],
+  "自己看一眼，再请他来": ["看一眼", "请他来"],
+} satisfies Record<string, Calls[]>;
+type Move = Says | Calls | keyof typeof BY_ITSELF | "交图" | "模型断了";
 const CALLS: Record<Calls, [name: string, args: object]> = {
   看一眼: ["computer_snapshot", {}],
   更新计划: ["update_plan", { items: [] }],
@@ -221,6 +228,7 @@ const CALLS: Record<Calls, [name: string, args: object]> = {
   问本人: ["ask_person", { question: SAYS.问一句 }],
   请他来: ["computer_request_help", { reason: "请登录" }],
   "请他来，同时派子代理": ["computer_request_help", { reason: "请登录" }],
+  "请他来，同时发邮件": ["computer_request_help", { reason: "请登录" }],
   请他登录: ["computer_request_sign_in", { site: "https://shop.example.test" }],
   打开网页: ["computer_navigate", { url: "https://shop.example.test" }],
 };
@@ -280,10 +288,10 @@ class Scripted extends AbstractAgent {
       },
       { type: EventType.TOOL_CALL_END, toolCallId: id },
     ];
-    const answered = (content: string) => ({
+    const answered = (content: string, id = toolCallId) => ({
       type: EventType.TOOL_CALL_RESULT,
-      messageId: `${messageId}-r`,
-      toolCallId,
+      messageId: `${messageId}-r${id === toolCallId ? "" : id}`,
+      toolCallId: id,
       content,
       role: "tool",
     });
@@ -298,22 +306,37 @@ class Scripted extends AbstractAgent {
             answered("saved"),
             ...says("报价发好了"),
           ]
-        : move in CALLS
+        : move in BY_ITSELF
           ? [
-              ...calls(...CALLS[move as Calls]),
-              ...(move === "请他来，同时派子代理"
-                ? calls(...CALLS.派子代理, `${toolCallId}-2`)
-                : []),
+              ...BY_ITSELF[move as keyof typeof BY_ITSELF].flatMap(
+                (name: Calls, at) => [
+                  ...calls(...CALLS[name], `call_${at}`),
+                  ...(name === "请他来"
+                    ? []
+                    : [answered("好了", `call_${at}`)]),
+                ],
+              ),
+              ...(move === "自己发邮件" ? says(SAYS.说发好了) : []),
             ]
-          : [
-              ...(move === "问一句"
-                ? [
-                    ...calls("ask_person", { question: SAYS.问一句 }),
-                    answered(`${PUT_TO}本人`),
-                  ]
-                : []),
-              ...(move === "不说话" ? [] : says(SAYS[move as Says])),
-            ]),
+          : move in CALLS
+            ? [
+                ...calls(...CALLS[move as Calls]),
+                ...(move === "请他来，同时派子代理"
+                  ? calls(...CALLS.派子代理, `${toolCallId}-2`)
+                  : []),
+                ...(move === "请他来，同时发邮件"
+                  ? calls(...CALLS.发邮件, `${toolCallId}-2`)
+                  : []),
+              ]
+            : [
+                ...(move === "问一句"
+                  ? [
+                      ...calls("ask_person", { question: SAYS.问一句 }),
+                      answered(`${PUT_TO}本人`),
+                    ]
+                  : []),
+                ...(move === "不说话" ? [] : says(SAYS[move as Says])),
+              ]),
       {
         type: EventType.RUN_FINISHED,
         threadId,
@@ -1427,7 +1450,9 @@ describe("请他来以前已经动过手，他来了以后一动手模型就限�
       );
       await s.says(words);
       await comes(s);
-      expect(s.told).toEqual([notBegun(limited, false, false, acted)]);
+      expect(s.told).toEqual([
+        acted ? actedMeanwhile(limited, false) : notBegun(limited, false),
+      ]);
       expect(s.told[0]?.includes("什么都没有改动")).toBe(!acted);
     },
     30_000,
@@ -1446,14 +1471,173 @@ describe("请他来以前已经动过手，他来了以后一动手模型就限�
       await s.says(words);
       await s.carriesOn(s.answers("completed"));
       await Bun.sleep(100);
-      expect(s.told).toEqual([notBegun(limited, false, false, acted)]);
+      expect(s.told).toEqual([
+        acted ? actedMeanwhile(limited, false) : notBegun(limited, false),
+      ]);
       const [card] = await s.takenOn();
       expect(card?.卡).toBe("failed");
-      expect(card?.写着?.includes("以前做过的不用再交代")).toBe(acted);
+      expect(card?.写着?.includes("请先看看做到哪了")).toBe(acted);
       expect(card?.写着?.includes("什么都没有改动")).toBe(!acted);
     },
     30_000,
   );
+
+  test.each(WAITED)(
+    "停着等他登录的时候他%s，他登录好了一限流就不再叫它：当场照实说做过没有",
+    async (_, words, moves, acted) => {
+      const s = await start(
+        "自动任务",
+        ["请他登录", ...moves, "模型断了"],
+        false,
+        undefined,
+        {},
+      );
+      s.script.unheard = "你处理完登录以后，这件事没能接着做：429";
+      await s.says(words);
+      await s.signsIn();
+      await until(() => s.told.length > 0, "对话里说一句");
+      expect(s.told).toEqual([
+        acted ? actedMeanwhile(limited, false) : notBegun(limited, false),
+      ]);
+    },
+    30_000,
+  );
+
+  const TWICE: [
+    string,
+    Move,
+    (s: Waited) => Promise<unknown>,
+    { mailAsks?: boolean; numbered?: boolean }?,
+  ][] = [
+    ["请他来，他来了", "请他来", (s) => s.answers("completed")()],
+    [
+      "请他来，他来了，编号每一轮都从头编起",
+      "请他来",
+      (s) => s.answers("completed")(),
+      { numbered: true },
+    ],
+    [
+      "请他来的时候一口气还叫了别的，没有轮到，他来了",
+      "请他来，同时发邮件",
+      (s) => s.answers("completed")(),
+    ],
+    ["请他登录，他登录好了", "请他登录", (s) => s.signsIn()],
+    [
+      "请他批准，他没有批准",
+      "发邮件",
+      (s) => s.approve("deny"),
+      { mailAsks: true },
+    ],
+  ];
+  test.each(
+    TWICE.flatMap(([first, ...how]) =>
+      WAITED.map(
+        ([did, ...rest]) =>
+          [did, first, rest, how] as [string, string, typeof rest, typeof how],
+      ),
+    ),
+  )(
+    "头一回停着等他的时候他%s（%s），接着做又停下来请他来：后来一直限流，照实说做过没有",
+    async (_, __, [words, moves, acted], [stops, comesBack, talks = {}]) => {
+      const s = await start(
+        "自动任务",
+        [stops, ...moves, "请他来", ...breaks(MAX_RESUME_ATTEMPTS)],
+        false,
+        undefined,
+        talks,
+      );
+      await s.says(words);
+      await comesBack(s);
+      await until(() => s.script.played === moves.length + 2, "又停下来请他来");
+      await Bun.sleep(100);
+      await comes(s);
+      expect(s.did.发邮件).toBe(acted ? 1 : 0);
+      expect(s.told.at(-1)).toBe(
+        acted ? actedMeanwhile(limited, false) : notBegun(limited, false),
+      );
+    },
+    30_000,
+  );
+
+  test("邮件发了还没说完就被他下一句顶掉，那一轮不在对话里；接着停下来请他来，后来一直限流：叫他先看看，不说还没开始", async () => {
+    const s = await start(
+      "自动任务",
+      [
+        "说发好了",
+        "发邮件",
+        "说发好了",
+        "请他来",
+        ...breaks(MAX_RESUME_ATTEMPTS),
+      ],
+      false,
+      undefined,
+      {},
+    );
+    const over = Promise.withResolvers<void>();
+    s.script.onMail = () => {
+      s.script.pause = over.promise;
+    };
+    const first = s.says("给客户发报价").catch(() => undefined);
+    await until(() => s.script.played === 3, "邮件发了，正在说");
+    s.script.pause = undefined;
+    await s.says("快一点");
+    over.resolve();
+    await first;
+    await comes(s);
+    expect(s.did.发邮件).toBe(1);
+    expect(s.told.at(-1)).toBe(actedMeanwhile(limited, false));
+  }, 30_000);
+
+  test("在别处运行的员工，编号每一轮都从头编起：头一轮自己发了邮件，他又说一句，这一轮请他来，后来一直限流：叫他先看看，不说还没开始", async () => {
+    const s = await start(
+      "自动任务",
+      [
+        "说发好了",
+        "自己发邮件",
+        "自己看一眼，再请他来",
+        ...breaks(MAX_RESUME_ATTEMPTS),
+      ],
+      false,
+      undefined,
+      {},
+    );
+    await s.says("给甲和乙发报价");
+    await s.says("继续");
+    await comes(s);
+    expect(s.told.at(-1)).toBe(actedMeanwhile(limited, false));
+  }, 30_000);
+
+  test("头一回停着等他的时候发了邮件，第二回他来了刚接下活就限流：那张卡也照实说", async () => {
+    const s = await start(
+      "自动任务",
+      ["请他来", "发邮件", "说发好了", "请他来", "接下活", "模型断了"],
+      false,
+      undefined,
+      {},
+    );
+    await s.says("不等了，先把邮件发了");
+    await s.answers("completed")();
+    await Bun.sleep(100);
+    await s.carriesOn(s.answers("completed"));
+    await Bun.sleep(100);
+    expect(s.told.at(-1)).toBe(actedMeanwhile(limited, false));
+    const [card] = await s.takenOn();
+    expect(card?.写着).toContain("请先看看做到哪了");
+  }, 30_000);
+
+  test("邮件是更早那件发的，停着等他的时候只看了一眼：只说这次交代的还没开始", async () => {
+    const s = await start(
+      "自动任务",
+      ["请他来", "看一眼", "说没做成", ...breaks(MAX_RESUME_ATTEMPTS)],
+      false,
+      undefined,
+      {},
+    );
+    await s.sentBefore();
+    await s.says("到哪一步了？");
+    await comes(s);
+    expect(s.told).toEqual([notBegun(limited, false, false, true)]);
+  }, 30_000);
 
   test("停着等他的时候他批准了更早那封邮件，服务器替员工发了：后来一直限流，不说什么都没有改动", async () => {
     const s = await start(
@@ -1467,7 +1651,7 @@ describe("请他来以前已经动过手，他来了以后一动手模型就限�
     await s.approve();
     expect(s.did.批准的动作).toBe(1);
     await comes(s);
-    expect(s.told).toEqual([notBegun(limited, false, false, true)]);
+    expect(s.told).toEqual([actedMeanwhile(limited, false)]);
   }, 30_000);
 
   test("停着等他的时候员工发了邮件，那一轮又被他下一句顶掉：后来一直限流，不说什么都没有改动", async () => {
@@ -1496,7 +1680,7 @@ describe("请他来以前已经动过手，他来了以后一动手模型就限�
     over.resolve();
     await first;
     await comes(s);
-    expect(s.told).toEqual([notBegun(limited, false, false, true)]);
+    expect(s.told).toEqual([actedMeanwhile(limited, false)]);
   }, 30_000);
 
   test.each([
@@ -1546,7 +1730,7 @@ describe("请他来以前已经动过手，他来了以后一动手模型就限�
       });
       await s.answers("completed")();
       await Bun.sleep(100);
-      expect(s.told).toEqual([notBegun(limited, true, false, true)]);
+      expect(s.told).toEqual([actedMeanwhile(limited, true)]);
     },
     30_000,
   );
@@ -1572,7 +1756,7 @@ describe("请他来以前已经动过手，他来了以后一动手模型就限�
       undefined,
       { numbered },
     );
-  const didThings = [notBegun(limited, false, false, true)];
+  const didThings = [actedMeanwhile(limited, false)];
 
   test("停着等他的时候发过邮件，编号和请他来的那一步一样：不说什么都没有改动", async () => {
     const s = await waited(true);
@@ -1622,7 +1806,9 @@ describe("请他来以前已经动过手，他来了以后一动手模型就限�
         },
       ]);
       await comes(s);
-      expect(s.told).toEqual([notBegun(limited, false, false, acted)]);
+      expect(s.told).toEqual([
+        acted ? actedMeanwhile(limited, false) : notBegun(limited, false),
+      ]);
     },
     30_000,
   );
@@ -1643,7 +1829,7 @@ describe("请他来以前已经动过手，他来了以后一动手模型就限�
     await Bun.sleep(100);
     expect(s.told).toEqual(didThings);
     const [card] = await s.takenOn();
-    expect(card?.写着).toContain("以前做过的不用再交代");
+    expect(card?.写着).toContain("请先看看做到哪了");
   }, 30_000);
 
   test("停着等他的时候叫了发邮件，还没答就断了，请他来的答复倒写上了：编号一样也不当成没有做", async () => {
@@ -1777,7 +1963,7 @@ describe("请他来以前已经动过手，他来了以后一动手模型就限�
     });
     await comes(s, 2);
     expect(s.did.问本人).toBe(1);
-    expect(s.told).toEqual([notBegun(limited, true, false, true)]);
+    expect(s.told).toEqual([actedMeanwhile(limited, true)]);
   }, 30_000);
 
   test("群组流程的一步里也有更早的一件：重新开是整步从头来，写先看看", async () => {

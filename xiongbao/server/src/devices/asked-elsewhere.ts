@@ -6,6 +6,7 @@
  */
 import {
   and,
+  desc,
   eq,
   inArray,
   isNotNull,
@@ -26,7 +27,7 @@ import { againIfDeadlocked } from "../db/deadlock";
 import { acpTurns, groupBotThreads, tasks, workItems } from "../db/schema";
 import { threadRunLiveness } from "../db/schema/thread-run-liveness";
 import { RUN_STALE_MS } from "../recovery/interrupted-runs";
-import { holdAskedCard } from "../tasks/account-cut";
+import { holdAskedCard, roundOf } from "../tasks/account-cut";
 import { isAccessRevoked } from "../tenant/access";
 import { asPlatform } from "../tenant/context";
 import { deviceLock } from "./queue";
@@ -55,6 +56,18 @@ const askedInGroups = (handle: Pick<Database, "select">, userId: string) =>
  * 可记，排进去时另外记着是他按的（`turns.enqueue`）。
  */
 const askedByHirer = sql`(coalesce(${acpTurns.prompt}->>'signedInWith', 'unknown') <> 'unknown' or ${acpTurns.prompt} @> '{"byHirer": true}'::jsonb)`;
+
+/**
+ * 这一轮算不算这张卡的。同一段对话里可以先后有几张卡：招聘人交代的，只算挂在这张卡上的，做着的记在卡上，完了的记在卡的经过里。
+ * 别人在群里说的，是另一张卡的开头就不算，分不清是哪一张的都算。只认排它进去的那一轮：排过队再发给员工的另起了编号
+ * （`acpRunsOf`），那个编号会记到这段对话里最新的一张卡上，不一定是它那一张。
+ */
+const ofCard = (taskId: string) => {
+  const run = sql`${acpTurns.prompt}->>'runRef'`;
+  const onIt = sql`exists (select 1 from ${tasks} card where card.id = ${taskId} and ${roundOf(sql.raw("card"), run)})`;
+  const opensAnother = sql`exists (select 1 from ${tasks} other where other.id <> ${taskId} and other.tenant_id = ${acpTurns.tenantId} and other.run_ref = ${run})`;
+  return sql`(${onIt} or not (${askedByHirer} or ${opensAnother}))`;
+};
 
 /**
  * 在平台帧的一笔事务里调。`keepOwn`：凭他原来的登录请的照做，看不出的不做；群里问的从来不记是凭哪种登录，都算看不出
@@ -144,7 +157,7 @@ async function stillSettling(
   return live !== undefined;
 }
 
-/** 招聘人那边跟着的卡也停住（`holdAskedCard`）。招聘人自己又交代了、还没做完的不停。 */
+/** 招聘人那边跟着的卡也停住（`holdAskedCard`）。这张卡最后一轮是招聘人自己交代的不停，做完了没交的也是。 */
 async function holdAskedCards(
   transaction: Handle,
   userId: string,
@@ -171,6 +184,18 @@ async function holdAskedCards(
     .for("update");
   for (const { id, tenantId, threadId, agentId, runId } of followed) {
     if (!threadId || !agentId) continue;
+    const lane = and(
+      eq(acpTurns.tenantId, tenantId),
+      eq(acpTurns.threadId, threadId),
+      eq(acpTurns.agentId, agentId),
+      ofCard(id),
+    );
+    const [last] = await transaction
+      .select({ byHirer: sql<boolean>`${askedByHirer}` })
+      .from(acpTurns)
+      .where(and(lane, ne(acpTurns.status, "cancelled")))
+      .orderBy(desc(acpTurns.createdAt))
+      .limit(1);
     const open = await transaction
       .select({
         turnId: acpTurns.turnId,
@@ -179,14 +204,9 @@ async function holdAskedCards(
       })
       .from(acpTurns)
       .where(
-        and(
-          eq(acpTurns.tenantId, tenantId),
-          eq(acpTurns.threadId, threadId),
-          eq(acpTurns.agentId, agentId),
-          notInArray(acpTurns.status, [...FINAL_ACP_TURN_STATUSES]),
-        ),
+        and(lane, notInArray(acpTurns.status, [...FINAL_ACP_TURN_STATUSES])),
       );
-    if (open.some(({ byHirer }) => byHirer)) continue;
+    if (last?.byHirer || open.some(({ byHirer }) => byHirer)) continue;
     await holdAskedCard(
       transaction,
       tenantId,

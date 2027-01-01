@@ -496,7 +496,9 @@ export function blockedRound(
     return { lastStep: null, voided: true };
   if (ended?.kind !== "run_failed") return null;
   if (reason === "reassigned" || reason === "superseded") return null;
-  if (reason === "account_cut") return { lastStep: null, voided: true };
+  // `goesOn`：断开的是请员工做事的同事，正在做的这一轮照常做完，还没有停下。
+  if (reason === "account_cut")
+    return ended.detail?.goesOn ? null : { lastStep: null, voided: true };
   /*
    * 交接和 `run_failed` 在同一个事务里写，时刻相同，同一时刻的先后服务器按 id（随机）排，所以交接可能排在
    * 前面：按 `runId` 在整条流水里找。老数据没有 `runId` 时只认它后面的那一行。
