@@ -73,6 +73,11 @@ export type HandoffWork = {
    * is delivered the old way, by running the asking Bot on `task`.
    */
   answer?: string;
+  /**
+   * Which answer this is, when it was not the hop's own: the same words said about a second step are a
+   * second line where they are told, and the same answer told again is not.
+   */
+  answerId?: string;
 };
 
 export type HandoffDelivery = {

@@ -15,20 +15,21 @@ import { and, eq, inArray, isNull } from "drizzle-orm";
 import { Observable } from "rxjs";
 import {
   mintRunAssertion,
+  RUN_ASSERTION_PROP,
   type RunAssertion,
   readApprovedRunAssertion,
+  readRunAssertion,
+  runAssertionIn,
 } from "../src/agents/callback-token";
 import { HANDOFF_KIND } from "../src/agents/handoff";
 import { createLaterAnswers } from "../src/agents/handoff-home";
 import { startHandoffDelivery } from "../src/agents/handoff-wiring";
 import { createBotLifecycleStore } from "../src/agents/lifecycle";
 import { createAgentProfileStore } from "../src/agents/profile-store";
+import { createRunSigner } from "../src/agents/run-signing";
 import { runSources } from "../src/agents/run-source";
 import { createApprovedActionExecutor } from "../src/approvals/execute";
-import {
-  CONTINUATION_FAILED,
-  createApprovalResumeTick,
-} from "../src/approvals/resume-sweep";
+import { createApprovalResumeTick } from "../src/approvals/resume-sweep";
 import { createApprovalStore } from "../src/approvals/store";
 import {
   type ApprovalContinuation,
@@ -53,6 +54,12 @@ import {
 import { createResponsibilityStore } from "../src/responsibilities/store";
 import { asPlatform, runAsTenant } from "../src/tenant/context";
 import { createWorkQueue } from "../src/work/queue";
+import {
+  AccountCutError,
+  configureSignIn,
+  forEveryone,
+  STARTED_TURN_CUT_REASONS,
+} from "../src/xiongbao-account/sign-in";
 import { testDatabaseUrl } from "./support/database";
 import { groupWorld } from "./support/group-world";
 import {
@@ -349,17 +356,17 @@ async function office(
   const allow = (id: string, then?: () => Promise<unknown>) =>
     answer(id, "allow_once", then);
   /** 员工把活交给同事；同事停下来问，返回那一条。 */
-  const handed = async () => {
+  const handed = async (which = "asked") => {
     await as(() =>
       queue.offer({
         kind: HANDOFF_KIND,
-        key: `asked-${w.id}:${w.bot}`,
+        key: `${which}-${w.id}:${w.bot}`,
         payload: {
           fromBotId: asking.agentId,
           toBotId: w.bot,
           actorId: w.id,
           threadId: asking.threadId,
-          runId: `asked-${w.id}`,
+          runId: `${which}-${w.id}`,
           depth: 1,
           task: "把信寄了",
           toName: "同事",
@@ -479,42 +486,91 @@ test("允许以后，同事那一步照做，说的话回到本人问的那段�
   }
 }, 30_000);
 
-test("过了很久才接着做，又要问一次：本人问的那段对话收得到通知，再允许也照做，话只说一次", async () => {
-  const w = await world("mail");
-  const at = await direct(w);
-  // 记录是一天以前签的：正在跑的一轮凭它办事只有十分钟，本人答得再晚也还凭它认得出是哪段对话。
-  const o = await office(w, at.asking, {
-    mine: (signed) =>
-      mintRunAssertion(readRun(signed) as RunAssertion, KEY, Date.now() - DAY),
-  });
-  try {
-    const { id } = await o.handed();
-    o.next.step = (snapshot) =>
-      o.as(() =>
-        o.asks("b@example.test", {
-          runId: randomUUID(),
-          threadId: snapshot.threadId,
-          forwardedProps: snapshot.forwardedProps,
-          cardRef: snapshot.cardRef ?? snapshot.runId,
-        }),
-      );
-    await o.allow(id);
-    const again = await o.pending();
-    expect(again?.id).toBeString();
-    expect(o.notified.map(({ threadId }) => threadId)).toEqual([
-      at.asking.threadId,
-      at.asking.threadId,
-    ]);
-    await o.allow(again?.id as string);
-    await o.quiet();
-    expect({ sent: o.sent, heard: await at.heard() }).toEqual({
-      sent: ["a@example.test", "b@example.test"],
-      heard: [ANSWER],
+/** 接着做的那一轮带着的记录：内置的员工照旧带着原来那份；外面框架里的员工每一轮重签一份。 */
+const carries: [string, (w: World, turn: ApprovalContinuation) => unknown][] = [
+  ["内置的员工", (_w, turn) => runAssertionIn(turn.forwardedProps)],
+  [
+    "外面框架里的员工",
+    (w, turn) =>
+      createRunSigner(KEY)(w.id)(
+        w.bot,
+        randomUUID(),
+        turn.threadId,
+        runAssertionIn(turn.forwardedProps),
+      ),
+  ],
+];
+for (const [who, signed] of carries)
+  test(`${who}过了很久才接着做，又要问一次：本人问的那段对话收得到通知，再允许也照做，话只说一次`, async () => {
+    const w = await world("mail");
+    const at = await direct(w);
+    // 记录是一天以前签的：正在跑的一轮凭它办事只有十分钟，本人答得再晚也还凭它认得出是哪段对话。
+    const o = await office(w, at.asking, {
+      mine: (signed) =>
+        mintRunAssertion(
+          readRun(signed) as RunAssertion,
+          KEY,
+          Date.now() - DAY,
+        ),
     });
-  } finally {
-    await o.stop();
+    try {
+      const { id } = await o.handed();
+      o.next.step = (snapshot) =>
+        o.as(() =>
+          o.asks("b@example.test", {
+            runId: randomUUID(),
+            threadId: snapshot.threadId,
+            forwardedProps: { [RUN_ASSERTION_PROP]: signed(w, snapshot) },
+            cardRef: snapshot.cardRef ?? snapshot.runId,
+          }),
+        );
+      await o.allow(id);
+      const again = await o.pending();
+      expect(again?.id).toBeString();
+      expect(o.notified.map(({ threadId }) => threadId)).toEqual([
+        at.asking.threadId,
+        at.asking.threadId,
+      ]);
+      await o.allow(again?.id as string);
+      await o.quiet();
+      expect({ sent: o.sent, heard: await at.heard() }).toEqual({
+        sent: ["a@example.test", "b@example.test"],
+        heard: [ANSWER],
+      });
+    } finally {
+      await o.stop();
+    }
+  }, 30_000);
+
+test("外面框架里的员工隔了很久接着做，重签的记录还是那一次转交，凭它叫得动工具，收下的时刻照旧", () => {
+  const asked = Date.now() - DAY;
+  const hop: RunAssertion = {
+    botId: "colleague",
+    actorId: "person",
+    runId: "asked",
+    threadId: "asked-in",
+    depth: 2,
+    handoff: { key: "hop", owner: "server" },
+  };
+  const carried = mintRunAssertion(hop, KEY, asked);
+  const again = (actorId: string, botId: string) =>
+    readRunAssertion(
+      createRunSigner(KEY)(actorId)(botId, "now", "own-thread", carried),
+      KEY,
+    );
+  expect(again("person", "colleague")).toMatchObject({
+    ...hop,
+    acceptedAt: asked,
+  });
+  // 别人的、别的员工的，不算。
+  for (const other of [
+    again("somebody-else", "colleague"),
+    again("person", "somebody-else"),
+  ]) {
+    expect(other).toMatchObject({ runId: "now", threadId: "own-thread" });
+    expect(other).not.toHaveProperty("handoff");
   }
-}, 30_000);
+});
 
 test("做了那一步，接着往下没做完：本人问的那段对话听得到，那一步不重做", async () => {
   const w = await world("mail");
@@ -529,7 +585,28 @@ test("做了那一步，接着往下没做完：本人问的那段对话听得�
     await o.quiet();
     expect({ sent: o.sent, heard: await at.heard() }).toEqual({
       sent: ["a@example.test"],
-      heard: [CONTINUATION_FAILED],
+      // 交代的员工看不到那一步做过，要说清楚，不能只叫本人「让它接着做」。
+      heard: [forEveryone(STARTED_TURN_CUT_REASONS.done)],
+    });
+  } finally {
+    await o.stop();
+  }
+}, 30_000);
+
+test("做了那一步，接着往下时熊宝账号断开：本人自己的对话里说得出原因，也说那一步做了", async () => {
+  const w = await world("mail");
+  const at = await direct(w);
+  const o = await office(w, at.asking);
+  try {
+    const { id } = await o.handed();
+    o.next.step = async () => {
+      throw new AccountCutError();
+    };
+    await o.allow(id);
+    await o.quiet();
+    expect({ sent: o.sent, heard: await at.heard() }).toEqual({
+      sent: ["a@example.test"],
+      heard: [STARTED_TURN_CUT_REASONS.done],
     });
   } finally {
     await o.stop();
@@ -655,22 +732,46 @@ for (const [what, mine] of notProof)
     }
   }, 30_000);
 
+/** 本人在多员工的对话里问了 Ada。`told`：同事说的话，群里读得到的。 */
+async function inGroup(w: World, withOthers = false) {
+  const group = await groupWorld(w, {
+    shared: withOthers,
+    names: ["Ada", "Grace", "Lin"],
+  });
+  if (withOthers) {
+    const mate = await world("mail");
+    await runAsTenant(w.id, () =>
+      group.groups.addMember(w.id, group.channel.id, {
+        email: `${mate.id}@example.test`,
+      }),
+    );
+  }
+  await group.say("@Ada 去问问同事");
+  await group.drain();
+  const [ada] = await runAsTenant(w.id, () =>
+    database
+      .select()
+      .from(groupBotThreads)
+      .where(eq(groupBotThreads.channelId, group.channel.id)),
+  );
+  if (!ada) throw new Error("群里的员工还没有自己的对话");
+  const told = async () =>
+    (
+      await runAsTenant(w.id, () =>
+        database
+          .select({ id: groupMessages.id, text: groupMessages.text })
+          .from(groupMessages)
+          .where(eq(groupMessages.channelId, group.channel.id))
+          .orderBy(groupMessages.createdAt),
+      )
+    ).flatMap(({ id, text }) => (id.startsWith("handoff:") ? [text] : []));
+  return { group, ada, told };
+}
+
 for (const out of ["都还在", "问的那位员工被移出了群"] as const)
   test(`在多员工对话里问的，${out}`, async () => {
     const w = await world("mail");
-    const group = await groupWorld(w, {
-      shared: false,
-      names: ["Ada", "Grace", "Lin"],
-    });
-    await group.say("@Ada 去问问同事");
-    await group.drain();
-    const [ada] = await runAsTenant(w.id, () =>
-      database
-        .select()
-        .from(groupBotThreads)
-        .where(eq(groupBotThreads.channelId, group.channel.id)),
-    );
-    if (!ada) throw new Error("群里的员工还没有自己的对话");
+    const { group, ada, told } = await inGroup(w);
     const o = await office(w, ada, { groups: group.groups });
     try {
       const { id } = await o.handed();
@@ -680,15 +781,7 @@ for (const out of ["都还在", "问的那位员工被移出了群"] as const)
         );
       await o.allow(id);
       await o.quiet();
-      const told = (
-        await o.as(() =>
-          database
-            .select({ id: groupMessages.id, text: groupMessages.text })
-            .from(groupMessages)
-            .where(eq(groupMessages.channelId, group.channel.id)),
-        )
-      ).flatMap(({ id, text }) => (id.startsWith("handoff:") ? [text] : []));
-      expect({ sent: o.sent, told }).toEqual(
+      expect({ sent: o.sent, told: await told() }).toEqual(
         out === "都还在"
           ? { sent: ["a@example.test"], told: [ANSWER] }
           : { sent: [], told: [] },
@@ -697,3 +790,76 @@ for (const out of ["都还在", "问的那位员工被移出了群"] as const)
       await o.stop();
     }
   }, 30_000);
+
+test("在群里问的，做了那一步以后熊宝账号断开：群里说做了，不说是谁的账号停用了", async () => {
+  const w = await world("mail");
+  const { group, ada, told } = await inGroup(w);
+  const o = await office(w, ada, { groups: group.groups });
+  try {
+    const { id } = await o.handed();
+    o.next.step = async () => {
+      throw new AccountCutError();
+    };
+    await o.allow(id);
+    await o.quiet();
+    const said = await told();
+    expect({ sent: o.sent, said }).toEqual({
+      sent: ["a@example.test"],
+      said: [forEveryone(STARTED_TURN_CUT_REASONS.done)],
+    });
+    expect(said.join()).not.toContain("熊宝账号");
+  } finally {
+    await o.stop();
+  }
+}, 30_000);
+
+test("在群里问了同一位同事两次，两次说的话一样：两次都说，同一次再说一遍的不算", async () => {
+  const w = await world("mail");
+  const { group, ada, told } = await inGroup(w);
+  const o = await office(w, ada, { groups: group.groups });
+  try {
+    for (const which of ["first", "second"]) {
+      await o.allow((await o.handed(which)).id);
+      await o.quiet();
+    }
+    expect({ sent: o.sent, told: await told() }).toEqual({
+      sent: ["a@example.test", "a@example.test"],
+      told: [ANSWER, ANSWER],
+    });
+    const again = {
+      threadId: ada.threadId,
+      actorId: w.id,
+      agentId: w.bot,
+      text: "又说一遍",
+      answerId: "the-same",
+    };
+    for (let n = 0; n < 2; n += 1)
+      await o.as(() => group.groups.announceHandoff(again));
+    expect(await told()).toEqual([ANSWER, ANSWER, again.text]);
+  } finally {
+    await o.stop();
+  }
+}, 30_000);
+
+test("有别人的群里问的，话正要带回去时本人的账号停用又恢复：和当场答完的一样，不再发进群", async () => {
+  configureSignIn({ database, accountOnly: true });
+  const w = await world("bound");
+  const { group, ada, told } = await inGroup(w, true);
+  const o = await office(w, ada, { groups: group.groups });
+  try {
+    const { id } = await o.handed();
+    o.next.step = async () => {
+      await w.bear(true);
+      await w.bear(false);
+    };
+    await o.allow(id);
+    await o.quiet();
+    expect({ sent: o.sent, told: await told() }).toEqual({
+      sent: ["a@example.test"],
+      told: [],
+    });
+  } finally {
+    await o.stop();
+    configureSignIn({ database });
+  }
+}, 30_000);

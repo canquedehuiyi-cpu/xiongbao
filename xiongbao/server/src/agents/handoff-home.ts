@@ -5,7 +5,8 @@ import type { WorkQueue } from "../work/queue";
 import type { RunAssertion } from "./callback-token";
 import { HANDOFF_KIND } from "./handoff";
 import { answerGoingHome } from "./handoff-runner";
-import { botNamesFrom } from "./handoff-wiring";
+import { answerIsSharedIn, botNamesFrom } from "./handoff-wiring";
+import { workVoided } from "./lifecycle";
 import type { RunSource } from "./run-source";
 
 /**
@@ -19,6 +20,7 @@ export function createLaterAnswers(deps: {
   readRun: (carried: unknown) => RunAssertion | null;
   sourceFor: (run: RunAssertion) => Promise<RunSource | null>;
 }) {
+  const shared = answerIsSharedIn(deps.database);
   return async (input: {
     action: ApprovalAction;
     /** The same for the same answer, so that one told again is told once. */
@@ -33,24 +35,32 @@ export function createLaterAnswers(deps: {
       source.botId,
       action.botId,
     ]);
+    const work = {
+      fromBotId: source.botId,
+      toBotId: action.botId,
+      actorId: action.actorId,
+      threadId: run.threadId,
+      runId: action.runId,
+      depth: run.depth ?? 0,
+      ...(run.initiator ? { initiator: run.initiator } : {}),
+      fromName: names.get(source.botId),
+      toName: names.get(action.botId),
+      task: "A step that waited for the person's answer.",
+    };
+    // Its person's account was disabled since they answered, back by now or not, and others read it there:
+    // a hop's own answer is not posted then either (`offInGroup`).
+    if (
+      (await workVoided(work.actorId)) &&
+      (await shared({ ...work, answerIn: work.threadId }).catch(() => false))
+    )
+      return;
     await deps.queue.offer({
       kind: HANDOFF_KIND,
       key: `relay:approved:${input.key}`,
-      payload: answerGoingHome(
-        {
-          fromBotId: source.botId,
-          toBotId: action.botId,
-          actorId: action.actorId,
-          threadId: run.threadId,
-          runId: action.runId,
-          depth: run.depth ?? 0,
-          ...(run.initiator ? { initiator: run.initiator } : {}),
-          fromName: names.get(source.botId),
-          toName: names.get(action.botId),
-          task: "A step that waited for the person's answer.",
-        },
-        input.text,
-      ),
+      payload: {
+        ...answerGoingHome(work, input.text),
+        answerId: input.key,
+      },
     });
   };
 }
