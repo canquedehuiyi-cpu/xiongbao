@@ -1,4 +1,4 @@
-import { and, desc, eq, isNull, notExists, sql } from "drizzle-orm";
+import { and, desc, eq, inArray, isNull, notExists, sql } from "drizzle-orm";
 import { ownerTenantOfBot } from "../agents/bot-owner";
 import { createAuditStore, recordAuditEvent } from "../audit";
 import type { Database } from "../db/client";
@@ -29,6 +29,7 @@ import {
   reviewNeeded,
   SIGN_IN_AGAIN,
 } from "../xiongbao-account/sign-in";
+import { answerOf } from "./answer";
 import {
   requestColumns,
   ruleAccount,
@@ -584,6 +585,41 @@ export function createApprovalStore(
         )
         .limit(1);
       return Boolean(row);
+    },
+    async stepAnswers(owner, threadId, calls) {
+      const answers = new Map<string, string | null>();
+      if (!calls.length) return answers;
+      const { action } = approvalRequests;
+      // 外部员工的一步，对话里用的是它自己的那个编号，审批另有一个（`agents/acp/permissions.ts`）。
+      const call = sql<string>`case when ${action}->>'toolRef' like 'acp/%'
+        then ${action}#>>'{target,acp,toolCallId}' else ${approvalRequests.toolCallId} end`;
+      const rows = await database
+        .select({
+          call,
+          toolRef: sql<string>`${action}->>'toolRef'`,
+          effect: sql<string>`${action}->>'effect'`,
+          status: approvalRequests.status,
+          decision: approvalRequests.decision,
+          result: approvalRequests.result,
+          consumedAt: approvalRequests.consumedAt,
+        })
+        .from(approvalRequests)
+        .where(
+          and(
+            eq(approvalRequests.ownerUserId, owner),
+            sql`${action}->>'threadId' = ${threadId}`,
+            inArray(call, [...calls]),
+          ),
+        )
+        .orderBy(desc(approvalRequests.createdAt));
+      for (const { call, ...request } of rows) {
+        // 外部员工的决定以后没有「了结」这一步，结果在它自己那一轮里：只在还等着时算。
+        if (isAcpAction(request) && request.status !== "pending") continue;
+        const answer = answerOf(request);
+        // 同一步问过两回：有一回还没定就还在等；都定了，照后来那回说。
+        if (answer === null || !answers.has(call)) answers.set(call, answer);
+      }
+      return answers;
     },
     async revoke(owner, id) {
       const rows = await database

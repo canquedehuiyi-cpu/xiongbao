@@ -150,6 +150,7 @@ test("only what stands in for an answer says nothing of the step", () => {
     '{"waiting":true}',
     outcomes.UNANSWERED,
     outcomes.NO_ANSWER_YET,
+    outcomes.NOT_RUN_WHILE_WAITING,
   ])
     expect(outcomes.saysNothingOfTheStep(nothing)).toBe(true);
   for (const said of [
@@ -158,7 +159,7 @@ test("only what stands in for an answer says nothing of the step", () => {
     "{not json",
     "null",
     DECLINED_BY_PERSON,
-    outcomes.NOT_RUN_WHILE_WAITING,
+    outcomes.OUTCOME_UNKNOWN,
     undefined,
     [{ type: "text", text: "" }],
   ])

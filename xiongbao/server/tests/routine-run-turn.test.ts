@@ -3,6 +3,7 @@ import type { BaseEvent, Message, RunAgentInput } from "@ag-ui/client";
 import { AbstractAgent, EventType } from "@ag-ui/client";
 import {
   DECLINED_BY_PERSON,
+  NO_ANSWER_YET,
   NOT_RUN_WHILE_WAITING,
 } from "@xiongbao/shared/approval-outcomes";
 import {
@@ -113,6 +114,8 @@ const answers: Driver = ({ agent, observer }) => {
 
 function harness(options: {
   history?: HistoryRow[];
+  /** What the server knows of the steps the conversation has no result for. */
+  stepAnswers?: (calls: readonly string[]) => Map<string, string | null>;
   /** What the acquire call does. A thunk that throws, for the same reason `renew` is one. */
   acquireFails?: () => Error;
   drive?: Driver;
@@ -180,6 +183,25 @@ function harness(options: {
       order.push("getThreadMessages");
       return { messages: options.history ?? [] };
     },
+    ...(options.stepAnswers
+      ? {
+          stepAnswers: async (params: {
+            threadId: string;
+            userId: string;
+            calls: readonly string[];
+          }) => {
+            order.push("stepAnswers");
+            expect(params).toMatchObject({
+              threadId: THREAD_ID,
+              userId: OWNER,
+            });
+            return (
+              options.stepAnswers?.(params.calls) ??
+              new Map<string, string | null>()
+            );
+          },
+        }
+      : {}),
     ɵacquireThreadLock: async (params: {
       threadId: string;
       runId: string;
@@ -1412,6 +1434,166 @@ test("drawnComponents returns the charts that were drawn, never a refused or unk
   expect(drawnComponents(messages, new Set())).toEqual([]);
 });
 
+/*
+ * 微信里的一句话、例行任务到点：没有页面替它问。批准过的一步做成了，结果却没进对话，以前整步被拿掉，员工会再做一遍。
+ */
+describe("a turn without a page hears what became of earlier steps", () => {
+  const rows: HistoryRow[] = [
+    { id: "u1", role: "user", content: "Send it and save it." },
+    {
+      id: "a1",
+      role: "assistant",
+      toolCalls: [
+        { id: "mail", name: "send_email", args: "{}" },
+        { id: "save", name: "computer_write_file", args: "{}" },
+        { id: "look", name: "search", args: "{}" },
+      ],
+    },
+    { id: "u2", role: "user", content: "Hello?" },
+  ];
+  const told = (messages: unknown) =>
+    (
+      messages as { role: string; toolCallId?: string; content?: unknown }[]
+    ).flatMap((message) =>
+      message.role === "tool" ? [[message.toolCallId, message.content]] : [],
+    );
+
+  test("what was done is told as done, what is still waiting is not to be repeated, and only what was done is kept", async () => {
+    const asked: (readonly string[])[] = [];
+    const { run, calls } = harness({
+      history: rows,
+      stepAnswers: (steps) => {
+        asked.push(steps);
+        return new Map([
+          ["mail", "Sent to a@example.com."],
+          ["save", null],
+        ]);
+      },
+    });
+    await run();
+    expect(asked).toEqual([["mail", "save", "look"]]);
+    const [sent] = calls.runs;
+    expect(told(sent?.input.messages)).toEqual([
+      ["mail", "Sent to a@example.com."],
+      ["save", NO_ANSWER_YET],
+    ]);
+    expect(sent?.persistedInputMessages).toHaveLength(2);
+    expect(told(sent?.persistedInputMessages)).toEqual([
+      ["mail", "Sent to a@example.com."],
+    ]);
+  });
+
+  test("a result kept after the person's next words is still read beside its call", async () => {
+    const { run, calls, order } = harness({
+      history: [
+        ...rows.map((row) => ({
+          ...row,
+          toolCalls: row.toolCalls?.slice(0, 1),
+        })),
+        { id: "a2", role: "assistant", content: "Hi." },
+        { id: "t1", role: "tool", toolCallId: "mail", content: "Sent." },
+      ],
+      stepAnswers: () => new Map(),
+    });
+    await run();
+    expect(order).not.toContain("stepAnswers");
+    expect(
+      calls.runs[0]?.input.messages.slice(0, -1).map(({ id }) => id),
+    ).toEqual(["u1", "a1", "t1", "u2", "a2"]);
+  });
+
+  test("a turn whose conversation has every result asks nothing, and one that cannot ask runs all the same", async () => {
+    const healthy = harness({
+      history: THREE_ROWS,
+      stepAnswers: () => new Map(),
+    });
+    await healthy.run();
+    expect(healthy.order).not.toContain("stepAnswers");
+
+    const broken = harness({
+      history: rows,
+      stepAnswers: () => {
+        throw new Error("the database is away");
+      },
+    });
+    expect(await broken.run()).toEqual({
+      replyText: "Three things happened.",
+    });
+    // 问不到，不等于没做：叫员工别重复，下一轮再问。
+    expect(told(broken.calls.runs[0]?.input.messages)).toEqual([
+      ["mail", NO_ANSWER_YET],
+      ["save", NO_ANSWER_YET],
+      ["look", NO_ANSWER_YET],
+    ]);
+  });
+
+  const step = (id: string) => ({
+    id,
+    type: "function" as const,
+    function: { name: "computer_write_file", arguments: "{}" },
+  });
+  /** 第一步的卡片还等着，本人说了别的话，员工又问了第二步；现在接着第二步说。 */
+  const second = {
+    snapshot: {
+      runId: "run_second",
+      threadId: THREAD_ID,
+      toolCallId: "second",
+      toolName: "computer_write_file",
+      args: {},
+      messages: [
+        { id: "a1", role: "assistant", toolCalls: [step("first")] },
+        { id: "t1", role: "tool", toolCallId: "first", content: NO_ANSWER_YET },
+        { id: "u2", role: "user", content: "Save it too." },
+        {
+          id: "a2",
+          role: "assistant",
+          toolCalls: [step("second"), step("beside")],
+        },
+      ] as Message[],
+      state: {},
+      context: [],
+      forwardedProps: undefined,
+    },
+    result: { content: '{"ok":true}' },
+    messageId: "approval:request_2",
+  };
+
+  test.each([
+    ["is told of the others", "Sent to a@example.com.", true],
+    ["that cannot ask says what it knew", NO_ANSWER_YET, false],
+  ])(
+    "a turn picked up after one step %s, keeps the answer it was given, and stores no stand-in over a real one",
+    async (_name, first, canAsk) => {
+      const { run, calls } = harness({
+        ...(canAsk
+          ? {
+              stepAnswers: (steps: readonly string[]) => {
+                expect(steps).toEqual(["first", "beside"]);
+                return new Map([["first", first]]);
+              },
+            }
+          : {}),
+        continuation: second,
+      });
+      await run();
+      const [sent] = calls.runs;
+      expect(told(sent?.input.messages)).toEqual([
+        ["first", first],
+        ["second", '{"ok":true}'],
+        ["beside", NOT_RUN_WHILE_WAITING],
+      ]);
+      expect(sent?.persistedInputMessages?.map(({ id }) => id)).toEqual([
+        "a1",
+        ...(canAsk ? ["answer:first"] : []),
+        "u2",
+        "a2",
+        "approval:request_2",
+        "approval:request_2:beside",
+      ]);
+    },
+  );
+});
+
 describe("a turn picked up after the person decides one of several steps", () => {
   /*
    * A Bot fills in a form in one breath: four fields, four steps asked for at once. The first one
@@ -1515,6 +1697,130 @@ describe("a turn picked up after the person decides one of several steps", () =>
       "approval:request_1:call_email",
       "approval:request_1:call_plant",
       "approval:request_1:call_note",
+    ]);
+  });
+
+  /*
+   * 内置员工同时做一口气要的几步：停在 call_name 时，旁边不用问的几步可能已经做完了，结果在存着的对话里，停下时的
+   * 那一份里没有。说成「没有执行，需要就再做一遍」，员工就真的再做一遍。
+   */
+  test("a step that was done beside the one that waited is told as done, never to be run again", async () => {
+    const { run, calls } = harness({
+      continuation,
+      drive: waitsForEveryStep,
+      history: [
+        { id: "u1", role: "user", content: "Sign me up on this form." },
+        {
+          id: "a1",
+          role: "assistant",
+          toolCalls: asked.map((id) => ({
+            id,
+            name: "computer_type",
+            args: "{}",
+          })),
+        },
+        {
+          id: "stood",
+          role: "tool",
+          toolCallId: "call_plant",
+          content: NO_ANSWER_YET,
+        },
+        {
+          id: "done",
+          role: "tool",
+          toolCallId: "call_email",
+          content: '{"sent":true}',
+        },
+        // 等本人的这一步，答案由这一轮自己带着，存着的不作数。
+        {
+          id: "old",
+          role: "tool",
+          toolCallId: "call_name",
+          content: "an older answer",
+        },
+      ],
+    });
+    await run();
+    const [sent] = calls.runs;
+    const messages = sent?.input.messages as unknown as {
+      role: string;
+      toolCallId?: string;
+      content?: unknown;
+    }[];
+    expect(
+      messages
+        .filter((message) => message.role === "tool")
+        .map((message) => [message.toolCallId, message.content]),
+    ).toEqual([
+      ["call_email", '{"sent":true}'],
+      ["call_name", DECLINED_BY_PERSON],
+      ["call_plant", NOT_RUN_WHILE_WAITING],
+      ["call_note", NOT_RUN_WHILE_WAITING],
+    ]);
+    expect(sent?.persistedInputMessages?.map(({ id }) => id)).toEqual([
+      "approval:request_1",
+      "approval:request_1:call_plant",
+      "approval:request_1:call_note",
+    ]);
+  });
+
+  /** 停下时的那一份只到 call_name 自己为止：同一条消息里排在它后面的几步，只有存着的对话里有。 */
+  test("the steps asked for after the one that waited are known too, but one cut off half-way is not", async () => {
+    const [u1, a1] = continuation.snapshot.messages;
+    const { run, calls } = harness({
+      continuation: {
+        ...continuation,
+        snapshot: {
+          ...continuation.snapshot,
+          messages: [
+            u1,
+            { ...a1, toolCalls: a1?.toolCalls?.slice(0, 1) },
+          ] as Message[],
+        },
+      },
+      history: [
+        { id: "u1", role: "user", content: "Sign me up on this form." },
+        {
+          id: "a1",
+          role: "assistant",
+          toolCalls: asked.map((id) => ({
+            id,
+            name: "computer_type",
+            // 没有参数的工具，有的模型只传来空串；它已经做了，就不算写了一半。
+            args:
+              id === "call_note"
+                ? '{"text":"Hel'
+                : id === "call_email"
+                  ? ""
+                  : "{}",
+          })),
+        },
+        {
+          id: "done",
+          role: "tool",
+          toolCallId: "call_email",
+          content: '{"sent":true}',
+        },
+      ],
+    });
+    await run();
+    const sent = calls.runs[0]?.input.messages as unknown as {
+      role: string;
+      toolCalls?: { id: string }[];
+      toolCallId?: string;
+      content?: unknown;
+    }[];
+    expect(
+      sent.flatMap(({ toolCalls }) => toolCalls ?? []).map(({ id }) => id),
+    ).toEqual(["call_name", "call_email", "call_plant"]);
+    expect(
+      sent
+        .filter((message) => message.role === "tool")
+        .map((message) => [message.toolCallId, message.content]),
+    ).toEqual([
+      ["call_email", '{"sent":true}'],
+      ["call_name", DECLINED_BY_PERSON],
+      ["call_plant", NOT_RUN_WHILE_WAITING],
     ]);
   });
 

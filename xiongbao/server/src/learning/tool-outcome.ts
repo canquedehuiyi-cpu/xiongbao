@@ -1,3 +1,5 @@
+import { OUTCOME_UNKNOWN } from "@xiongbao/shared/approval-outcomes";
+
 /**
  * 一个工具的答复是不是说它没做成。复盘（`retrospect.ts`）和本地学习（`local-learning/evidence.ts`）读工具轨迹时
  * 共用这一条规则：成败只看答复的形状，不看内容里写了什么。
@@ -6,6 +8,8 @@
 export function answerFailed(content: string): boolean {
   const text = content.trim();
   if (!text) return false;
+  // 动了手，不知道做成没有：不能算做成。
+  if (text === OUTCOME_UNKNOWN) return true;
   if (/^(?:Refused\.|The vendor reported an error|Error\b|error:)/.test(text))
     return true;
   try {

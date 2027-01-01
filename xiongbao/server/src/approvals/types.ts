@@ -716,6 +716,14 @@ export type ApprovalStore = {
    * where every change asks first. Absent where there are no tasks.
    */
   asksEveryChange?(ownerUserId: string, threadId: string): Promise<boolean>;
+  /**
+   * 这段对话里的这几步（工具调用 id），问过本人的，各自该怎么答（`answer.ts`）；还没定的为 null，没问过的不在里面。
+   */
+  stepAnswers?(
+    ownerUserId: string,
+    threadId: string,
+    calls: readonly string[],
+  ): Promise<ReadonlyMap<string, string | null>>;
   policy?: ApprovalPolicyStore;
 };
 /** Whether an approval may be answered with "Always allow here". Shared with the browser. */

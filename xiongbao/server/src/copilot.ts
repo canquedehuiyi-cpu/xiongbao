@@ -86,6 +86,11 @@ import {
   verifyGuidance,
 } from "../../shared/verify";
 import {
+  WEB_CRAWL_TOOL,
+  WEB_FETCH_TOOL,
+  WEB_SEARCH_TOOL,
+} from "../../shared/web-tools";
+import {
   ACP_UNAVAILABLE_REASON,
   type DeviceAcpEmployee,
   deviceAcpAgentFor,
@@ -1479,6 +1484,7 @@ export function builtInAgentConfiguration(
                       ? { signal: execution.abortSignal }
                       : {}),
                   }),
+                onlyReads(tools.find((granted) => granted.name === tool.name)),
               ),
           })),
           // Each search is a step of its own, so a run that searches gets two more.
@@ -1494,6 +1500,16 @@ export function builtInAgentConfiguration(
         }
       : {}),
   };
+}
+
+/** 只读、不改东西的一步：半路断了，再读一次就是。 */
+function onlyReads(tool: GrantedTool | undefined): boolean {
+  return (
+    tool?.reads === true ||
+    tool?.name === WEB_SEARCH_TOOL ||
+    tool?.name === WEB_FETCH_TOOL ||
+    tool?.name === WEB_CRAWL_TOOL
+  );
 }
 
 /** One of the computer's own tools, which the surface offers by these names (`computer/schema.ts`). */

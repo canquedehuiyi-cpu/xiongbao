@@ -9,6 +9,7 @@ import {
   type RunAgentInput,
   structuredClone_,
 } from "@ag-ui/client";
+import { OUTCOME_UNKNOWN } from "@xiongbao/shared/approval-outcomes";
 import { Observable, Subject, type Subscription, tap } from "rxjs";
 import { withApprovalContext } from "./continuation";
 import {
@@ -27,6 +28,11 @@ type NativeRun = {
   input: RunAgentInput;
   waiting?: HeadlessToolSuspension;
   pending: Set<Promise<unknown>>;
+  /**
+   * 已经动手、流里还没有说出结果的那几步，各自现在该怎么说：做完了的是它的结果，还在做的是「结果不明」。停下来等本人
+   * 以后流就断了，由 `suspend` 放进对话；等的时候被停止，由 `abort` 放。
+   */
+  results: Map<string, () => string>;
   abort(): void;
   /**
    * Settles once this middleware has reached the call's TOOL_CALL_END, with the conversation as of
@@ -86,12 +92,23 @@ export function withinNativeRun<A extends unknown[], R>(
   };
 }
 
+/** 一步的结果写进对话的样子，和内置员工自己写的一样（`@copilotkit/runtime` 的 `tool-result`）。 */
+function resultText(output: unknown): string {
+  try {
+    return JSON.stringify(output) ?? "null";
+  } catch {
+    return "[Unserializable tool result]";
+  }
+}
+
 export async function executeNativeApprovalTool<T>(
   name: string,
   args: unknown,
   toolCallId: string | undefined,
   initiator: AuditInitiator | undefined,
   execute: () => Promise<T>,
+  /** 这一步只读，不改东西：半路断了，再读一次就是，不用说「结果不明」。 */
+  onlyReads = false,
 ): Promise<T> {
   const run = nativeRuns.getStore();
   if (!run || !toolCallId) return execute();
@@ -119,9 +136,30 @@ export async function executeNativeApprovalTool<T>(
     forwardedProps: run.input.forwardedProps,
     initiator,
   };
-  const pending = Promise.resolve().then(() =>
-    withApprovalContext(continuation, execute),
-  );
+  const halfWay = () => {
+    if (onlyReads) run.results.delete(toolCallId);
+    else run.results.set(toolCallId, () => OUTCOME_UNKNOWN);
+  };
+  halfWay();
+  const pending = Promise.resolve()
+    .then(() => withApprovalContext(continuation, execute))
+    .then(
+      (output) => {
+        run.results.set(toolCallId, () => resultText(output));
+        return output;
+      },
+      (error) => {
+        if (error instanceof HeadlessToolSuspension)
+          run.results.delete(toolCallId);
+        // 停下时流一断，旁边还在做的步骤也收到停止信号。之后才报的错可能就是被它打断的，做没做成说不准。
+        else if (run.waiting) halfWay();
+        else {
+          const text = `Error: ${error instanceof Error ? error.message : String(error)}`;
+          run.results.set(toolCallId, () => text);
+        }
+        throw error;
+      },
+    );
   run.pending.add(pending);
   try {
     return await pending;
@@ -235,10 +273,29 @@ class NativeApprovalMiddleware extends Middleware {
           // A log line that cannot be written is not a reason to fail the call.
         }
       };
+      /*
+       * 同一口气要的别的步骤，停下以后流已经断了，结果没有人说。不说，接着说的那一轮就告诉员工「没有执行，需要就再做
+       * 一遍」，同一封邮件会发两次。
+       */
+      const sayResults = () => {
+        for (const [toolCallId, text] of run.results)
+          subscriber.next({
+            type: EventType.TOOL_CALL_RESULT,
+            messageId: crypto.randomUUID(),
+            toolCallId,
+            role: "tool",
+            content: text(),
+          } as BaseEvent);
+        run.results.clear();
+      };
       const run: NativeRun = {
         input,
         pending: new Set(),
-        abort: () => subscriber.complete(),
+        results: new Map(),
+        abort: () => {
+          if (run.waiting && !subscriber.closed) sayResults();
+          subscriber.complete();
+        },
         waitForCall(id, name) {
           if (captured.has(id)) return Promise.resolve(take(id));
           return new Promise<CallSnapshot>((resolve, reject) => {
@@ -296,6 +353,7 @@ class NativeApprovalMiddleware extends Middleware {
           subscription?.unsubscribe();
           await Promise.allSettled(run.pending);
           if (subscriber.closed) return;
+          sayResults();
           subscriber.next({
             type: EventType.CUSTOM,
             name: HEADLESS_WAITING_EVENT,
@@ -412,7 +470,11 @@ class NativeApprovalMiddleware extends Middleware {
       subscription = nativeRuns.run(run, () =>
         this.runNext(input, next).subscribe({
           next(event) {
-            if (!run.waiting) subscriber.next(event);
+            if (!run.waiting) {
+              if (event.type === EventType.TOOL_CALL_RESULT)
+                run.results.delete(event.toolCallId as string);
+              subscriber.next(event);
+            }
             reduce(event);
           },
           error: (error) => subscriber.error(error),

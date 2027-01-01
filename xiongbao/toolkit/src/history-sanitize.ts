@@ -8,7 +8,10 @@
  * importing the headless turn runner.
  */
 import type { Message, ToolCall } from "@ag-ui/client";
-import { saysNothingOfTheStep } from "@xiongbao/shared/approval-outcomes";
+import {
+  NO_ANSWER_YET,
+  saysNothingOfTheStep,
+} from "@xiongbao/shared/approval-outcomes";
 
 /** Whether a message said nothing at all — no text, no parts, nothing to show a person. */
 function isSilent(message: Message): boolean {
@@ -195,5 +198,94 @@ export function sanitizeSeededHistory(
     const { toolCallId } = message as { toolCallId?: string };
     if (toolCallId === undefined) return true;
     return surviving.has(toolCallId) && answerAt.get(toolCallId) === index;
+  });
+}
+
+/** 这段对话里还没有说出结果的那几步（工具调用 id）：一条答复都没有，或者只有占着位置的。 */
+export function callsWithoutResult(history: readonly Message[]): string[] {
+  const calls = new Set<string>();
+  for (const message of history)
+    for (const { id } of (message as { toolCalls?: ToolCall[] }).toolCalls ??
+      [])
+      calls.add(id);
+  for (const message of history) {
+    const { toolCallId, content } = message as {
+      toolCallId?: string;
+      content?: unknown;
+    };
+    if (toolCallId !== undefined && !saysNothingOfTheStep(content))
+      calls.delete(toolCallId);
+  }
+  return [...calls];
+}
+
+/**
+ * 每一步的结果放在它的调用后面，本人的下一句话以前：排在那句话后面的挪上来；对话里没有的，用 `known` 里的答案补上，
+ * 为 null 的还没有结果，叫员工别重复。都放对了的，原样返回。
+ *
+ * 问过本人的一步由服务器来做，接着说的那一轮把结果写进对话。本人先说了别的话，结果就排在那句话后面；那一轮被顶掉
+ * 了，结果就不在对话里。两种 `sanitizeSeededHistory` 都会把这一步整个拿掉：员工以为自己没做过，再做一遍。
+ */
+export function withAnswersInPlace(
+  history: Message[],
+  known: ReadonlyMap<string, string | null> = new Map(),
+): Message[] {
+  /** 还开着的调用，到本人的下一句话为止。 */
+  const open = new Set<string>();
+  const called = new Set<string>();
+  const inPlace = new Set<string>();
+  const late = new Map<string, Message>();
+  for (const message of history) {
+    const { role, toolCalls, toolCallId, content } = message as {
+      role: string;
+      toolCalls?: ToolCall[];
+      toolCallId?: string;
+      content?: unknown;
+    };
+    if (role === "user") open.clear();
+    for (const { id } of toolCalls ?? [])
+      if (!called.has(id)) {
+        called.add(id);
+        open.add(id);
+      }
+    if (toolCallId === undefined || saysNothingOfTheStep(content)) continue;
+    if (open.has(toolCallId)) inPlace.add(toolCallId);
+    else if (called.has(toolCallId) && !late.has(toolCallId))
+      late.set(toolCallId, message);
+  }
+  const answers = new Map<string, Message>();
+  for (const id of called) {
+    if (inPlace.has(id)) continue;
+    const answer = known.get(id);
+    const message =
+      late.get(id) ??
+      (answer === undefined
+        ? undefined
+        : ({
+            // 「还没有结果」另用一个编号：存着的对话不改已有的编号，用同一个，真正的答案以后就存不进去。
+            id: answer === null ? `no-answer-yet:${id}` : `answer:${id}`,
+            role: "tool",
+            toolCallId: id,
+            content: answer ?? NO_ANSWER_YET,
+          } as Message));
+    if (message) answers.set(id, message);
+  }
+  if (!answers.size) return history;
+  const placed = new Set<string>();
+  return history.flatMap((message) => {
+    const { toolCalls, toolCallId } = message as {
+      toolCalls?: ToolCall[];
+      toolCallId?: string;
+    };
+    if (toolCallId !== undefined && answers.has(toolCallId)) return [];
+    return [
+      message,
+      ...(toolCalls ?? []).flatMap(({ id }) => {
+        const answer = answers.get(id);
+        if (!answer || placed.has(id)) return [];
+        placed.add(id);
+        return [answer];
+      }),
+    ];
   });
 }

@@ -4202,8 +4202,13 @@ await startupLifecycle.run(async (startup) => {
     },
   });
 
-  const routineIntelligence: ThreadPlatform =
-    createLocalThreadPlatform(localThreadRunner);
+  const routineIntelligence: ThreadPlatform = {
+    ...createLocalThreadPlatform(localThreadRunner),
+    // 问过本人的一步，结果没进对话的，不开页面的轮次从审批上补（`approvals/answer.ts`）。
+    stepAnswers: async ({ threadId, userId, calls }) =>
+      (await storedApprovals.stepAnswers?.(userId, threadId, calls)) ??
+      new Map(),
+  };
 
   const routineAgentRunner: RunnerLike = localThreadRunner;
 

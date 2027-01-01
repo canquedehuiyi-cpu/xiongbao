@@ -220,7 +220,9 @@ test("a step that only queued for a computer that is away says so, and never rea
     queued,
     JSON.stringify({ path: "notes.txt", contents: "x" }),
   );
-  expect(text).toBe("已排队：保存文件notes.txt电脑当时不在线，连上以后再做");
+  expect(text).toBe(
+    "已排队：保存文件notes.txt电脑当时不在线，等它连上才做，结果写在后面",
+  );
   // 本机应用也会排队。
   expect(line("computer_app_call", queued)).toContain(
     "已排队：使用你电脑上的应用",

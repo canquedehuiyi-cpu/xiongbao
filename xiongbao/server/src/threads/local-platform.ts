@@ -3,6 +3,7 @@ import type {
   CopilotKitIntelligence as IntelligencePlatform,
   ThreadSummary,
 } from "@copilotkit/runtime/v2";
+import type { IntelligenceLike } from "@xiongbao/toolkit/run-turn";
 import { eq } from "drizzle-orm";
 import type { ThreadReader } from "../channels/thread-routes";
 import type { Database } from "../db/client";
@@ -26,7 +27,8 @@ export type ThreadPlatform = Pick<
   | "ɵacquireThreadLock"
   | "ɵrenewThreadLock"
   | "ɵcleanupThreadLock"
->;
+> &
+  Pick<IntelligenceLike, "stepAnswers">;
 
 type PlatformMessageRow = Awaited<
   ReturnType<IntelligencePlatform["getThreadMessages"]>

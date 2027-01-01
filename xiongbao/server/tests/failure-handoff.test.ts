@@ -245,7 +245,7 @@ describe("lastStepsOf / writtenFilesOf", () => {
       text.split("\n").find((each) => each.includes(tool));
     expect(line("computer_list_files")).toEndWith("：成功");
     expect(line("computer_write_file")).toEndWith(
-      "：电脑不在线，已排队，还没做，连上以后会做",
+      "：电脑当时不在线，只排了队，做没做请先核对",
     );
     expect(line("mcp__mail__send")).toEndWith("：成功");
     expect(text).toContain("留下的文件：没有");
