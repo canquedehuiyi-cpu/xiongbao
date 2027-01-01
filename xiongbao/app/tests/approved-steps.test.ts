@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { acpCardOf } from "@/components/channels/acp-cards";
 import { type ApprovalInboxData, approvedSteps } from "@/lib/approvals";
 
 const request = (
@@ -52,6 +53,29 @@ test("an external employee's step goes by the id the conversation uses, and wait
   expect(
     steps(inbox(acp("pending", "a"), acp("approved", "b"), acp("denied", "c"))),
   ).toEqual({ waiting: ["a"], over: [] });
+});
+
+test("what counts as an external employee's step is what its card says", () => {
+  for (const toolRef of ["acp/execute", "gmail"])
+    for (const target of [
+      null,
+      "text",
+      [],
+      {},
+      { acp: null },
+      { acp: "text" },
+      { acp: [] },
+      { acp: {} },
+      { acp: { toolCallId: 7 } },
+      { acp: { toolCallId: "" } },
+      { acp: { toolCallId: "its-own" } },
+    ]) {
+      const card = acpCardOf({ toolRef, target });
+      const call = card ? card.toolCallId : "the-action";
+      expect(
+        steps(inbox(request("pending", "the-action", { toolRef, target }))),
+      ).toEqual({ waiting: call ? [call] : [], over: [] });
+    }
 });
 
 test("no inbox, or no conversation, says nothing", () => {
