@@ -57,7 +57,7 @@ type Provider = keyof typeof APPS;
 /**
  * 那边的服务。收到「执行」以后怎么答由每条测试定。`asked`：收到了几次。没等到答复也不自己再问一次，那会再做一遍。
  */
-let answers: (out: ServerResponse) => void = () => undefined;
+let answers: (out: ServerResponse) => unknown = () => undefined;
 let asked = 0;
 const json = (out: ServerResponse, status: number, body: unknown) => {
   out.writeHead(status, { "content-type": "application/json" });
@@ -162,10 +162,13 @@ afterAll(async () => {
   await tearDown();
 });
 
+/** 正在用这个动作的人。 */
+let user: Awaited<ReturnType<typeof world>>;
 /** 员工用了一次这个动作，账号随后停用又恢复：员工看到的答复，和卡上怎么说。 */
 async function voidedAfter(provider: Provider, connected = true) {
   asked = 0;
   const w = await world();
+  user = w;
   const { id, name, toolkit } = APPS[provider];
   const store = createPluginStore({
     brokerProvider: provider,
@@ -302,6 +305,30 @@ for (const provider of ["composio", "arcade"] as const)
     expect(asked).toBe(0);
     expect(answer).toStartWith("Refused.");
     expect(cards).toEqual([{ status: "failed", why: VOIDED_REASON }]);
+  }, 30_000);
+
+test("arcade：那边忙，没有收下（429）：等一下再交给它，只做成一次", async () => {
+  answers = (out) =>
+    asked < 3
+      ? json(out, 429, { message: "Too many requests" })
+      : json(out, 200, { success: true, output: { value: { id: "evt-1" } } });
+  const { answer, cards } = await voidedAfter("arcade");
+  expect(asked).toBe(3);
+  expect(answer).toContain("evt-1");
+  expect(cards).toEqual([{ status: "failed", why: maybe }]);
+}, 30_000);
+
+for (const back of [false, true])
+  test(`arcade：那边忙，没有收下，等着再交给它的时候账号停用${back ? "又恢复" : ""}：不再交给它`, async () => {
+    answers = async (out) => {
+      if (asked > 1)
+        return json(out, 200, { success: true, output: { value: {} } });
+      await user.ban();
+      if (back) await user.back();
+      json(out, 429, { message: "Too many requests" });
+    };
+    await voidedAfter("arcade");
+    expect(asked).toBe(1);
   }, 30_000);
 
 test("只查一查的动作，那边正忙：再问到有答复为止，照旧请本人重新交代", async () => {

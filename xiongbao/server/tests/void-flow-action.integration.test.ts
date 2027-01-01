@@ -1,14 +1,30 @@
 /**
  * 流程里直接调用应用的一步（发一封邮件）：没有员工的轮次，也不用问本人，所以既没有步骤可查，也没有审批记录。邮件发了以后账号停用
- * 又恢复，流程和这一步不能只说「请重新交代」，再起一遍就会再发一封。套在里面的流程发的，外面的也要说。
+ * 又恢复，流程和这一步不能只说「请重新交代」，再起一遍就会再发一封。套在里面的流程发的，外面的也要说；从没做成的那一步
+ * 重来的，上一次做过的也要说。
  *
  * 真的：流程、动作步骤、对话运行器、数据库、看板、停用和恢复。假的：应用那头（只数发了几次）和员工说的话。
  */
 import { afterAll, beforeAll, expect, test } from "bun:test";
 import { randomUUID } from "node:crypto";
+import {
+  AbstractAgent,
+  type BaseEvent,
+  EventType,
+  type RunAgentInput,
+} from "@ag-ui/client";
 import { and, eq, like } from "drizzle-orm";
+import { concat, type Observable, of, throwError } from "rxjs";
 import { checkRunningTurnsForTests } from "../src/agents/lifecycle";
-import { mcpServers, mcpTools, tasks } from "../src/db/schema";
+import { currentApprovalContext } from "../src/approvals/types";
+import { HeadlessToolSuspension } from "../src/computer/headless-tools";
+import {
+  approvalRequests,
+  groupTaskRuns,
+  mcpServers,
+  mcpTools,
+  tasks,
+} from "../src/db/schema";
 import { createActionStepRunner } from "../src/pipeline/action-step";
 import { createPipelineStore } from "../src/pipeline/store";
 import { createPipelineStepRunner } from "../src/pipeline/turn-channel";
@@ -98,6 +114,8 @@ async function flowsOf(
   app: () => Promise<Answer> = async () => ({ text: "好了", isError: false }),
 ) {
   const agent = new SaysHalf({ agentId: w.bot });
+  /** 头几轮由谁做；用完以后都是说到一半停住的那位。 */
+  const first: AbstractAgent[] = [];
   const canUse = async (who: string) => !(await isAccessRevoked(database, who));
   const sent: string[] = [];
   const pipeline = createPipelineStore({
@@ -117,7 +135,7 @@ async function flowsOf(
     executeStep: createPipelineStepRunner({
       runTurn: createTurnRunner({
         ...w.ports,
-        buildAgentFor: async () => agent,
+        buildAgentFor: async () => first.shift() ?? agent,
         toolsForTurn: async () => [],
       }),
     }),
@@ -151,7 +169,18 @@ async function flowsOf(
       revision: flow.revision,
       inputs: { customer: "a@example.test" },
     });
+    return seen(flow, runId as string);
+  };
+  /** 从没做成的那一步重来。 */
+  const again = async (flow: { id: string }, runId: string) => {
+    const { newRunId } = await flows.retry(w.id, w.id, flow.id, runId, {
+      requestId: randomUUID(),
+    });
+    return seen(flow, newRunId as string);
+  };
+  const seen = (flow: { id: string }, runId: string) => {
     return {
+      runId,
       steps: async () =>
         (await flows.run(w.id, flow.id, runId as string)).steps.map(
           ({ state, error }) => ({ state, error }),
@@ -175,7 +204,7 @@ async function flowsOf(
       await Promise.all(drives);
     }
   };
-  return { agent, save, start, over, sent };
+  return { agent, first, save, start, again, over, sent };
 }
 
 const MOMENTS = ["停用又马上恢复", "停下以后才恢复"] as const;
@@ -261,6 +290,261 @@ for (const when of MOMENTS) {
     );
   }, 30_000);
 }
+
+/** 没问本人就建了一个日程（`creates`），说完就好，或者随后出错。 */
+class Once extends AbstractAgent {
+  constructor(
+    w: World,
+    private readonly creates: boolean,
+    private readonly breaks: boolean,
+  ) {
+    super({ agentId: w.bot });
+  }
+  override run({ threadId, runId }: RunAgentInput): Observable<BaseEvent> {
+    const toolCallId = `make-${runId}`;
+    const messageId = `reply-${runId}`;
+    const made = [
+      {
+        type: EventType.TOOL_CALL_START,
+        toolCallId,
+        toolCallName: "calendar_create",
+      },
+      { type: EventType.TOOL_CALL_ARGS, toolCallId, delta: "{}" },
+      { type: EventType.TOOL_CALL_END, toolCallId },
+      {
+        type: EventType.TOOL_CALL_RESULT,
+        toolCallId,
+        messageId: `made-${runId}`,
+        role: "tool",
+        content: JSON.stringify({ ok: true, id: "evt-1" }),
+      },
+    ];
+    const said = [
+      { type: EventType.TEXT_MESSAGE_START, messageId, role: "assistant" },
+      { type: EventType.TEXT_MESSAGE_CONTENT, messageId, delta: "好了" },
+      { type: EventType.TEXT_MESSAGE_END, messageId },
+      { type: EventType.RUN_FINISHED, threadId, runId },
+    ];
+    const begun = of(
+      { type: EventType.RUN_STARTED, threadId, runId },
+      ...(this.creates ? made : []),
+    );
+    return concat(
+      begun,
+      this.breaks ? throwError(() => new Error("模型那头出错了")) : of(...said),
+    ) as Observable<BaseEvent>;
+  }
+}
+
+/** 第二步没做成，从这一步重来；做到一半停用又恢复。`before`：重来以前的每一轮由谁做，重来几次。 */
+async function againAndOut(
+  steps: (w: World, flows: Awaited<ReturnType<typeof flowsOf>>) => unknown,
+  before: (w: World) => AbstractAgent[],
+  times = 1,
+) {
+  const w = await world();
+  const flows = await flowsOf(w);
+  const { agent, first, save, start, again, over, sent } = flows;
+  const plan = (await steps(w, flows)) as object[];
+  first.push(...before(w));
+  const flow = await save("报价", plan);
+  let run = await start(flow);
+  for (let at = 0; at < times; at += 1) {
+    await over();
+    run = await again(flow, run.runId);
+  }
+  await agent.half;
+  await outAndBack(w, MOMENTS[0], agent.goOn, over);
+  const { steps: seen, card } = run;
+  return { sent, card: await card(), last: (await seen()).at(-1) };
+}
+const broke = (w: World) => new Once(w, false, true);
+const MADE = { id: "make", instruction: "建日程", outputKey: "made" };
+
+for (const [name, steps, before, times, sent, whole, step] of [
+  [
+    "第一步发了邮件",
+    (w) => [mail(w), noted(w)],
+    (w) => [broke(w)],
+    1,
+    [SEND],
+    maybe,
+    notDone,
+  ],
+  [
+    "第一步发了邮件，重来了两次",
+    (w) => [mail(w), noted(w)],
+    (w) => [broke(w), broke(w)],
+    2,
+    [SEND],
+    maybe,
+    notDone,
+  ],
+  [
+    "第一步员工建了日程",
+    (w) => [{ ...noted(w), ...MADE }, noted(w)],
+    (w) => [new Once(w, true, false), broke(w)],
+    1,
+    [],
+    maybe,
+    notDone,
+  ],
+  [
+    "没做成的那一步自己建过日程",
+    (w) => [noted(w)],
+    (w) => [new Once(w, true, true)],
+    1,
+    [],
+    maybe,
+    maybe,
+  ],
+  [
+    "里面的流程发了邮件",
+    async (w, { save }) => {
+      const inner = await save("发报价", [mail(w)]);
+      const nest = {
+        id: "nest",
+        kind: "flow",
+        targetFlowId: inner.id,
+        targetRevision: inner.revision,
+        inputMap: { customer: "customer" },
+        outputKey: "quoted",
+        resultKey: "sent",
+      };
+      return [nest, noted(w)];
+    },
+    (w) => [broke(w)],
+    1,
+    [SEND],
+    maybe,
+    notDone,
+  ],
+  [
+    "前面只查了查",
+    (w) => [mail(w, LOOK), noted(w)],
+    (w) => [broke(w)],
+    1,
+    [LOOK],
+    notDone,
+    notDone,
+  ],
+] as [
+  string,
+  Parameters<typeof againAndOut>[0],
+  Parameters<typeof againAndOut>[1],
+  number,
+  string[],
+  string,
+  string,
+][])
+  test(`从没做成的那一步重来，停用又恢复：${name}`, async () => {
+    const seen = await againAndOut(steps, before, times);
+    expect(seen.sent).toEqual(sent);
+    expect(seen.card).toEqual({ status: "failed", why: whole });
+    expect(seen.last?.state).toBe("failed");
+    expect(withoutWhoseAccount(seen.last?.error ?? "")).toBe(step);
+  }, 30_000);
+
+/** 外面的流程只有一步：起里面那个流程。里面的发了邮件，下一步没做成。 */
+test("从外面起里面那个流程的一步重来，里面又从头做时停用又恢复：里面那次的卡和那一步也说上一次发过", async () => {
+  const w = await world();
+  const { agent, first, save, start, again, over, sent } = await flowsOf(w);
+  const inner = await save("发报价", [
+    { ...noted(w), id: "look", outputKey: "looked" },
+    mail(w),
+    noted(w),
+  ]);
+  const outer = await save("接单", [
+    {
+      id: "nest",
+      kind: "flow",
+      targetFlowId: inner.id,
+      targetRevision: inner.revision,
+      inputMap: { customer: "customer" },
+      outputKey: "quoted",
+      resultKey: "logged",
+    },
+  ]);
+  first.push(new Once(w, false, false), broke(w));
+  const one = await start(outer);
+  await over();
+  const two = await again(outer, one.runId);
+  await agent.half;
+  await outAndBack(w, MOMENTS[0], agent.goOn, over);
+  expect(sent).toEqual([SEND]);
+  expect(await two.card()).toEqual({ status: "failed", why: maybe });
+  const [inside] = await runAsTenant(w.id, () =>
+    database
+      .select({ id: groupTaskRuns.id })
+      .from(groupTaskRuns)
+      .where(eq(groupTaskRuns.parentRunId, two.runId)),
+  );
+  const [card] = await runAsTenant(w.id, () =>
+    database
+      .select({ why: tasks.lastError })
+      .from(tasks)
+      .where(eq(tasks.runRef, inside?.id as string)),
+  );
+  expect(card?.why).toBe(maybe);
+}, 30_000);
+
+/** 发邮件那一步停下来，等本人批准。 */
+const asks = (w: World) => async (): Promise<Answer> => {
+  const id = randomUUID();
+  const runId = currentApprovalContext()?.runId as string;
+  await runAsTenant(w.id, () =>
+    database.insert(approvalRequests).values({
+      id,
+      ownerUserId: w.id,
+      runId,
+      toolCallId: "send",
+      actionDigest: id,
+      status: "pending",
+      action: {
+        kind: "tool",
+        toolRef: SEND,
+        effect: "write",
+        args: {},
+        threadId: runId,
+        botId: w.bot,
+      },
+    } as never),
+  );
+  throw new HeadlessToolSuspension("等你批准", {
+    kind: "approval",
+    approvalId: id,
+  } as never);
+};
+
+for (const [name, before] of [
+  ["停在批准上就停用了", asks],
+  [
+    "被我们自己挡下",
+    () => async () => {
+      throw new PluginRefusedError("这个工具没有授权。", null);
+    },
+  ],
+] as const)
+  test(`头一次${name}，从这一步重来又停在批准上，停用又恢复：什么都没发过，不说可能做过`, async () => {
+    const w = await world();
+    let app: () => Promise<Answer> = before(w);
+    const { save, start, again, over } = await flowsOf(w, () => app());
+    const flow = await save("报价", [mail(w)]);
+    const one = await start(flow);
+    await over();
+    if (before === asks) {
+      await w.ban();
+      await w.back();
+      expect(await one.card()).toEqual({ status: "failed", why: notDone });
+    }
+    app = asks(w);
+    const two = await again(flow, one.runId);
+    await over();
+    expect((await two.steps())[0]?.state).toBe("awaiting_action");
+    await w.ban();
+    await w.back();
+    expect(await two.card()).toEqual({ status: "failed", why: notDone });
+  }, 30_000);
 
 test("没有停用：应用没有答复，不说没有执行；被我们自己挡下的才这样说", async () => {
   const w = await world();

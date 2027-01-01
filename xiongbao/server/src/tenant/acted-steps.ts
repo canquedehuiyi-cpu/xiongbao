@@ -69,7 +69,8 @@ const mayGoOn = (tool: string, { outcome }: Step): boolean =>
 const AFTER_IT_BEGAN =
   /^Refused\. (?:Tool callback returned HTTP (?:408|409|5\d\d)|.*before the operation finished|Host access was stopped|The native host operation failed)/;
 
-/** What a computer says of a step that did not reach it, or that its page did not let happen. */
+/** Tools that work at a computer, and what it says of a step that did not reach it or its page did not let happen. */
+const AT_A_COMPUTER = /^(?:computer_\w+|git_\w+|open_pull_request)$/;
 const NOT_AT_THE_COMPUTER =
   /^(?:The Bot's computer isn't running\.$|The computer is still starting\.|设备 \S+ 现在没有连到服务器)|so (?:the click can't reach it|it can't be used|it couldn't be used|nothing was sent)|It's read-only on the page/;
 
@@ -81,29 +82,42 @@ const NOT_LET = new Set([
   NOT_DONE,
 ]);
 
+/** Tools that look at what they were asked for before they begin, and say so in these words. */
+const LOOKS_FIRST = /^(?:generate_image|generate_video|git_\w+)$/;
+const NOT_AS_ASKED = /^没有(?:生成|提交)：/;
+
 /**
  * Whether this answer, of a tool that did not succeed, says in words of our own that it never began. Any
  * other failure may have come after the work: a mail was sent and the answer lost, a page was clicked and
  * closed itself, a picture was paid for and not saved. There is no end to the ways to word those, and an
- * app's own "error" may be one of them, so what is listed here is what did nothing, not what did.
+ * app's own "error" may be one of them, so what is listed here is what did nothing, not what did. What only
+ * some tools say counts from those alone: of a mail, "bounced" is said after it was sent.
  */
-function neverBegan(answer: string): boolean {
+function neverBegan(tool: string, answer: string): boolean {
   if (saysOutcomeUnknown(answer)) return false;
   if (answer.startsWith(REFUSAL_MARKER)) return !AFTER_IT_BEGAN.test(answer);
-  if (/^没有(?:生成|提交)：/.test(answer)) return true;
+  if (NOT_AS_ASKED.test(answer)) return LOOKS_FIRST.test(tool);
+  const atAComputer = AT_A_COMPUTER.test(tool);
   try {
     const { error, outcomeUnknown, notPerformed, bounced, steps } = JSON.parse(
       answer,
     ) as Record<string, unknown>;
     if (outcomeUnknown === true) return false;
-    // A computer that was still starting; work handed in and not accepted; a subagent that had used no tool.
-    if (notPerformed === true || bounced === true || steps === 0) return true;
+    if (
+      // A computer that was still starting.
+      (notPerformed === true && atAComputer) ||
+      // Work handed in and not accepted.
+      (bounced === true && tool === "deliver_task") ||
+      // A subagent that had used no tool.
+      (steps === 0 && tool === "run_subagent")
+    )
+      return true;
     return (
       typeof error === "string" &&
       (NOT_LET.has(error) ||
         /^Not (?:done|run): /.test(error) ||
         saysNotCarriedOut(error) ||
-        NOT_AT_THE_COMPUTER.test(error))
+        (atAComputer && NOT_AT_THE_COMPUTER.test(error)))
     );
   } catch {
     return false;
@@ -140,7 +154,7 @@ function asFarAsKnown(steps: readonly Step[]): Step[] {
     open.delete(toolCallId);
     return typeof content === "string" &&
       answerFailed(content) &&
-      !neverBegan(content.trim())
+      !neverBegan(tools.get(toolCallId) ?? "", content.trim())
       ? unknown(toolCallId)
       : step;
   });

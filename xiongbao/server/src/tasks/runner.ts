@@ -1,12 +1,12 @@
 import { createHash, randomUUID } from "node:crypto";
 import { setTimeout as sleep } from "node:timers/promises";
-import { and, eq } from "drizzle-orm";
+import { and, eq, ne, sql } from "drizzle-orm";
 import { z } from "zod";
 import { voidedWhy, workVoided } from "../agents/lifecycle";
 import type { AgentActor } from "../agents/profile-types";
 import type { ChannelStore } from "../channels/routes";
 import type { Database } from "../db/client";
-import { proactiveSuggestions } from "../db/schema";
+import { proactiveSuggestions, workItems } from "../db/schema";
 import type { TaskService } from "../proactive/contracts";
 import { runAsClaimedTenant } from "../tenant/context";
 import { untilRecorded } from "../threads/stopped-runs";
@@ -59,25 +59,38 @@ export function taskExecutionId(input: {
     : `task-${taskId}`;
 }
 
-/** The runs a queued task's tries have had: whatever one of them did was done for it. */
-export function triedRuns({
-  key,
-  attempts,
-  payload,
-}: {
-  key: string;
-  attempts: number;
-  payload: unknown;
-}): string[] {
-  const { taskId, again } = (payload ?? {}) as {
-    taskId?: string;
-    again?: boolean;
-  };
-  return taskId
-    ? Array.from({ length: attempts }, (_, at) =>
-        taskExecutionId({ taskId, workKey: key, attempt: at + 1, again }),
-      )
-    : [];
+/**
+ * The runs a queued task's tries have had: whatever one of them did was done for it. Started again by its
+ * person it is queued anew, beside the one that failed, whose tries were for the same task.
+ */
+export async function triedRuns(
+  database: Pick<Database, "select">,
+  tenantId: string,
+  item: { key: string; attempts: number; payload: unknown },
+): Promise<string[]> {
+  const { taskId } = (item.payload ?? {}) as { taskId?: string };
+  if (!taskId) return [];
+  const before = await database
+    .select({
+      key: workItems.key,
+      attempts: workItems.attempts,
+      payload: workItems.payload,
+    })
+    .from(workItems)
+    .where(
+      and(
+        eq(workItems.tenantId, tenantId),
+        eq(workItems.kind, PROACTIVE_TASK_KIND),
+        sql`${workItems.payload}->>'taskId' = ${taskId}`,
+        ne(workItems.key, item.key),
+      ),
+    );
+  return [item, ...before].flatMap(({ key, attempts, payload }) => {
+    const { again } = (payload ?? {}) as { again?: boolean };
+    return Array.from({ length: attempts }, (_, at) =>
+      taskExecutionId({ taskId, workKey: key, attempt: at + 1, again }),
+    );
+  });
 }
 
 /**
@@ -348,7 +361,10 @@ export function createTaskRunner(deps: {
             deps.queue.release({
               ...held,
               delayMs: 0,
-              reason: await voidedWhy(tenantId, ...triedRuns(item)),
+              reason: await voidedWhy(
+                tenantId,
+                ...(await triedRuns(deps.database, tenantId, item)),
+              ),
               spent: TASK_RUNS,
             });
           const nothing: { stopped?: true } = {};

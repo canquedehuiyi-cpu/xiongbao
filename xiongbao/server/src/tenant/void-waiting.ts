@@ -60,6 +60,7 @@ import {
   computerWaits,
   deliveryInbox,
   deliveryOutbox,
+  flowRunRetries,
   groupMessagePrivate,
   groupMessages,
   groupTaskRuns,
@@ -88,6 +89,7 @@ import {
 } from "../db/schema";
 import { TEAM_TENANT } from "../db/schema/tenant";
 import { PHONE_TASK_RUNS } from "../phone-tasks/store";
+import { turnedAwayUncalled } from "../pipeline/action-step";
 import { nextOccurrence, ScheduleRefusedError } from "../routines/schedule";
 import { holdCards } from "../tasks/account-cut";
 import { triedRuns } from "../tasks/runner";
@@ -114,6 +116,7 @@ import {
   voidGroupTurn,
   workOfAction,
 } from "./void-actions";
+import { voidAskedTurns } from "./void-asked";
 import {
   among,
   cardOfTurn,
@@ -253,6 +256,7 @@ export async function voidWaitingWork(
   await voidGoalsAfterActions(tx, userId, over);
   const parked = await voidDecisions(tx, userId, rows);
   const unstarted = await voidTurns(tx, userId);
+  await voidAskedTurns(tx, userId, runRefOfTurn);
   await skipMissedOccurrences(tx, userId);
   const steps = await voidPipelines(tx, userId);
   await voidMessages(tx, userId);
@@ -287,7 +291,8 @@ export async function voidWaitingWork(
 
 /**
  * Actions for a computer that was not connected. What was approved is already recorded as used up, so
- * nothing else stands between one of these and the computer once it is back.
+ * nothing else stands between one of these and the computer once it is back. Their own computers, and a
+ * colleague's whose employee they had asked: that one may have been away for as long as they were out.
  *
  * `last_error` is the word the queue reads the outcome from: anything else would count as an action whose
  * result nobody knows, and stop the computer. Why goes in the payload, for the conversation to say
@@ -298,8 +303,11 @@ async function voidDeviceActions(
   userId: string,
 ): Promise<void> {
   const unsent = and(
-    eq(workItems.tenantId, userId),
-    sql`starts_with(${workItems.kind}, ${`runner.action/${userId}/`})`,
+    sql`starts_with(${workItems.kind}, 'runner.action/')`,
+    or(
+      eq(workItems.tenantId, userId),
+      sql`${workItems.payload}->'origin'->>'actorId' = ${userId}`,
+    ),
     isNull(workItems.finishedAt),
     eq(workItems.attempts, 0),
   );
@@ -1332,6 +1340,8 @@ type PipelineRun = Pick<typeof groupTaskRuns.$inferSelect, "id" | "steps">;
 const stepsOf = ({ steps }: Pick<PipelineRun, "steps">) =>
   Array.isArray(steps) ? steps : [];
 
+const NOTHING_DONE = [VOIDED_REASON, withoutWhoseAccount(VOIDED_REASON)];
+
 /** What is known of these steps of one run, whatever they did it with. `open`: the runs as they were. */
 async function saidBySteps(
   tx: Transaction,
@@ -1347,17 +1357,47 @@ async function saidBySteps(
 }
 
 /**
+ * Whether an action step that failed never got to its app: we turned it away, it had stopped for a decision
+ * that never let it go on, or this looked at it before (an earlier disable) and nothing of it was done.
+ */
+async function neverCalled(
+  tx: Transaction,
+  userId: string,
+  runRef: string,
+  { state, error }: PipelineStepStateRow,
+): Promise<boolean> {
+  if (state !== "failed") return false;
+  if (error && (NOTHING_DONE.includes(error) || turnedAwayUncalled(error)))
+    return true;
+  const asked = await tx
+    .select({ consumedAt: approvalRequests.consumedAt })
+    .from(approvalRequests)
+    .where(
+      and(
+        eq(approvalRequests.ownerUserId, userId),
+        eq(approvalRequests.runId, runRef),
+      ),
+    );
+  return asked.length > 0 && asked.every(({ consumedAt }) => !consumedAt);
+}
+
+/**
  * What a step did that is in no turn of its own: an app called with nobody in between, which leaves no step
  * to look at and, where nobody had to be asked, no request; or a Flow started within this one.
  */
 async function saidByStep(
   tx: Transaction,
   userId: string,
-  { kind, tool, runRef, approvalId, childRunId }: PipelineStepStateRow,
+  step: PipelineStepStateRow,
   open: readonly PipelineRun[],
 ): Promise<string[]> {
+  const { kind, tool, runRef, approvalId, childRunId } = step;
   if (kind === "action")
-    return tool && runRef && !approvalId && (await toolsMayAct(tx, [tool]))
+    return tool &&
+      runRef &&
+      !approvalId &&
+      (await toolsMayAct(tx, [tool])) &&
+      !(await neverCalled(tx, userId, runRef, step))
       ? [VOIDED_ACTION_REASONS.maybe]
       : [];
   if (!childRunId) return [];
@@ -1375,6 +1415,91 @@ async function saidByStep(
         )
     )[0];
   return child ? saidBySteps(tx, userId, stepsOf(child), open) : [];
+}
+
+type TriedRun = PipelineRun &
+  Pick<typeof groupTaskRuns.$inferSelect, "parentRunId" | "parentStepId">;
+
+/**
+ * The other runs of the same piece of work, by their steps: what this one was started again from, and those
+ * started again from that (`retry`, wakerflows/store.ts). What was over by then is in the new run with its
+ * output alone, and the step it starts at with nothing: which turn or app it was done by is only to be read
+ * here. One started by a step of another Flow is a new run each time that one is started again: what the same
+ * step had started before is the same work.
+ */
+async function otherTries(
+  tx: Transaction,
+  userId: string,
+  run: TriedRun,
+): Promise<TriedRun[]> {
+  const found = new Map([[run.id, run]]);
+  const look = async (which: SQL | undefined) => {
+    const rows = await tx
+      .select({
+        id: groupTaskRuns.id,
+        steps: groupTaskRuns.steps,
+        parentRunId: groupTaskRuns.parentRunId,
+        parentStepId: groupTaskRuns.parentStepId,
+      })
+      .from(groupTaskRuns)
+      .where(and(eq(groupTaskRuns.tenantId, userId), which));
+    const more = rows.filter(({ id }) => !found.has(id));
+    for (const one of more) found.set(one.id, one);
+    return more;
+  };
+  const { parentRunId, parentStepId } = run;
+  let next: TriedRun[] = [run];
+  if (parentRunId && parentStepId) {
+    const [parent] = await tx
+      .select({
+        id: groupTaskRuns.id,
+        steps: groupTaskRuns.steps,
+        parentRunId: groupTaskRuns.parentRunId,
+        parentStepId: groupTaskRuns.parentStepId,
+      })
+      .from(groupTaskRuns)
+      .where(
+        and(
+          eq(groupTaskRuns.tenantId, userId),
+          eq(groupTaskRuns.id, parentRunId),
+        ),
+      );
+    const before = parent ? await otherTries(tx, userId, parent) : [];
+    if (before.length > 0)
+      next.push(
+        ...(await look(
+          and(
+            eq(groupTaskRuns.parentStepId, parentStepId),
+            inArray(
+              groupTaskRuns.parentRunId,
+              before.map(({ id }) => id),
+            ),
+          ),
+        )),
+      );
+  }
+  while (next.length > 0) {
+    const ids = next.map(({ id }) => id);
+    const retried = (
+      of: typeof flowRunRetries.newRunId | typeof flowRunRetries.sourceRunId,
+      from: typeof flowRunRetries.newRunId | typeof flowRunRetries.sourceRunId,
+    ) =>
+      inArray(
+        groupTaskRuns.id,
+        tx
+          .select({ id: of })
+          .from(flowRunRetries)
+          .where(and(eq(flowRunRetries.tenantId, userId), inArray(from, ids))),
+      );
+    next = await look(
+      or(
+        retried(flowRunRetries.sourceRunId, flowRunRetries.newRunId),
+        retried(flowRunRetries.newRunId, flowRunRetries.sourceRunId),
+      ),
+    );
+  }
+  found.delete(run.id);
+  return [...found.values()];
 }
 
 /**
@@ -1419,15 +1544,25 @@ async function voidPipelines(
     const before = stepsOf(run);
     // The step it stopped at may have had its action done: trying again from there would do it twice.
     const step = before[run.cursor];
+    const earlier = run.flowId
+      ? (await otherTries(tx, userId, run)).map(stepsOf)
+      : [];
     const reason = firstOf([
       await reasonOfRun(tx, userId, step?.runRef ?? "", step?.approvalId),
       ...(step ? await saidByStep(tx, userId, step, open) : []),
+      ...(await saidBySteps(
+        tx,
+        userId,
+        // Going on from here does the steps after it again as well.
+        earlier.flatMap((steps) => steps.slice(run.cursor)),
+        open,
+      )),
     ]);
     const refs = before.flatMap(({ runRef }) => runRef ?? []);
     // Its card is of all the steps: one that was over by then may have had its action done as well.
     const whole = firstOf([
       reason,
-      ...(await saidBySteps(tx, userId, before, open)),
+      ...(await saidBySteps(tx, userId, [...before, ...earlier.flat()], open)),
     ]);
     const after = before.map((step, at): PipelineStepStateRow => {
       if (at !== run.cursor || stepIsSettled(step.state)) return step;
@@ -1681,33 +1816,30 @@ async function voidQueue(
     payload: (row.payload ?? {}) as Record<string, unknown>,
   }));
   await recordUnfired(tx, userId, rows);
-  const begun = [
-    ...rows.flatMap(({ kind, key, attempts }): Begun[] =>
-      attempts === 0
-        ? []
-        : kind === "bot.wakeup"
-          ? [{ kind, key, tries: [steadyRunId(kind, key)] }]
-          : kind === "bot.message"
-            ? [
-                {
-                  kind,
-                  key,
-                  tries: Array.from({ length: attempts }, (_, at) =>
-                    steadyRunId(kind, key, at + 1),
-                  ),
-                },
-              ]
-            : [],
-    ),
-    // Whether one of these was begun is in no column any more; a try there never was has no run.
-    ...listed.map(
-      ({ key, payload }): Begun => ({
-        kind: "proactive.task",
+  const begun = rows.flatMap(({ kind, key, attempts, payload }): Begun[] => {
+    if (kind === "bot.message") {
+      const tries = Array.from({ length: attempts }, (_, at) =>
+        steadyRunId(kind, key, at + 1),
+      );
+      // Said again to the employee who handed it on, its own part would be done twice.
+      if (typeof payload.runId === "string") tries.push(payload.runId);
+      return tries.length > 0 ? [{ kind, key, tries }] : [];
+    }
+    return kind === "bot.wakeup" && attempts > 0
+      ? [{ kind, key, tries: [steadyRunId(kind, key)] }]
+      : [];
+  });
+  // Whether one of these was begun is in no column any more; a try there never was has no run.
+  for (const { key, payload } of listed)
+    begun.push({
+      kind: "proactive.task",
+      key,
+      tries: await triedRuns(tx, userId, {
         key,
-        tries: triedRuns({ key, payload, attempts: TASK_RUNS }),
+        payload,
+        attempts: TASK_RUNS,
       }),
-    ),
-  ];
+    });
   return {
     begun,
     // Most have a card only if a person wrote in the conversation just as they were to start.

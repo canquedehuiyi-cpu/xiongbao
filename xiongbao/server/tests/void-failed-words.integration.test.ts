@@ -117,7 +117,12 @@ const NEVER: [string, string, string | (() => Promise<string>)][] = [
   ],
   ["图片的要求不对，没有提交", "generate_image", "没有生成：n 只能是 1 到 4。"],
   ["视频的要求不对，没有提交", "generate_video", "没有提交：prompt 不能为空。"],
-  ["同事没收下", "message_bot", failed("同事不在", { bounced: true })],
+  ["交的活没有收下", "deliver_task", failed("没有证据", { bounced: true })],
+  [
+    "子代理什么工具都还没用",
+    "run_subagent",
+    JSON.stringify({ error: "The subagent did not finish: boom", steps: 0 }),
+  ],
 ];
 const MAYBE: [string, string, string | (() => Promise<string>)][] = [
   ["做到一半服务重启", "calendar_create", failed(CUT_OFF_BY_RESTART)],
@@ -155,6 +160,23 @@ const MAYBE: [string, string, string | (() => Promise<string>)][] = [
   ["外部员工的命令没成", "acp/execute", "失败。"],
   ["库里直接冒出来的错", "message_bot", failed("Failed query: insert into …")],
   ["从来没见过的说法", "calendar_create", failed("E_WHO_KNOWS")],
+  // 几种说法只有说它的那个工具说了才算：别处的同一句话是别的意思。
+  ["信发出去被退回了", "mcp__mail__send", failed("退信", { bounced: true })],
+  ["应用里的步数是 0", "mcp__health__log", failed("没存全", { steps: 0 })],
+  ["应用说没有执行", "mcp__mail__send", failed("x", { notPerformed: true })],
+  ["应用说没有提交", "mcp__forms__submit", "没有提交：附件没传上"],
+  [
+    "子代理做了几步，最后一步没点上",
+    "run_subagent",
+    JSON.stringify({
+      error: `The subagent did not finish: ${
+        unfinishedFromLog(
+          "Timeout 5000ms exceeded.\n  - locator resolved to <button>\n  - element is not enabled",
+        )?.message
+      }`,
+      steps: 3,
+    }),
+  ],
 ];
 
 async function actedAfter(

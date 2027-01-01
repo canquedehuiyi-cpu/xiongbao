@@ -12,7 +12,7 @@ import type { Database } from "../db/client";
 import { threadRuns, threads } from "../db/schema";
 import { scrubCommand } from "../telemetry/scrub";
 import { runAsTenant } from "../tenant/context";
-import { VOIDED_STEP } from "../tenant/voided";
+import { VOIDED_STEP, withoutWhoseAccount } from "../tenant/voided";
 import { markModelFree } from "../threads/model-free";
 import { conversationBusy } from "../threads/one-at-a-time";
 import {
@@ -157,12 +157,24 @@ export function createQueuedResultNotices(options: {
     let deferred = false;
     for (const notice of due) {
       let outcome: "posted" | "busy" | "gone";
+      const { origin } = notice;
+      /*
+       * A colleague's, asked through an employee of this computer's owner: they were told that it waits
+       * and would start by itself, in a conversation of their own. It may be void for either of them, or
+       * with the 熊宝 account of this computer's owner, and neither is told whose account it was.
+       */
+      const colleagues =
+        (notice.voided || notice.accountCut) &&
+        origin.actorId !== target.tenantId;
+      const text = queuedResultText(
+        colleagues ? { ...notice, voided: true } : notice,
+      );
       try {
         outcome = await post({
-          tenantId: target.tenantId,
-          origin: notice.origin,
+          tenantId: colleagues ? origin.actorId : target.tenantId,
+          origin,
           runId: queuedResultRunId(target, notice.key),
-          text: queuedResultText(notice),
+          text: colleagues ? withoutWhoseAccount(text) : text,
         });
       } catch (error) {
         console.warn(
