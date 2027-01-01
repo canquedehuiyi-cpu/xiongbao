@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { workOwner } from "@xiongbao/shared/work-owner";
-import { and, eq, inArray, sql } from "drizzle-orm";
+import { and, eq, inArray, isNotNull, isNull, sql } from "drizzle-orm";
 import { type AuditStore, handoffInitiator } from "../audit";
 import type { StartupScope } from "../auth/role-writer-lifecycle";
 import type { GroupConversations } from "../channels/group";
@@ -15,6 +15,7 @@ import {
   channels,
   groupBotThreads,
   intelligenceChannelMappings,
+  tasks,
   threads,
   workItems,
 } from "../db/schema";
@@ -31,7 +32,8 @@ import {
   type WorkOfferedListener,
 } from "../work/queue";
 import { QUEUED_CUT_REASON } from "../xiongbao-account/sign-in";
-import { HANDOFF_KIND } from "./handoff";
+import type { DroppedTurn } from "./acp/account-cut";
+import { HANDOFF_KIND, handoffRunId } from "./handoff";
 import { createHandoffDelivery } from "./handoff-delivery";
 import { createHandoffRunner, type HandoffWork } from "./handoff-runner";
 import { signHandoffDeliveryRun } from "./handoff-signing";
@@ -100,25 +102,91 @@ type Line = {
 
 /**
  * Says where a hop was asked that it was given up, as the Bot that conversation is with: only that one
- * can speak there, and a hop two Bots deep was handed on by another.
+ * can speak there, and a hop two Bots deep was handed on by another. `handedTo` is named in it, since
+ * more than one may be given up at once.
  */
 export const sayWhereHopWasAsked =
   (database: Database, say: (line: Line) => Promise<boolean>) =>
   async (
-    line: Omit<Line, "text"> & Partial<Pick<Line, "text">>,
+    asked: Omit<Line, "text"> & { text?: string; handedTo?: string },
   ): Promise<boolean> => {
-    const [thread] = await runAsTenant(line.tenantId, () =>
-      database
+    const { handedTo, text = QUEUED_CUT_REASON, ...line } = asked;
+    const { thread, name } = await runAsTenant(line.tenantId, async () => {
+      const [thread] = await database
         .select({ agentId: threads.agentId })
         .from(threads)
         .where(eq(threads.id, line.threadId))
-        .limit(1),
-    );
+        .limit(1);
+      const names = handedTo && (await botNamesFrom(database)([handedTo]));
+      return { thread, name: names ? names.get(handedTo) : undefined };
+    });
     return say({
       ...line,
       ...(thread ? { agentId: thread.agentId } : {}),
-      text: line.text ?? QUEUED_CUT_REASON,
+      text: name
+        ? text.replace(HANDED_OVER, () => `交给${name}的这件活`)
+        : text,
     });
+  };
+
+/** How `DROPPED_TURN`, `TURN_OF_REMOVED_COMPUTER` and `HOP_OF_CHANGED_COMPUTER` begin. */
+const HANDED_OVER = /^(?:之前排队|转交出去)的这件活/;
+
+/**
+ * Says that an external employee's waiting turn was given up, where it was asked: for work handed to
+ * it, the conversation that handed it on, by the card its hop opened there, and not the scratch thread
+ * nobody reads. Its hop, over since the turn was queued, then no longer reads as delivered.
+ */
+export const sayWhereTurnWasAsked =
+  (database: Database, say: (line: Line) => Promise<boolean>) =>
+  async (turn: DroppedTurn): Promise<boolean> => {
+    const { tenantId, agentId, threadId, turnId, runRef, text } = turn;
+    const line = { tenantId, agentId, id: `acp-dropped-${turnId}`, text };
+    const askedIn =
+      runRef &&
+      (await runAsTenant(tenantId, async () => {
+        const [card] = await database
+          .select({ threadId: tasks.channelRef })
+          .from(tasks)
+          .where(
+            and(
+              eq(tasks.tenantId, tenantId),
+              eq(tasks.runRef, runRef),
+              eq(tasks.source, "handoff"),
+            ),
+          )
+          .limit(1);
+        if (!card) return null;
+        const hops = await database
+          .select({ key: workItems.key, attempts: workItems.attempts })
+          .from(workItems)
+          .where(
+            and(
+              eq(workItems.tenantId, tenantId),
+              eq(workItems.kind, HANDOFF_KIND),
+              isNotNull(workItems.finishedAt),
+              isNull(workItems.lastError),
+              sql`${workItems.payload}->>'toBotId' = ${agentId}`,
+            ),
+          );
+        const hop = hops.find(
+          ({ key, attempts }) => handoffRunId(key, attempts) === runRef,
+        );
+        if (hop)
+          await database
+            .update(workItems)
+            .set({ lastError: text })
+            .where(
+              and(eq(workItems.kind, HANDOFF_KIND), eq(workItems.key, hop.key)),
+            );
+        return card.threadId;
+      }));
+    return askedIn
+      ? sayWhereHopWasAsked(
+          database,
+          say,
+        )({ ...line, threadId: askedIn, handedTo: agentId })
+      : say({ ...line, threadId });
   };
 
 /**

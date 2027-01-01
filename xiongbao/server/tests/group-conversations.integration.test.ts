@@ -13,7 +13,11 @@ import { Observable } from "rxjs";
 import { STEP_LIMIT_EVENT } from "../../shared/step-limit";
 import { REASONING_TEXT_LIMIT } from "../../shared/thinking";
 import { TURN_ARTIFACTS_EVENT } from "../../shared/turn-artifacts";
-import { DROPPED_TURN } from "../src/agents/acp/account-cut";
+import {
+  DROPPED_TURN,
+  HOP_OF_CHANGED_COMPUTER,
+  TURN_OF_REMOVED_COMPUTER,
+} from "../src/agents/acp/account-cut";
 import { createAgentProfileStore } from "../src/agents/profile-store";
 import type { AgentActor } from "../src/agents/profile-types";
 import {
@@ -4557,6 +4561,15 @@ describe("a group turn carried on after an approval, with nothing said", () => {
       expect(reason.endsWith(shown.split("，").at(-1) ?? "")).toBe(true);
     }
     expect(forEveryone(WAITING_ACCESS_REVOKED)).toBe("没有接着做。");
+  });
+
+  test("电脑被移除、换了账号而作废的，写进群里只说作废，不提谁的电脑变过", () => {
+    expect(forEveryone(TURN_OF_REMOVED_COMPUTER)).toBe(
+      "之前排队的这件活还没开始，已经作废，不会自己开始。需要的话请重新交代一次。",
+    );
+    expect(forEveryone(HOP_OF_CHANGED_COMPUTER)).toBe(
+      "转交出去的这件活还没做完，停在这里，不会自己接着做。可能已经做了一部分，请先核对，需要的话再重新交代。",
+    );
   });
 
   test("批准的动作做成以后本人的熊宝账号断开：群里写明动作已经做了，不写是谁的账号停用", async () => {

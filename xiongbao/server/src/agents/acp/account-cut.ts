@@ -87,6 +87,8 @@ export type DroppedTurn = {
   agentId: string;
   threadId: string;
   turnId: string;
+  /** 让它排队的那一轮的卡（`acpPromptOf`）。 */
+  runRef?: string;
   /** 在原来的对话里说的那句话：只断开熊宝的、移除电脑的和整个账号停用的不一样。 */
   text: string;
 };
@@ -159,7 +161,7 @@ export function createDroppedTurnNotices(deps: {
             : VOIDED_QUEUED;
         if (runRef && computerRemoved)
           await deps.endOnCard?.({ ...row, text, runRef }, text);
-        if (await deps.tell({ ...row, text })) continue;
+        if (await deps.tell({ ...row, runRef, text })) continue;
       } catch (error) {
         console.error(
           JSON.stringify({
