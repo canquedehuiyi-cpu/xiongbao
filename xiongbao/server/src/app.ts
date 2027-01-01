@@ -72,6 +72,7 @@ import type { IdentityProviderStore } from "./auth/identity-provider-store";
 import { createInvitationRoutes } from "./auth/invitation-routes";
 import type { InvitationStore } from "./auth/invitations";
 import { desktopAuthPage } from "./auth/native-browser";
+import { fromClient, inWords } from "./auth/sign-in-limits";
 import {
   type BotBrowserRouteDeps,
   createBotBrowser,
@@ -195,7 +196,11 @@ import {
 } from "./provider-oauth";
 import type { QuotaService } from "./quota/limits";
 import { createReleaseStatusRoutes } from "./release-status";
-import { createOriginGuard, createSingleUserGate } from "./request-trust";
+import {
+  callerOf,
+  createOriginGuard,
+  createSingleUserGate,
+} from "./request-trust";
 import type { ResponsibilityBindingStore } from "./responsibilities/bindings";
 import type { ResponsibilityEngine } from "./responsibilities/engine";
 import { createGithubResponsibilityRoutes } from "./responsibilities/github";
@@ -863,6 +868,20 @@ export function createApp(
   const asIdentityLayer = <T>(work: () => T): T =>
     runAsTenant("platform", work);
 
+  /** Better Auth's answer to this request, asked with the address it came from (`auth/sign-in-limits.ts`). */
+  const askAuth = async (service: AuthService, context: Context) =>
+    inWords(
+      await asIdentityLayer(() =>
+        service.handler(
+          fromClient(
+            context.req.raw,
+            callerOf(context),
+            config.auth?.trustedProxies ?? [],
+          ),
+        ),
+      ),
+    );
+
   app.on(["GET", "POST"], "/api/auth/*", async (context) => {
     if (
       context.req.method === "GET" &&
@@ -924,7 +943,7 @@ export function createApp(
             .catch(() => null)) as { providerId?: unknown } | null)
         : null;
 
-    const answer = await asIdentityLayer(() => auth.handler(context.req.raw));
+    const answer = await askAuth(auth, context);
 
     if (auditStore && eventType && answer.ok) {
       const session = await asIdentityLayer(() =>
@@ -1096,7 +1115,7 @@ export function createApp(
   app.route("/api/admin/proactive", createProactiveAdminRoutes(requireUser));
   app.on(["PUT", "PATCH", "DELETE"], "/api/auth/scim/*", (context) =>
     auth
-      ? asIdentityLayer(() => auth.handler(context.req.raw))
+      ? askAuth(auth, context)
       : context.json({ error: "No identity provider is configured." }, 503),
   );
 

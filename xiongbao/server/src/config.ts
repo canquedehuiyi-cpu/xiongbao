@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { findInvalidTrustedProxies } from "@better-auth/core/utils/ip";
 import { envName } from "@xiongbao/shared/env-name";
 import { listenPort } from "@xiongbao/shared/listen-port";
 import {
@@ -137,6 +138,11 @@ export type AuthConfig = {
    * `auth/email-domain.ts` for why the provider's own answer is not this question.
    */
   allowedEmailDomains: string[];
+  /**
+   * The reverse proxies in front of this server, as addresses or ranges: whose `X-Forwarded-For` says who
+   * is asking. Anybody else's is the caller's own word. See `clientAddress` in `request-trust.ts`.
+   */
+  trustedProxies?: string[];
   google?: OAuthClient;
   /**
    * `tenantId` decides who may sign in at all, so it is not a detail. `common` admits any Microsoft
@@ -1110,6 +1116,17 @@ function signUpMode(environment: Environment): SignUpMode {
   );
 }
 
+/** `TRUSTED_PROXIES`. An entry that is no address would trust nobody and say nothing, so it does not start. */
+function trustedProxies(environment: Environment): string[] {
+  const named = commaSeparated(environment, "TRUSTED_PROXIES");
+  const wrong = findInvalidTrustedProxies(named);
+  if (wrong.length > 0)
+    throw new Error(
+      `TRUSTED_PROXIES names ${wrong.join(", ")}, which is not an IP address or a range. Write the address your reverse proxy connects from, such as 172.18.0.1 or 10.42.0.0/16.`,
+    );
+  return named;
+}
+
 /**
  * Sign-in, if this deployment has an identity provider to sign people in with.
  *
@@ -1240,6 +1257,8 @@ function authConfig(
     );
   }
 
+  const proxies = trustedProxies(environment);
+
   return {
     baseUrl,
     secret,
@@ -1254,6 +1273,7 @@ function authConfig(
     initialAdminEmails,
     signUp: signUpMode(environment),
     allowedEmailDomains,
+    ...(proxies.length > 0 ? { trustedProxies: proxies } : {}),
     ...(google ? { google } : {}),
     ...(microsoft ? { microsoft } : {}),
     ...(okta ? { okta } : {}),
