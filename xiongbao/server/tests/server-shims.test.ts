@@ -70,9 +70,13 @@ describe("server shims", () => {
   });
 
   test("the server entry itself is bundled to dist/server.js and the api starts it", () => {
-    expect(bundled.find((b) => b.source === "server/src/index.ts")?.name).toBe(
-      "server",
-    );
+    // production-entry.ts, not index.ts: it loads `eventsource` as ESM before the rest. Two bundles of
+    // the server would leave it open which one the api starts.
+    expect(
+      bundled
+        .filter((b) => b.source.startsWith("server/src/"))
+        .map((b) => [b.source, b.name]),
+    ).toEqual([["server/src/production-entry.ts", "server"]]);
     expect(
       readFileSync(join(root, "docker/s6/s6-rc.d/api/run"), "utf8"),
     ).toContain("/usr/local/bin/bun dist/server.js");
