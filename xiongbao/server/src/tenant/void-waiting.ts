@@ -541,7 +541,10 @@ async function sayInTheQueue(
       .set(
         kind === "bot.wakeup"
           ? {
-              payload: sql`jsonb_set(${workItems.payload}, '{outcome,detail}', to_jsonb(${reason}::text))`,
+              // An older release could leave one that is not an object.
+              payload: sql`case when jsonb_typeof(${workItems.payload}) = 'object'
+                then jsonb_set(${workItems.payload}, '{outcome,detail}', to_jsonb(${reason}::text))
+                else ${workItems.payload} end`,
             }
           : { lastError: reason },
       )

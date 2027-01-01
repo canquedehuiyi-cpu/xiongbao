@@ -6,11 +6,21 @@ import { checkNavigationTarget } from "./target";
 
 /** The computer did not accept or answer a request. */
 export class ComputerUnavailableError extends Error {
+  /** It was sent, and nothing came back: the computer may have done it. */
+  outcomeUnknown?: true;
   constructor(reason: string) {
     super(reason);
     this.name = "ComputerUnavailableError";
   }
 }
+
+/** How a request ends that never reached a computer: nothing listens there. */
+const NEVER_SENT: ReadonlySet<unknown> = new Set([
+  "ConnectionRefused",
+  "FailedToOpenSocket",
+  "ECONNREFUSED",
+  "ENOTFOUND",
+]);
 
 /**
  * A person pressed Stop and the action was aborted mid-flight.
@@ -77,12 +87,15 @@ export class ElementNotFoundError extends Error {
  * and repeating a click whose form is still being sent can send it twice.
  */
 export class ActionUnfinishedError extends Error {
+  /** It went through, and the page had not finished with it. */
+  outcomeUnknown?: true;
   constructor(
     reason: string,
     readonly unfinished: string,
   ) {
     super(reason);
     this.name = "ActionUnfinishedError";
+    if (unfinished === "loading") this.outcomeUnknown = true;
   }
 }
 
@@ -384,11 +397,14 @@ export function createComputerTransport(
       if (caller?.aborted) {
         throw new ComputerStoppedError("The action was stopped.");
       }
-      throw new ComputerUnavailableError(
+      const unanswered = new ComputerUnavailableError(
         error instanceof Error && error.name === "TimeoutError"
           ? "The Bot's computer didn't respond in time."
           : "The Bot's computer isn't running.",
       );
+      if (!NEVER_SENT.has((error as { code?: unknown } | null)?.code))
+        unanswered.outcomeUnknown = true;
+      throw unanswered;
     }
     return response;
   }

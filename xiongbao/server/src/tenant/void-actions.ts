@@ -32,6 +32,7 @@ import { actedInThreads, actedNearCard } from "./acted-nearby";
 import {
   actedInSteps,
   cardsActedNear,
+  linesActedSince,
   questionsActedNear,
 } from "./acted-steps";
 import { among, handedInBy, sayInGroup } from "./void-records";
@@ -240,10 +241,12 @@ export async function actedInReplies(
             ),
           );
   const unasked = await questionsActedNear(database, userId, keys);
+  const since = await linesActedSince(database, userId, lines);
   return new Set(
     lines.filter((line) => {
       const key = questionOf(line);
       return (
+        since.has(line) ||
         askedBy(line).some((one) => acted.has(runIdFor(one))) ||
         (key !== undefined &&
           (unasked.has(key) ||
