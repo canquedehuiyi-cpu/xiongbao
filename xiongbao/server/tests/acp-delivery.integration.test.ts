@@ -1552,6 +1552,9 @@ describe("在群里请他做事的同事断开了熊宝", () => {
         (await turns.openInThread(h.tenantId, threadId)).map(
           ({ status }) => status,
         ),
+      /** 这段对话里有没有一轮正开着，排队的那一轮自己收尾以前也算。 */
+      talking: () =>
+        runAsTenant(h.tenantId, () => h.runner.isRunning({ threadId })),
       /** 招聘人的电脑开了，排着的都发过去。 */
       turnOn: () => {
         h.state.reachable = true;
@@ -2122,12 +2125,14 @@ describe("在群里请他做事的同事断开了熊宝", () => {
     ["断开以后催的", true, false],
     ["那一件随后交了、验收了", false, true],
   ])(
-    "招聘人催他交代的头一件，催的那一轮排着（%s），电脑开了才做、记在新的一件上：新的一件照样停着",
+    "招聘人催他交代的头一件，催的那一轮排着（%s），电脑开了才做：新的一件照样停着",
     async (_, later, accepted) => {
       const h = await asked();
       if (accepted) {
         await urges(h);
         await until(async () => (await h.waiting()).length === 2, "the nudge");
+        // 催的那一轮自己先收尾：对话还占着时电脑开了不做，正式的服务器下一次心跳再试，这里只试一次。
+        await until(async () => !(await h.talking()), "the nudge to be over");
         h.turnOn();
         const { turnId } = await h.open(h.threadId, 0);
         h.state.reachable = false;
@@ -2159,11 +2164,13 @@ describe("在群里请他做事的同事断开了熊宝", () => {
       h.turnOn();
       await nextRound(h, from, "还在改，晚点交。");
       const card = await another();
+      // 它自己的卡还在就记在那一张上、接着做那一件（`cardOf`，agents/acp/agent.ts）；已经验收了的才记到新的一件上。
       expect(
         (await h.history(card?.id as string)).some(({ detail }) =>
           String(detail.runId).startsWith("acp-"),
         ),
-      ).toBe(true);
+      ).toBe(accepted);
+      if (!accepted) expect(await stopsHere(h)).toBe(false);
       expect(card?.lastError).toContain("先停在这里，不催员工接着做");
       expect(
         await runAsTenant(h.tenantId, () =>
