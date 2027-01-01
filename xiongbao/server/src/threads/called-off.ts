@@ -833,7 +833,9 @@ export async function calledOff(
         : sql`exists (select 1 from ${taskEvents} event
           left join ${tasks} task on task.tenant_id = event.tenant_id and task.id = event.task_id
           where event.tenant_id = ${tenantId} and event.created_at >= ${moment(since)}
-            and ((event.kind = 'cancelled' and task.thread_ref = ${threadId})
+            -- Ended by this server and not by them: another employee's task then takes back nothing but itself.
+            and ((event.kind = 'cancelled' and task.thread_ref = ${threadId}
+                and (event.actor <> 'system' or task.executor_agent_id = ${agentId}))
               or (event.kind = 'reassigned' and event.detail->>'previousThreadRef' = ${threadId})))`,
   );
   if (by?.startsWith("run:") && UUID.test(by.slice(4)))

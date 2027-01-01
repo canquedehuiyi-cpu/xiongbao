@@ -1494,6 +1494,28 @@ test("another task of the same conversation cancelled does not end the step of t
   expect(here.ran).toEqual(["echo first", "echo second"]);
 });
 
+for (const [who, ran] of [
+  ["the server", ["echo report"]],
+  ["its person", []],
+] as const)
+  test(`a task another employee had in the same conversation, ended by ${who}: what the assistant there still waits for is ${ran.length ? "done" : "not done"}`, async () => {
+    const here = await world(`anothers-task-${ran.length}`);
+    await here.asks("echo report");
+    const taskId = await here.card();
+    await here.as(() =>
+      database
+        .update(tasks)
+        .set({ executorAgentId: here.beside.botId })
+        .where(eq(tasks.id, taskId)),
+    );
+    if (ran.length)
+      await here.as(() => delivery.cancelTask(here.tenant, taskId, "system"));
+    else await here.back.cancel(taskId);
+    here.comesOnline();
+    await settle(300);
+    expect(here.ran).toEqual([...ran]);
+  });
+
 test("a turn going on when its routine is switched off is let finish on a computer that is there", async () => {
   const here = await world("let-finish");
   here.comesOnline();

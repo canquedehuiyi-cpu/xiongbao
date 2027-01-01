@@ -135,6 +135,16 @@ export const isInSharedGroup = (threadId: SQLWrapper | string): SQL<boolean> =>
     where ${groupBotThreads.threadId} = ${threadId} and ${channels.tenantId} = ${TEAM_TENANT})`;
 
 /**
+ * A round its hirer, or the board for them, began on their own card in a conversation of a group they have
+ * left since. Nobody in the group asked for it: only they are told (`sayFixed`, channels/group.ts).
+ */
+const ownAfterLeaving = sql<boolean>`(exists (select 1 from thread_runs own
+    where own.id = case when jsonb_typeof(${acpTurns.prompt}) = 'object' then ${acpTurns.prompt}->>'runRef' end)
+  and exists (select 1 from group_bot_threads theirs where theirs.thread_id = ${acpTurns.threadId}
+    and theirs.owner_user_id <> ${acpTurns.tenantId} and not exists (select 1 from channel_memberships still
+      where still.channel_id = theirs.channel_id and still.user_id = ${acpTurns.tenantId})))`;
+
+/**
  * External employees' turns that are over. One asked for in a group had been promised there, maybe to a
  * colleague who can see nothing else of it. `acted`: those that may have done something they were allowed
  * to, which nobody is asked to have done again; nor what earlier rounds of the same work did.
@@ -174,7 +184,20 @@ export async function sayTurnsVoid(
       groups.some((one) => one.threadId === threadId) ? turnId : [],
     ),
   );
+  const own = await tx
+    .select({ turnId: acpTurns.turnId })
+    .from(acpTurns)
+    .where(
+      and(
+        among(
+          acpTurns.turnId,
+          turns.map(({ turnId }) => turnId),
+        ),
+        ownAfterLeaving,
+      ),
+    );
   for (const { turnId, threadId } of turns) {
+    if (own.some((one) => one.turnId === turnId)) continue;
     const group = groups.find((one) => one.threadId === threadId);
     if (group)
       await sayInGroup(tx, {
@@ -210,11 +233,14 @@ export async function dropQueuedTurns(
     .where(
       and(
         among(acpTurns.turnId, turnIds),
-        notExists(
-          database
-            .select({ one: sql`1` })
-            .from(groupBotThreads)
-            .where(eq(groupBotThreads.threadId, acpTurns.threadId)),
+        or(
+          ownAfterLeaving,
+          notExists(
+            database
+              .select({ one: sql`1` })
+              .from(groupBotThreads)
+              .where(eq(groupBotThreads.threadId, acpTurns.threadId)),
+          ),
         ),
       ),
     );

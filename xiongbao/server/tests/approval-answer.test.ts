@@ -119,7 +119,7 @@ test("in a group nobody reads from an employee whose account was disabled", () =
   const told = answersInGroup(
     new Map<string, string | null>([
       ...said.map((text, n) => [`step-${n}`, text] as const),
-      ["sent", "Sent to a@example.com."],
+      ["sent", "Sent: 熊宝账号停用或注销了，请联系管理员恢复。"],
       ["open", null],
     ]),
   );
@@ -128,6 +128,9 @@ test("in a group nobody reads from an employee whose account was disabled", () =
     expect(told.get(`step-${n}`)).toStartWith("Not done: ");
     expect(told.get(`step-${n}`)).not.toContain("账号");
   }
-  expect(told.get("sent")).toBe("Sent to a@example.com.");
+  // What a step gave back is somebody's own words, left as they are.
+  expect(told.get("sent")).toBe(
+    "Sent: 熊宝账号停用或注销了，请联系管理员恢复。",
+  );
   expect(told.get("open")).toBeNull();
 });

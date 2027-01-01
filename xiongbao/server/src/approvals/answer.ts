@@ -52,6 +52,9 @@ export function answerOf({
   return content;
 }
 
+/** 服务器自己说没有做的那几句。员工或应用做成了答的话里也可能有一样的字，那是别人的内容，一个字不动。 */
+const OURS = /^(?:Not done: |账号停用过，|这个账号的访问权限已被收回，)/;
+
 /** 群里的一轮读到的答案：员工照着它回话，大家都看得见，所以不说谁的账号停用了。 */
 export const answersInGroup = (
   answers: ReadonlyMap<string, string | null>,
@@ -59,6 +62,6 @@ export const answersInGroup = (
   new Map(
     [...answers].map(([call, answer]) => [
       call,
-      answer === null ? null : forEveryone(answer),
+      answer !== null && OURS.test(answer) ? forEveryone(answer) : answer,
     ]),
   );

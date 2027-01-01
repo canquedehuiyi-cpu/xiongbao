@@ -1,6 +1,11 @@
 import { and, eq, inArray, ne, or, sql } from "drizzle-orm";
 import type { Database } from "../../db/client";
-import { taskEvents, tasks, threadRunLiveness } from "../../db/schema";
+import {
+  taskEvents,
+  tasks,
+  threadRunLiveness,
+  threadRuns,
+} from "../../db/schema";
 import type { Delivery } from "../../tasks/delivery";
 import { runAsTenant } from "../../tenant/context";
 import type { AcpClosedTurn } from "./relay";
@@ -107,6 +112,8 @@ export function createLeftWork(deps: {
     threadId: string;
     id: string;
     text: string;
+    /** `DroppedTurn.ownRoundOf`. */
+    ownRoundOf?: string;
   }) => Promise<boolean>;
   sayAgainMs?: number;
 }): (turn: AcpClosedTurn) => Promise<void> {
@@ -133,9 +140,25 @@ export function createLeftWork(deps: {
     if (turn.why === "cancelled") return endOnCard(deps, turn);
     const id = endingOf(turn.turnId);
     const text = LEFT_WORK[turn.why];
-    const { tenantId, agentId, threadId } = turn;
+    const { tenantId, agentId, threadId, runRef } = turn;
+    const own = runRef
+      ? await runAsTenant(tenantId, () =>
+          deps.database
+            .select({ id: threadRuns.id })
+            .from(threadRuns)
+            .where(eq(threadRuns.id, runRef))
+            .limit(1),
+        )
+      : [];
     // 不等它：电脑的连接要等这里做完才关。
-    void say({ tenantId, agentId, threadId, id, text });
+    void say({
+      tenantId,
+      agentId,
+      threadId,
+      id,
+      text,
+      ...(own.length > 0 ? { ownRoundOf: tenantId } : {}),
+    });
     await endOnCard(deps, turn, text, { begun: turn.why !== "unstarted" });
   };
 }

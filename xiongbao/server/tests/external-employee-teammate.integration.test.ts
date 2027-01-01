@@ -17,6 +17,7 @@ import {
   externalEmployeesAmong,
   externalHirerOf,
 } from "../src/agents/acp/external";
+import { createLeftWork, LEFT_WORK } from "../src/agents/acp/left-work";
 import { acpPromptOf, createAcpTurnStore } from "../src/agents/acp/turns";
 import { HANDOFF_KIND, handoffRunId } from "../src/agents/handoff";
 import { sayWhereTurnWasAsked } from "../src/agents/handoff-wiring";
@@ -49,6 +50,7 @@ import {
 } from "../src/db/schema";
 import { teamBotAssignments } from "../src/db/schema/team-bots";
 import { createThreadResultPoster } from "../src/devices/queued-results";
+import { restoreTenant, suspendTenant } from "../src/platform/store";
 import { createTurnRunner } from "../src/routines/run-turn";
 import { createDelivery } from "../src/tasks/delivery";
 import { createNudgeRuns } from "../src/tasks/nudge-run";
@@ -59,6 +61,7 @@ import {
 } from "../src/team-bots/return-members-bots";
 import { createTeamBots } from "../src/team-bots/team-bots";
 import { runAsTenant } from "../src/tenant/context";
+import { VOIDED_QUEUED } from "../src/tenant/voided";
 import { createLocalThreadPlatform } from "../src/threads/local-platform";
 import {
   PostgresAgentRunner,
@@ -142,6 +145,20 @@ const groups = createGroupConversations({
       { id: sourceId },
     ),
 });
+/** In the group it was asked in, or in their own conversation. */
+const say = async (line: Parameters<typeof groups.sayFixed>[0]) => {
+  const { tenantId, agentId, threadId, id, text } = line;
+  if (await runAsTenant(tenantId, () => groups.sayFixed(line))) return true;
+  const outcome = await post({
+    tenantId,
+    origin: { botId: agentId, actorId: tenantId, threadId },
+    runId: id,
+    text,
+  });
+  // The transcript is written a moment after the run.
+  await whenRunPersisted(id);
+  return outcome !== "busy";
+};
 /** As the server starts it (`index.ts`). */
 const notices: Parameters<typeof createDroppedTurnNotices>[0] = {
   database,
@@ -153,19 +170,7 @@ const notices: Parameters<typeof createDroppedTurnNotices>[0] = {
       onlyUnsettled: true,
     }),
   giveUpCard: endFollowedCard(delivery),
-  tell: sayWhereTurnWasAsked(database, async (line) => {
-    const { tenantId, agentId, threadId, id, text } = line;
-    if (await runAsTenant(tenantId, () => groups.sayFixed(line))) return true;
-    const outcome = await post({
-      tenantId,
-      origin: { botId: agentId, actorId: tenantId, threadId },
-      runId: id,
-      text,
-    });
-    // The transcript is written a moment after the run.
-    await whenRunPersisted(id);
-    return outcome !== "busy";
-  }),
+  tell: sayWhereTurnWasAsked(database, say),
 };
 const tellDropped = createDroppedTurnNotices(notices);
 const people: string[] = [];
@@ -937,6 +942,54 @@ test("the same where the work never began: what was asked in the group is given 
   expect(await here.statuses()).toEqual(["cancelled", "cancelled"]);
   expect(await here.said()).toEqual(said);
 });
+
+for (const [what, over] of [
+  ["their account was disabled and is back", VOIDED_QUEUED],
+  ["the computer went away in the middle of it", LEFT_WORK.lost],
+] as const)
+  test(`its hirer has left the group and nudged their own card, and ${what}: only they are told`, async () => {
+    const here = await brought();
+    await here.asks("@小码 修构建");
+    const turn = await here.begins();
+    await turns.setStatus(here.hirer.id, turn.turnId, "done");
+    await here.hirerLeaves();
+    await nudged(here.hirer, here.external);
+    const own = (await here.work()).at(-1);
+    if (!own) throw new Error("no round of their own");
+    const before = await here.said();
+
+    if (over === VOIDED_QUEUED) {
+      await suspendTenant(database, here.hirer.id, { id: "operator" });
+      await serverStarts();
+      await restoreTenant(database, here.hirer.id);
+      await tellDropped(here.hirer.id);
+      expect(await here.statuses()).toEqual(["done", "cancelled"]);
+    } else {
+      await turns.setStatus(here.hirer.id, own.turnId, "running");
+      const told = Promise.withResolvers<void>();
+      await createLeftWork({
+        database,
+        delivery,
+        say: async (line) => {
+          const said = await say(line);
+          told.resolve();
+          return said;
+        },
+      })({
+        tenantId: here.hirer.id,
+        agentId: here.external,
+        deviceId: "laptop",
+        threadId: own.threadId,
+        turnId: own.turnId,
+        runRef: acpPromptOf(own).runRef,
+        status: "interrupted",
+        why: "lost",
+      });
+      await told.promise;
+    }
+    expect(await lastIn(here.hirer, own.threadId)).toBe(over);
+    expect(await here.said()).toEqual(before);
+  });
 
 test("its hirer has left the group, and removes the computer: the group is told that it is given up", async () => {
   const here = await brought();
