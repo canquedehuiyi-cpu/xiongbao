@@ -158,7 +158,10 @@ const SRC_DOORS: Record<string, Record<string, number>> = {
   // Same shape as bot-owner.ts's `ownerTenantsOfBots`; a SECURITY DEFINER lookup is the follow-up.
   // A queued turn whose hirer was out: told in the group it was asked for in, which everyone there reads,
   // or, by the second, marked to be told in the hirer's own conversation, once it is known to be no group.
-  "src/agents/acp/agent.ts": { 'runAsTenant("platform"': 2 },
+  // The third: one asked for by a colleague whose account was disabled, told in the group, where their
+  // conversation is theirs, and on the hirer's card. The fourth: that an answer which came after that is not
+  // said there.
+  "src/agents/acp/agent.ts": { 'runAsTenant("platform"': 4 },
   "src/agents/acp/external.ts": { "asPlatform(": 1 },
   "src/agents/bot-owner.ts": { "asPlatform(": 2 },
   "src/agents/handoff-runner.ts": { 'runAsTenant("platform"': 1 },
@@ -365,13 +368,17 @@ const SRC_DOORS: Record<string, Record<string, number>> = {
     'runAsTenant("platform"': 3,
     'runAsTenant("system"': 2,
   },
-  "src/tenant/access.ts": { 'runAsTenant("platform"': 4 },
+  // The last of them reads when a person was out, for work that asks afterwards whether it was done before.
+  "src/tenant/access.ts": { 'runAsTenant("platform"': 5 },
   // `actAs` itself: one transaction's statements, moved into the frame its caller names.
   "src/tenant/act-as.ts": { "set_config('app.tenant_id', ${tenant}": 1 },
   // Whose ban it is, and whether another side still has the person out: read and written for them.
   "src/tenant/bans.ts": { 'runAsTenant("platform"': 2 },
   // `asPlatform` itself.
   "src/tenant/context.ts": { 'runAsTenant("platform"': 1 },
+  // Who asked a colleague's external employee in a group: one id, by the conversation's, which the hirer's
+  // frame cannot see.
+  "src/tenant/asker.ts": { 'runAsTenant("platform"': 1 },
   // Letting somebody back in ends what they had waiting, in the `platform` transaction that lifts the ban.
   // A table only its owner can see answers `platform` with no rows, so for those the same transaction
   // becomes the person's frame and then what it was before (`asThePerson`).

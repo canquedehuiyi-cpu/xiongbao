@@ -24,8 +24,10 @@ import { threads } from "../../db/schema";
 import type { DeviceChannel } from "../../devices/channel";
 import { CONSENT_DUE_MESSAGE, consentDue } from "../../legal/gate";
 import { dueSaidIn } from "../../tasks/due-time";
+import { askerOf } from "../../tenant/asker";
 import { runAsTenant } from "../../tenant/context";
 import { currentSignIn, withWorkSignIn } from "../../tenant/sign-in-frame";
+import { sayAskedTurnVoid } from "../../tenant/void-asked";
 import { dropQueuedTurns, sayTurnsVoid } from "../../tenant/void-records";
 import { conversationDeleted } from "../../threads/called-off";
 import {
@@ -38,8 +40,10 @@ import { markModelFree } from "../../threads/model-free";
 import { adoptRunnerCard } from "../../threads/postgres-runner";
 import { withRunSideEvents } from "../../threads/run-side-events";
 import {
+  saidInTime,
   saidItsLast,
   stoppedOnItsOwn,
+  stoppingForLostAccess,
   timesItself,
 } from "../../threads/stopped-runs";
 import {
@@ -1635,7 +1639,13 @@ export type AcpThreadRunner = {
       forwardedProps: Record<string, never>;
     };
   }) => Observable<BaseEvent>;
+  stop?: (request: { threadId: string; runId: string }) => Promise<unknown>;
 };
+
+/** How often a turn asks whether the colleague who asked for it still has their account. */
+const ASKER_CHECK_MS = 5_000;
+/** How often it is tried to say that a turn is void because that account is gone. */
+const SAY_TRIES = 3;
 
 /**
  * `startQueuedTurn` (relay.ts): a turn queued while the computer was away (or its lane busy, or by
@@ -1690,6 +1700,8 @@ export function createAcpTurnStarter(options: {
   ) => Promise<void>;
   /** Whether this person's account is disabled, or was since then (`accessLost`, tenant/access.ts). */
   accessLost?: (userId: string, since: number) => Promise<boolean>;
+  /** Only for tests. */
+  askerCheckMs?: number;
   log?: (message: string) => void;
 }): AcpTurnStarter {
   const { database, turns, runner } = options;
@@ -1713,6 +1725,27 @@ export function createAcpTurnStarter(options: {
         return stored !== null && acpPromptOf(stored).accountCut === true;
       },
     );
+  /**
+   * Asked for by a colleague whose account is gone, or was since: said, and the card closed or held. Tried
+   * again where it cannot be written: nobody comes by a turn that is over to say it later.
+   */
+  const sayAskerGone = async (row: AcpTurnRow, begun: boolean) => {
+    for (let tries = 1; ; tries++)
+      try {
+        return await runAsTenant("platform", () =>
+          database.transaction((tx) =>
+            sayAskedTurnVoid(
+              tx,
+              { ...row, runRef: acpPromptOf(row).runRef ?? null },
+              begun,
+            ),
+          ),
+        );
+      } catch (error) {
+        if (tries === SAY_TRIES) throw error;
+        await new Promise((resolve) => setTimeout(resolve, tries * 200));
+      }
+  };
   /** False: the turn has nowhere to go on (not started, nothing changed). */
   const post = (row: AcpTurnRow, adopted: boolean): Promise<boolean> =>
     inItsSignIn(row, async () => {
@@ -1732,6 +1765,18 @@ export function createAcpTurnStarter(options: {
         await runAsTenant("platform", () =>
           dropQueuedTurns(database, row.tenantId, [row.turnId]),
         );
+        return false;
+      }
+      const asker = options.accessLost
+        ? await askerOf(database, row.threadId, row.tenantId)
+        : null;
+      const askerGone = async () =>
+        asker !== null &&
+        (await options.accessLost?.(asker, row.createdAt.getTime())) === true;
+      if (await askerGone()) {
+        await sayAskerGone(row, adopted);
+        if (!adopted)
+          await turns.setStatus(row.tenantId, row.turnId, "cancelled");
         return false;
       }
       const employee = await options.employeeFor(row);
@@ -1779,6 +1824,31 @@ export function createAcpTurnStarter(options: {
       let error: string | null = null;
       let queuedAgain = false;
       let prompted = false;
+      // Its asker's account was disabled under it: stopped as its hirer's would be, and the group is told.
+      let gone = false;
+      let asking: ReturnType<typeof setInterval> | undefined;
+      // It has come to its end: whatever it came to is its answer.
+      let over = false;
+      const stopIfAskerGone = async () => {
+        if (gone || !(await askerGone())) return;
+        if (await saidInTime(runId)) return;
+        if (gone || over) return;
+        gone = true;
+        clearInterval(asking);
+        const say = (begun: boolean) =>
+          sayAskerGone(row, begun).catch((reason: unknown) =>
+            log(
+              `acp: turn ${row.turnId} is void and it could not be said: ${reason instanceof Error ? reason.message : String(reason)}`,
+            ),
+          );
+        const begun = prompted;
+        await say(begun);
+        await stoppingForLostAccess(() =>
+          runner.stop?.({ threadId: row.threadId, runId }),
+        );
+        // It had got to the computer meanwhile.
+        if (prompted && !begun) await say(true);
+      };
       agent.started.then(
         () => {
           prompted = true;
@@ -1791,17 +1861,23 @@ export function createAcpTurnStarter(options: {
       });
       failed.catch(() => undefined);
       const tell = (text: string, failedRun: boolean) => {
-        if (!options.announce) return;
-        void runAsTenant(row.tenantId, () =>
-          (options.announce as NonNullable<typeof options.announce>)({
+        void runAsTenant(row.tenantId, async () => {
+          // No answer comes into the conversation of whoever is out, or was since: the group hears that.
+          if (await askerGone())
+            return runAsTenant("platform", () =>
+              database.transaction((tx) =>
+                sayTurnsVoid(tx, row.tenantId, [row], new Set([row.turnId])),
+              ),
+            );
+          await options.announce?.({
             tenantId: row.tenantId,
             agentId: row.agentId,
             threadId: row.threadId,
             ownerUserId: employee.ownerUserId,
             text,
             failed: failedRun,
-          }),
-        ).catch((reason: unknown) =>
+          });
+        }).catch((reason: unknown) =>
           log(
             `acp: the answer of turn ${row.turnId} could not be announced: ${reason instanceof Error ? reason.message : String(reason)}`,
           ),
@@ -1821,6 +1897,18 @@ export function createAcpTurnStarter(options: {
             forwardedProps: {},
           },
         });
+      if (asker !== null) {
+        asking = setInterval(
+          () =>
+            void stopIfAskerGone().catch((reason: unknown) =>
+              log(
+                `acp: whether turn ${row.turnId} may go on could not be read: ${reason instanceof Error ? reason.message : String(reason)}`,
+              ),
+            ),
+          options.askerCheckMs ?? ASKER_CHECK_MS,
+        );
+        asking.unref?.();
+      }
       // Refused, not started over a turn that came in since the question above: it is tried again.
       onlyOnIdleThread(() =>
         runRef ? adoptRunnerCard(runRef, start) : clearPersonChat(start),
@@ -1845,14 +1933,18 @@ export function createAcpTurnStarter(options: {
             queuedAgain = true;
         },
         error: (reason) => {
+          over = true;
+          clearInterval(asking);
           runFailed(reason);
           // Before its prompt went out it goes back in the queue and is tried again: nothing to say.
-          if (prompted) tell(`${employee.name}没能完成这件活。`, true);
+          if (prompted && !gone) tell(`${employee.name}没能完成这件活。`, true);
         },
         complete: () => {
+          over = true;
+          clearInterval(asking);
           runFailed(new Error("the run ended before its prompt was written"));
           // Before its prompt went out the turn is back in the queue: nothing to say yet.
-          if (queuedAgain || !prompted) return;
+          if (queuedAgain || !prompted || gone) return;
           // Half of an answer: the run that follows the work from here on tells it.
           if (agent.madeWay) return;
           const text = said.join("").trim();

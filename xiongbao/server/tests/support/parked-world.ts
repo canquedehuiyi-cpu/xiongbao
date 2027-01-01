@@ -61,10 +61,13 @@ import {
   pauseAccountWork,
 } from "../../src/xiongbao-account/sign-in";
 import { TEST_POOL, testDatabaseUrl } from "./database";
+import { slowlyAsked } from "./slowly-asked";
 
 export const database = createDatabase(testDatabaseUrl(), TEST_POOL);
 export const board = createTaskProjector(database);
-export const runner = new PostgresAgentRunner(database, board);
+/** 说完时问的，要它答得比停用还晚的时候用。 */
+export const lastWords = slowlyAsked(database);
+export const runner = new PostgresAgentRunner(lastWords.database, board);
 const disabled = new Map<string, boolean>();
 export const told: (EndedWait & { reason: string })[] = [];
 const account = async (id: string) => ({
@@ -209,8 +212,6 @@ export function listingFiles() {
     gateway: {
       markTurn: async () => undefined as never,
       turnChanges: async () => {
-        // 说完的那一刻问的「停用过没有」已经问到了库里，再说正在列。
-        await Bun.sleep(50);
         listing.resolve();
         await listed.promise;
         return null as never;

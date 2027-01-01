@@ -156,6 +156,14 @@ const MAY_HAVE_RUN =
 const turnedAway = (error: unknown): boolean =>
   error instanceof PluginRefusedError || error instanceof ApprovalRefusedError;
 
+/** 一步没做成的原因里，是调用过以后的：应用自己报的失败，或者没有答复。 */
+export const answeredByApp = (error: string): boolean =>
+  /^工具 \S+ (?:报告失败|没有答复)/.test(error);
+
+/** 一步没做成的原因里，是我们自己挡下的、根本没有调用的那些。应用说的不算，不管里面写了什么。 */
+export const turnedAwayUncalled = (error: string): boolean =>
+  /没有执行/.test(error) && !answeredByApp(error);
+
 export function createActionStepRunner(
   deps: ActionStepDependencies,
 ): ActionStepRunner {

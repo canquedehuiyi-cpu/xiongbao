@@ -640,6 +640,8 @@ export function createHandoffRunner(options: {
           const tries = Array.from({ length: item.attempts }, (_, at) =>
             steadyRunId(HANDOFF_KIND, item.key, at + 1),
           );
+          // And what the employee who handed it on had done: asked for again, that would be done twice.
+          if (work.runId) tries.push(work.runId);
           const runId = steadyRunId(HANDOFF_KIND, item.key, item.attempts);
           // One put back after it had begun, to be told of, is no such try (`givenUpAtCut`).
           const notBegun = async () => {

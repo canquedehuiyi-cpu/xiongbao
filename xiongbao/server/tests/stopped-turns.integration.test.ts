@@ -64,6 +64,7 @@ import { accountEmail } from "../src/xiongbao-account/identity";
 import { createAccountService } from "../src/xiongbao-account/service";
 import { configureSignIn } from "../src/xiongbao-account/sign-in";
 import { TEST_POOL, testDatabaseUrl } from "./support/database";
+import { slowlyAsked } from "./support/slowly-asked";
 
 const database = createDatabase(testDatabaseUrl(), TEST_POOL);
 const store = createPeopleStore(database, []);
@@ -273,9 +274,12 @@ class SaysAll extends HalfSaid {
   override tools = [COMPUTER];
   override runAgent = AbstractAgent.prototype.runAgent;
   override abortRun = () => {};
+  /** 开口以前。 */
+  before = () => {};
   override run({ threadId, runId }: RunAgentInput): Observable<BaseEvent> {
     const messageId = `reply-${runId}`;
     this.said.resolve();
+    this.before();
     return of(
       { type: EventType.RUN_STARTED, threadId, runId } as BaseEvent,
       {
@@ -330,15 +334,18 @@ async function halfWay(
     turnTimeoutMs,
     signal,
     taskId,
+    asks = database,
   }: {
     agent?: HalfSaid;
     turnTimeoutMs?: number;
     signal?: AbortSignal;
     /** 是哪张在跟的卡的一轮（{@link followed}）。 */
     taskId?: string;
+    /** 运行器用的数据库（{@link slowlyAsked}）。 */
+    asks?: typeof database;
   } = {},
 ): Promise<Started> {
-  const runner = new PostgresAgentRunner(database, board);
+  const runner = new PostgresAgentRunner(asks, board);
   const runId = randomUUID();
   const threadId = `thread-${taskId ? who.id : runId}`;
   const forCard = <T>(work: () => T): T =>
@@ -376,8 +383,9 @@ async function halfWayHop(
   who: Person,
   onBoard = false,
   agent = new HalfSaid({ agentId: who.agentId }),
+  asks = database,
 ): Promise<Started> {
-  const runner = new PostgresAgentRunner(database);
+  const runner = new PostgresAgentRunner(asks);
   const runId = randomUUID();
   const threadId = `thread-${runId}`;
   const hop = createHandoffDelivery({
@@ -493,16 +501,34 @@ test.concurrent.each(WAYS)(
   20_000,
 );
 
-test.concurrent.each(WAYS)(
+/** 说完那一刻问的，比停用先查到，还是停用以后才查到。 */
+const ASKED = [
+  ["", false],
+  ["，说完时问的停用以后才查到", true],
+] as const;
+
+test.concurrent.each(
+  ASKED.flatMap(([when, late]) =>
+    WAYS.map(([how, kind, stop]) => [how + when, kind, stop, late] as const),
+  ),
+)(
   "%s时已经说完、只差收尾：照实记做完",
-  async (_, kind, stop) => {
-    const turn = await halfWay(await person(kind));
-    const hop = await halfWayHop(await person(kind));
+  async (_, kind, stop, late) => {
+    const slow = slowlyAsked(database);
+    const turn = await halfWay(await person(kind), { asks: slow.database });
+    const hop = await halfWayHop(
+      await person(kind),
+      false,
+      undefined,
+      slow.database,
+    );
+    if (late) slow.ask();
     for (const { agent } of [turn, hop]) {
       agent.finish(false);
       await agent.over.promise;
     }
     await Promise.all([turn, hop].map(stop));
+    slow.answer();
     const ends = [await turn.ended, await hop.ended];
     // 熊宝账号自己停用的，从停用那一刻起它的活都算断在那里（`endedAtCut`）。
     if (kind === "bear") return;
@@ -1005,7 +1031,7 @@ test.each([
   },
 );
 
-test.each([
+const STOPS: [string, (turn: Started) => Promise<unknown>][] = [
   [
     "管理员停用",
     async (turn: Started) => {
@@ -1034,38 +1060,70 @@ test.each([
     ({ who }: Started) => asPlatform(() => store.revoke(who.id, "boss")),
   ],
   ["本人点了停止", byHand],
-])("话已经说完，正在列这一轮留下的文件，%s：照实记做完", async (_, stop) => {
-  const listing = Promise.withResolvers<void>();
-  const listed = Promise.withResolvers<void>();
-  const seat = { key: { kind: "bot", id: "seat" } } as never;
-  configureTurnArtifacts({
-    gateway: {
-      markTurn: async () => undefined as never,
-      turnChanges: async () => {
-        listing.resolve();
-        await listed.promise;
-        return null as never;
+];
+
+test.each(
+  ASKED.flatMap(([when, late]) =>
+    STOPS.map(([how, stop]) => [how + when, stop, late] as const),
+  ),
+)(
+  "话已经说完，正在列这一轮留下的文件，%s：照实记做完",
+  async (_, stop, late) => {
+    const slow = slowlyAsked(database);
+    const listing = Promise.withResolvers<void>();
+    const listed = Promise.withResolvers<void>();
+    const seat = { key: { kind: "bot", id: "seat" } } as never;
+    configureTurnArtifacts({
+      gateway: {
+        markTurn: async () => undefined as never,
+        turnChanges: async () => {
+          listing.resolve();
+          await listed.promise;
+          return null as never;
+        },
       },
-    },
-    seatOf: async () => seat,
+      seatOf: async () => seat,
+    });
+    try {
+      const who = await person("mail");
+      const agent = new SaysAll({ agentId: who.agentId });
+      if (late) agent.before = slow.ask;
+      const turn = await halfWay(who, { agent, asks: slow.database });
+      await listing.promise;
+      await stop(turn);
+      listed.resolve();
+      slow.answer();
+      expect(await turn.ended).toBe("做完了：都查完了");
+      // 恢复那一刻先把它记成作废，这一轮收好尾再改过来，所以要等它。
+      await settledAs(who, turn.runId, { status: "awaiting_review", on: null });
+      expect(await cardOf(turn)).toMatchObject({
+        status: "awaiting_review",
+        lastError: null,
+      });
+    } finally {
+      slow.answer();
+      listed.resolve();
+      configureTurnArtifacts(undefined);
+    }
+  },
+);
+
+test.each([
+  ["还停用着", false],
+  ["马上又恢复", true],
+])("停用以后才说完，%s，说完时问的过后才查到：没做完", async (_, back) => {
+  const slow = slowlyAsked(database);
+  const turn = await halfWay(await person("mail"), { asks: slow.database });
+  await suspended(turn);
+  slow.ask();
+  turn.agent.finish(false);
+  await turn.agent.over.promise;
+  if (back) await restoreTenant(database, turn.who.id);
+  slow.answer();
+  turn.agent.finish();
+  expect(await turn.ended).toMatch(/^没做完：/);
+  expect(await cardOf(turn)).toMatchObject({
+    status: "failed",
+    lastError: VOIDED_REASON,
   });
-  try {
-    const who = await person("mail");
-    const turn = await halfWay(who, {
-      agent: new SaysAll({ agentId: who.agentId }),
-    });
-    await listing.promise;
-    await stop(turn);
-    listed.resolve();
-    expect(await turn.ended).toBe("做完了：都查完了");
-    // 恢复那一刻先把它记成作废，这一轮收好尾再改过来，所以要等它。
-    await settledAs(who, turn.runId, { status: "awaiting_review", on: null });
-    expect(await cardOf(turn)).toMatchObject({
-      status: "awaiting_review",
-      lastError: null,
-    });
-  } finally {
-    listed.resolve();
-    configureTurnArtifacts(undefined);
-  }
 });

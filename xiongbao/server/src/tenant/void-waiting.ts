@@ -22,7 +22,11 @@
  * reported as unknown by its own sweep).
  */
 
-import { HANDLED_BY_PERSON } from "@xiongbao/shared/approval-outcomes";
+import {
+  HANDLED_BY_PERSON,
+  WITHDRAWN_APPROVALS_OFF,
+  WITHDRAWN_RULE_ALLOWS,
+} from "@xiongbao/shared/approval-outcomes";
 import {
   and,
   eq,
@@ -60,6 +64,7 @@ import {
   computerWaits,
   deliveryInbox,
   deliveryOutbox,
+  flowRunRetries,
   groupMessagePrivate,
   groupMessages,
   groupTaskRuns,
@@ -88,6 +93,7 @@ import {
 } from "../db/schema";
 import { TEAM_TENANT } from "../db/schema/tenant";
 import { PHONE_TASK_RUNS } from "../phone-tasks/store";
+import { answeredByApp, turnedAwayUncalled } from "../pipeline/action-step";
 import { nextOccurrence, ScheduleRefusedError } from "../routines/schedule";
 import { holdCards } from "../tasks/account-cut";
 import { triedRuns } from "../tasks/runner";
@@ -101,6 +107,7 @@ import {
 import { flowRunEventWriter } from "../wakerflows/store";
 import { DEFAULT_MAX_ATTEMPTS } from "../work/queue";
 import { WORK_CUT_REASON } from "../xiongbao-account/sign-in";
+import type { Held } from "./access";
 import { actedNearCard, actedNearCardUntil } from "./acted-nearby";
 import { cardsActedNear, toolsMayAct } from "./acted-steps";
 import {
@@ -114,6 +121,7 @@ import {
   voidGroupTurn,
   workOfAction,
 } from "./void-actions";
+import { voidAskedTurns } from "./void-asked";
 import {
   among,
   cardOfTurn,
@@ -232,10 +240,14 @@ const waiting = (userId: string, tries: Readonly<Record<string, number>>) =>
 const answersGoingHome = sql`(${workItems.kind} = 'bot.message' and ${workItems.payload}->>'answerIn' <> '' and ${workItems.payload}->>'answer' <> ''
   and not ${isInSharedGroup(sql`${workItems.payload}->>'answerIn'`)})`;
 
-/** End everything of this person's that is queued or waiting, inside the transaction that lets them back in. */
+/**
+ * End everything of this person's that is queued or waiting, inside the transaction that lets them back in.
+ * `held`: whether they had access from one moment to another, with the ban that ends here counted in.
+ */
 export async function voidWaitingWork(
   tx: Transaction,
   userId: string,
+  held: Held,
 ): Promise<void> {
   // First, as everything that touches a computer's queue does: its lock before any row of it.
   await voidDeviceActions(tx, userId);
@@ -246,13 +258,14 @@ export async function voidWaitingWork(
     .where(eq(responsibilities.tenantId, userId))
     .orderBy(responsibilities.id)
     .for("update");
-  const { over, rows } = await overBeforeTheBan(tx, userId);
+  const { over, rows } = await overBeforeTheBan(tx, userId, held);
   const goingOn = await workGoingOn(tx, userId);
   // Before the queue rows and the turns they are looked up by.
   const followed = await voidAfterActions(tx, userId, over);
   await voidGoalsAfterActions(tx, userId, over);
-  const parked = await voidDecisions(tx, userId, rows);
+  const parked = await voidDecisions(tx, userId, rows, held);
   const unstarted = await voidTurns(tx, userId);
+  await voidAskedTurns(tx, userId, runRefOfTurn);
   await skipMissedOccurrences(tx, userId);
   const steps = await voidPipelines(tx, userId);
   await voidMessages(tx, userId);
@@ -287,7 +300,8 @@ export async function voidWaitingWork(
 
 /**
  * Actions for a computer that was not connected. What was approved is already recorded as used up, so
- * nothing else stands between one of these and the computer once it is back.
+ * nothing else stands between one of these and the computer once it is back. Their own computers, and a
+ * colleague's whose employee they had asked: that one may have been away for as long as they were out.
  *
  * `last_error` is the word the queue reads the outcome from: anything else would count as an action whose
  * result nobody knows, and stop the computer. Why goes in the payload, for the conversation to say
@@ -298,8 +312,11 @@ async function voidDeviceActions(
   userId: string,
 ): Promise<void> {
   const unsent = and(
-    eq(workItems.tenantId, userId),
-    sql`starts_with(${workItems.kind}, ${`runner.action/${userId}/`})`,
+    sql`starts_with(${workItems.kind}, 'runner.action/')`,
+    or(
+      eq(workItems.tenantId, userId),
+      sql`${workItems.payload}->'origin'->>'actorId' = ${userId}`,
+    ),
     isNull(workItems.finishedAt),
     eq(workItems.attempts, 0),
   );
@@ -781,6 +798,7 @@ async function voidDecisions(
   tx: Transaction,
   userId: string,
   over: readonly string[],
+  held: Held,
 ): Promise<string[]> {
   const reason = sql`case when ${approvalRequests.decision} = 'handled'
     then ${{ content: HANDLED_BY_PERSON }}::jsonb
@@ -898,7 +916,7 @@ async function voidDecisions(
       continuation: computerWaits.continuation,
     });
   const parked = [...signIns, ...answered, ...waits].filter(
-    ({ id }) => !carryOnInTime(id),
+    ({ id }) => !carryOnInTime(id, held),
   );
   const waitedFor = [
     ...undecided.map(({ runId }) => runId),
@@ -1092,8 +1110,9 @@ async function runsThatWaited(
 async function overBeforeTheBan(
   tx: Transaction,
   userId: string,
+  held: Held,
 ): Promise<{ over: string[]; rows: string[] }> {
-  const waits = carryOnsInTime();
+  const waits = carryOnsInTime(held);
   const carriedOn =
     waits.length === 0
       ? []
@@ -1110,7 +1129,7 @@ async function overBeforeTheBan(
               ),
             ),
           );
-  const { refs, rows } = endingInTime();
+  const { refs, rows } = endingInTime(held);
   // One in a group others are in is void all the same: its owner is out, and cannot be asked whether they
   // may read it (`staysAnswered`, channels/group.ts).
   const shared = (
@@ -1332,49 +1351,193 @@ type PipelineRun = Pick<typeof groupTaskRuns.$inferSelect, "id" | "steps">;
 const stepsOf = ({ steps }: Pick<PipelineRun, "steps">) =>
   Array.isArray(steps) ? steps : [];
 
-/** What is known of these steps of one run, whatever they did it with. `open`: the runs as they were. */
+const NOTHING_DONE = [VOIDED_REASON, withoutWhoseAccount(VOIDED_REASON)];
+const MAY_BE_DONE = Object.values(VOIDED_ACTION_REASONS).flatMap((said) => [
+  said,
+  withoutWhoseAccount(said),
+]);
+/** Why a request was taken back that its person had not answered, for what it asked to go on without. */
+const ALLOWED_BY_RULE: readonly string[] = [
+  WITHDRAWN_APPROVALS_OFF,
+  WITHDRAWN_RULE_ALLOWS,
+];
+
+/**
+ * What is known of these steps of one run, whatever they did it with. `open`: the runs as they were.
+ * `read`: the runs within this one whose steps have been looked at.
+ */
 async function saidBySteps(
   tx: Transaction,
   userId: string,
   steps: readonly PipelineStepStateRow[],
-  open: readonly PipelineRun[],
+  open: readonly TriedRun[],
+  read: Set<string> = new Set(),
 ): Promise<string[]> {
   const refs = steps.flatMap(({ runRef }) => runRef ?? []);
   const said = [...(await reasonsOfWork(tx, userId, refs)).values()];
   for (const step of steps)
-    said.push(...(await saidByStep(tx, userId, step, open)));
+    said.push(...(await saidByStep(tx, userId, step, open, read)));
   return said;
 }
 
 /**
+ * Whether an action step that is over never got to its app: we turned it away, its person skipped it or it
+ * had stopped for a decision that never let it go on, or this looked at it before (an earlier disable) and
+ * nothing of it was done. A request that was allowed, or taken back because a rule allows it from now on,
+ * says nothing: what a rule lets through is not marked on it.
+ */
+async function neverCalled(
+  tx: Transaction,
+  userId: string,
+  runRef: string,
+  { state, error }: PipelineStepStateRow,
+): Promise<boolean> {
+  if (state !== "failed" && state !== "skipped") return false;
+  if (error) {
+    if (MAY_BE_DONE.includes(error) || answeredByApp(error)) return false;
+    if (NOTHING_DONE.includes(error) || turnedAwayUncalled(error)) return true;
+  }
+  const asked = await tx
+    .select({
+      status: approvalRequests.status,
+      why: sql<string | null>`${approvalRequests.result}->>'error'`,
+    })
+    .from(approvalRequests)
+    .where(
+      and(
+        eq(approvalRequests.ownerUserId, userId),
+        eq(approvalRequests.runId, runRef),
+      ),
+    );
+  return (
+    asked.length > 0 &&
+    asked.every(
+      ({ status, why }) =>
+        status === "pending" ||
+        (status === "denied" && !ALLOWED_BY_RULE.includes(why ?? "")),
+    )
+  );
+}
+
+/**
  * What a step did that is in no turn of its own: an app called with nobody in between, which leaves no step
- * to look at and, where nobody had to be asked, no request; or a Flow started within this one.
+ * to look at and, where nobody had to be asked, no request; or a Flow started within this one, whichever
+ * time it was tried.
  */
 async function saidByStep(
   tx: Transaction,
   userId: string,
-  { kind, tool, runRef, approvalId, childRunId }: PipelineStepStateRow,
-  open: readonly PipelineRun[],
+  step: PipelineStepStateRow,
+  open: readonly TriedRun[],
+  read: Set<string> = new Set(),
 ): Promise<string[]> {
+  const { kind, tool, runRef, approvalId, childRunId } = step;
   if (kind === "action")
-    return tool && runRef && !approvalId && (await toolsMayAct(tx, [tool]))
+    return tool &&
+      runRef &&
+      !approvalId &&
+      (await toolsMayAct(tx, [tool])) &&
+      !(await neverCalled(tx, userId, runRef, step))
       ? [VOIDED_ACTION_REASONS.maybe]
       : [];
-  if (!childRunId) return [];
+  if (!childRunId || read.has(childRunId)) return [];
   const child =
     open.find(({ id }) => id === childRunId) ??
-    (
-      await tx
-        .select({ id: groupTaskRuns.id, steps: groupTaskRuns.steps })
-        .from(groupTaskRuns)
-        .where(
+    (await triedRun(tx, userId, childRunId));
+  if (!child) return [];
+  const said: string[] = [];
+  for (const one of [child, ...(await otherTries(tx, userId, child))]) {
+    if (read.has(one.id)) continue;
+    read.add(one.id);
+    said.push(...(await saidBySteps(tx, userId, stepsOf(one), open, read)));
+  }
+  return said;
+}
+
+type TriedRun = PipelineRun &
+  Pick<typeof groupTaskRuns.$inferSelect, "parentRunId" | "parentStepId">;
+
+const ofTry = {
+  id: groupTaskRuns.id,
+  steps: groupTaskRuns.steps,
+  parentRunId: groupTaskRuns.parentRunId,
+  parentStepId: groupTaskRuns.parentStepId,
+};
+
+const triedRun = async (
+  tx: Transaction,
+  userId: string,
+  id: string,
+): Promise<TriedRun | undefined> =>
+  (
+    await tx
+      .select(ofTry)
+      .from(groupTaskRuns)
+      .where(and(eq(groupTaskRuns.tenantId, userId), eq(groupTaskRuns.id, id)))
+  )[0];
+
+/**
+ * The other runs of the same piece of work, by their steps: what this one was started again from, and those
+ * started again from that (`retry`, wakerflows/store.ts). What was over by then is in the new run with its
+ * output alone, and the step it starts at with nothing: which turn or app it was done by is only to be read
+ * here. One started by a step of another Flow is a new run each time that one is started again: what the same
+ * step had started before is the same work.
+ */
+async function otherTries(
+  tx: Transaction,
+  userId: string,
+  run: TriedRun,
+): Promise<TriedRun[]> {
+  const found = new Map([[run.id, run]]);
+  const look = async (which: SQL | undefined) => {
+    const rows = await tx
+      .select(ofTry)
+      .from(groupTaskRuns)
+      .where(and(eq(groupTaskRuns.tenantId, userId), which));
+    const more = rows.filter(({ id }) => !found.has(id));
+    for (const one of more) found.set(one.id, one);
+    return more;
+  };
+  const { parentRunId, parentStepId } = run;
+  let next: TriedRun[] = [run];
+  if (parentRunId && parentStepId) {
+    const parent = await triedRun(tx, userId, parentRunId);
+    const before = parent ? await otherTries(tx, userId, parent) : [];
+    if (before.length > 0)
+      next.push(
+        ...(await look(
           and(
-            eq(groupTaskRuns.tenantId, userId),
-            eq(groupTaskRuns.id, childRunId),
+            eq(groupTaskRuns.parentStepId, parentStepId),
+            inArray(
+              groupTaskRuns.parentRunId,
+              before.map(({ id }) => id),
+            ),
           ),
-        )
-    )[0];
-  return child ? saidBySteps(tx, userId, stepsOf(child), open) : [];
+        )),
+      );
+  }
+  while (next.length > 0) {
+    const ids = next.map(({ id }) => id);
+    const retried = (
+      of: typeof flowRunRetries.newRunId | typeof flowRunRetries.sourceRunId,
+      from: typeof flowRunRetries.newRunId | typeof flowRunRetries.sourceRunId,
+    ) =>
+      inArray(
+        groupTaskRuns.id,
+        tx
+          .select({ id: of })
+          .from(flowRunRetries)
+          .where(and(eq(flowRunRetries.tenantId, userId), inArray(from, ids))),
+      );
+    next = await look(
+      or(
+        retried(flowRunRetries.sourceRunId, flowRunRetries.newRunId),
+        retried(flowRunRetries.newRunId, flowRunRetries.sourceRunId),
+      ),
+    );
+  }
+  found.delete(run.id);
+  return [...found.values()];
 }
 
 /**
@@ -1419,15 +1582,25 @@ async function voidPipelines(
     const before = stepsOf(run);
     // The step it stopped at may have had its action done: trying again from there would do it twice.
     const step = before[run.cursor];
+    const earlier = run.flowId
+      ? (await otherTries(tx, userId, run)).map(stepsOf)
+      : [];
     const reason = firstOf([
       await reasonOfRun(tx, userId, step?.runRef ?? "", step?.approvalId),
       ...(step ? await saidByStep(tx, userId, step, open) : []),
+      ...(await saidBySteps(
+        tx,
+        userId,
+        // Going on from here does the steps after it again as well.
+        earlier.flatMap((steps) => steps.slice(run.cursor)),
+        open,
+      )),
     ]);
     const refs = before.flatMap(({ runRef }) => runRef ?? []);
     // Its card is of all the steps: one that was over by then may have had its action done as well.
     const whole = firstOf([
       reason,
-      ...(await saidBySteps(tx, userId, before, open)),
+      ...(await saidBySteps(tx, userId, [...before, ...earlier.flat()], open)),
     ]);
     const after = before.map((step, at): PipelineStepStateRow => {
       if (at !== run.cursor || stepIsSettled(step.state)) return step;
@@ -1681,33 +1854,30 @@ async function voidQueue(
     payload: (row.payload ?? {}) as Record<string, unknown>,
   }));
   await recordUnfired(tx, userId, rows);
-  const begun = [
-    ...rows.flatMap(({ kind, key, attempts }): Begun[] =>
-      attempts === 0
-        ? []
-        : kind === "bot.wakeup"
-          ? [{ kind, key, tries: [steadyRunId(kind, key)] }]
-          : kind === "bot.message"
-            ? [
-                {
-                  kind,
-                  key,
-                  tries: Array.from({ length: attempts }, (_, at) =>
-                    steadyRunId(kind, key, at + 1),
-                  ),
-                },
-              ]
-            : [],
-    ),
-    // Whether one of these was begun is in no column any more; a try there never was has no run.
-    ...listed.map(
-      ({ key, payload }): Begun => ({
-        kind: "proactive.task",
+  const begun = rows.flatMap(({ kind, key, attempts, payload }): Begun[] => {
+    if (kind === "bot.message") {
+      const tries = Array.from({ length: attempts }, (_, at) =>
+        steadyRunId(kind, key, at + 1),
+      );
+      // Said again to the employee who handed it on, its own part would be done twice.
+      if (typeof payload.runId === "string") tries.push(payload.runId);
+      return tries.length > 0 ? [{ kind, key, tries }] : [];
+    }
+    return kind === "bot.wakeup" && attempts > 0
+      ? [{ kind, key, tries: [steadyRunId(kind, key)] }]
+      : [];
+  });
+  // Whether one of these was begun is in no column any more; a try there never was has no run.
+  for (const { key, payload } of listed)
+    begun.push({
+      kind: "proactive.task",
+      key,
+      tries: await triedRuns(tx, userId, {
         key,
-        tries: triedRuns({ key, payload, attempts: TASK_RUNS }),
+        payload,
+        attempts: TASK_RUNS,
       }),
-    ),
-  ];
+    });
   return {
     begun,
     // Most have a card only if a person wrote in the conversation just as they were to start.

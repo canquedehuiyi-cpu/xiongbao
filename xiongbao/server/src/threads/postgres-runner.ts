@@ -2107,7 +2107,7 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
         ref: entryCardRef ?? cardRef,
         row: workingRow(tenant),
         since,
-        lost: () => accessLost(this.database, tenant, since),
+        lost: (until) => accessLost(this.database, tenant, since, until),
       });
       // Running from here, as the store counts it; `finally` covers a `run` that throws instead.
       let started: Observable<BaseEvent>;

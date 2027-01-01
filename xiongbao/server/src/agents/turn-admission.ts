@@ -21,6 +21,7 @@ export const serverTurnAdmission: TurnAdmission = async ({
   const admitted = await guardBotTurn({
     ownerUserId,
     agentId,
+    threadId,
     signal,
     ...(runId ? { over: () => saidInTime(runId) } : {}),
   });

@@ -22,6 +22,7 @@ import {
 import { dropAcpTurnsOf } from "../agents/acp/account-cut";
 import type { Database } from "../db/client";
 import { registeredDevices, threadRuns, workItems } from "../db/schema";
+import { accessLost } from "../tenant/access";
 import { actAs } from "../tenant/act-as";
 import { runAsTenant } from "../tenant/context";
 import type { SignedInWith } from "../tenant/sign-in-frame";
@@ -135,7 +136,7 @@ export type QueuedNotice = {
   payload: unknown;
   origin: QueuedOrigin;
   receipt: ActionReceipt;
-  /** Never sent: the person's account was disabled while it waited (`tenant/void-waiting.ts`). */
+  /** Never sent: an account it was for was disabled while it waited (`tenant/void-waiting.ts`). */
   voided?: true;
   /** 还没发给电脑，熊宝账号就断开了，作废的（{@link dropWaitingActions}）。 */
   accountCut?: boolean;
@@ -179,6 +180,9 @@ function originOf(value: unknown): QueuedOrigin | null {
   }
   return origin;
 }
+/** Who an action in the queue was asked for by, where it says. */
+const askerOf = ({ payload }: { payload: unknown }): string =>
+  originOf((payload as Record<string, unknown> | null)?.origin)?.actorId ?? "";
 /** An action that waited behind another until its caller's time ran out: withdrawn, never sent. */
 export const DEVICE_BUSY =
   "这台设备一直在做别的操作，等到时间用完也没轮到这一步，所以没有执行，之后也不会自动执行。需要的话请重新发起。";
@@ -268,7 +272,8 @@ export type DeviceQueue = {
     owner: string,
   ) => Promise<QueuedNotice[]>;
   /**
-   * Settle a leased notice: `posted` or `skipped` is final, `null` hands it back to be tried again.
+   * Settle a leased notice: `posted` or `skipped` is final, `null` hands it back to be tried again, after
+   * those not tried yet.
    * False when the lease was no longer this owner's.
    */
   settleNotice: (
@@ -695,6 +700,21 @@ export function createDeviceQueue(
         .returning({ key: workItems.key });
       return !!row;
     });
+  /** An action that was never sent and is not going to be: {@link QueuedNotice.voided}. */
+  const voidUnsent = (target: DispatchTarget, key: string) =>
+    withDevice(target, (tx) =>
+      tx
+        .update(workItems)
+        .set(givenUp(sql`'{"voided": true}'::jsonb`))
+        .where(
+          and(
+            match(target, key),
+            isNull(workItems.finishedAt),
+            eq(workItems.attempts, 0),
+            isNull(workItems.claimedBy),
+          ),
+        ),
+    );
   /** The origin with when it was asked for, read before the device is held: it is another frame's to say. */
   const stamped = async (
     value: QueuedOrigin | undefined,
@@ -1117,6 +1137,8 @@ export function createDeviceQueue(
     },
     async drain(target, owner, execute) {
       let done = 0;
+      /** The row somebody else asked for, once they were found to have had access all the time it waited. */
+      let askedAbout: string | undefined;
       for (; done < 25; ) {
         const item = await withDevice(target, async (tx) => {
           const [blocked] = await tx
@@ -1143,6 +1165,9 @@ export function createDeviceQueue(
             .orderBy(workItems.createdAt, workItems.key)
             .limit(1);
           if (!next) return null;
+          const asker = askerOf(next);
+          if (asker && asker !== target.tenantId && next.key !== askedAbout)
+            return next;
           const origin = originOf(
             (next.payload as Record<string, unknown>).origin,
           );
@@ -1182,6 +1207,19 @@ export function createDeviceQueue(
         if (!item) return done;
         if (item === "taken back") continue;
         const key = item.key.slice(`${runnerQueueKind(target)}:`.length);
+        if (item.attempts === 0) {
+          /*
+           * Not taken yet. A colleague asked for it through an employee of this computer's owner, and
+           * nothing about the computer says what became of them: disabled now, or since they asked, and
+           * it is not done any more. Asked outside the owner's transaction, which cannot see the colleague.
+           */
+          if (
+            await accessLost(database, askerOf(item), item.createdAt.getTime())
+          )
+            await voidUnsent(target, key);
+          else askedAbout = item.key;
+          continue;
+        }
         const body = item.payload as {
           action?: string;
           payload?: unknown;
@@ -1220,7 +1258,7 @@ export function createDeviceQueue(
           isNotNull(workItems.finishedAt),
           sql`${workItems.payload}->'origin' is not null`,
           sql`(${workItems.payload}->'notice' is null or (${workItems.payload}->'notice'->>'state' = 'leased' and (${workItems.payload}->'notice'->>'until')::timestamptz <= now()))`,
-        )} order by ${workItems.finishedAt}, ${workItems.key} limit ${NOTICE_BATCH})`;
+        )} order by ${workItems.payload}->>'noticeAfter' nulls first, ${workItems.finishedAt}, ${workItems.key} limit ${NOTICE_BATCH})`;
         return tx
           .update(workItems)
           .set({
@@ -1261,7 +1299,9 @@ export function createDeviceQueue(
           .set({
             payload: outcome
               ? sql`${workItems.payload} || jsonb_build_object('notice', jsonb_build_object('state', ${outcome}::text, 'at', now()))`
-              : sql`${workItems.payload} - 'notice'`,
+              : // Due at once, behind those not tried yet: a full batch of one person's, who cannot be told
+                // anything for now, would be all that is ever taken.
+                sql`${workItems.payload} - 'notice' || jsonb_build_object('noticeAfter', to_char(clock_timestamp() at time zone 'utc', 'YYYY-MM-DD"T"HH24:MI:SS.US'))`,
             updatedAt: sql`now()`,
           })
           .where(

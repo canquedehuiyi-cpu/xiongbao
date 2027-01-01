@@ -57,7 +57,7 @@ type Provider = keyof typeof APPS;
 /**
  * 那边的服务。收到「执行」以后怎么答由每条测试定。`asked`：收到了几次。没等到答复也不自己再问一次，那会再做一遍。
  */
-let answers: (out: ServerResponse) => void = () => undefined;
+let answers: (out: ServerResponse) => unknown = () => undefined;
 let asked = 0;
 const json = (out: ServerResponse, status: number, body: unknown) => {
   out.writeHead(status, { "content-type": "application/json" });
@@ -162,12 +162,10 @@ afterAll(async () => {
   await tearDown();
 });
 
-/** 员工用了一次这个动作，账号随后停用又恢复：员工看到的答复，和卡上怎么说。 */
-async function voidedAfter(provider: Provider, connected = true) {
-  asked = 0;
-  const w = await world();
-  const { id, name, toolkit } = APPS[provider];
-  const store = createPluginStore({
+/** 正在用这个动作的人。 */
+let user: Awaited<ReturnType<typeof world>>;
+const storeOf = (provider: Provider) =>
+  createPluginStore({
     brokerProvider: provider,
     database,
     auditStore: createAuditStore(database),
@@ -177,6 +175,13 @@ async function voidedAfter(provider: Provider, connected = true) {
     broker: brokers[provider],
     approvalGate: createApprovalService(createApprovalStore(database)).gate,
   } as never);
+/** 员工用了一次这个动作，账号随后停用又恢复：员工看到的答复，和卡上怎么说。 */
+async function voidedAfter(provider: Provider, connected = true) {
+  asked = 0;
+  const w = await world();
+  user = w;
+  const { id, name, toolkit } = APPS[provider];
+  const store = storeOf(provider);
   const answer = await runAsTenant(w.id, async () => {
     await store.grant("mcp", `${id}/${name}`, w.bot, w.id);
     if (connected)
@@ -302,6 +307,75 @@ for (const provider of ["composio", "arcade"] as const)
     expect(asked).toBe(0);
     expect(answer).toStartWith("Refused.");
     expect(cards).toEqual([{ status: "failed", why: VOIDED_REASON }]);
+  }, 30_000);
+
+test("arcade：那边忙，没有收下（429）：等一下再交给它，只做成一次", async () => {
+  answers = (out) =>
+    asked < 3
+      ? json(out, 429, { message: "Too many requests" })
+      : json(out, 200, { success: true, output: { value: { id: "evt-1" } } });
+  const { answer, cards } = await voidedAfter("arcade");
+  expect(asked).toBe(3);
+  expect(answer).toContain("evt-1");
+  expect(cards).toEqual([{ status: "failed", why: maybe }]);
+}, 30_000);
+
+for (const back of [false, true])
+  test(`arcade：那边忙，没有收下，等着再交给它的时候账号停用${back ? "又恢复" : ""}：不再交给它`, async () => {
+    answers = async (out) => {
+      if (asked > 1)
+        return json(out, 200, { success: true, output: { value: {} } });
+      await user.ban();
+      if (back) await user.back();
+      json(out, 429, { message: "Too many requests" });
+    };
+    await voidedAfter("arcade");
+    expect(asked).toBe(1);
+  }, 30_000);
+
+for (const [name, used] of [
+  ["这个连接的主人停用了（是同事在用它）", "同事"],
+  ["本人收回了员工用它的授权", "本人"],
+] as const)
+  test(`arcade：那边忙，没有收下，等着再交给它的时候${name}：不再交给它`, async () => {
+    asked = 0;
+    const owner = await world();
+    const { id, name: tool, toolkit } = APPS.arcade;
+    const ref = `${id}/${tool}`;
+    const store = storeOf("arcade");
+    await runAsTenant(owner.id, async () => {
+      await database.insert(composioConnections).values({
+        toolkit,
+        userId: owner.id,
+        verified: true,
+        provider: "arcade",
+      } as never);
+      await store.grant("mcp", ref, owner.bot, owner.id);
+    });
+    answers = async (out) => {
+      if (asked > 1)
+        return json(out, 200, { success: true, output: { value: {} } });
+      if (used === "同事") await owner.ban();
+      else
+        await runAsTenant(owner.id, () =>
+          store.revoke("mcp", ref, owner.bot, owner.id),
+        );
+      json(out, 429, { message: "Too many requests" });
+    };
+    const call = { ref, args: {}, botId: owner.bot };
+    const answer = await (used === "同事"
+      ? asPlatform(async () =>
+          store.callTool({
+            ...call,
+            actorId: (await world()).id,
+            credentialActorId: owner.id,
+          } as never),
+        )
+      : runAsTenant(owner.id, () =>
+          store.callTool({ ...call, actorId: owner.id } as never),
+        ));
+    expect(answer).toMatchObject({ isError: true });
+    expect(asked).toBe(1);
   }, 30_000);
 
 test("只查一查的动作，那边正忙：再问到有答复为止，照旧请本人重新交代", async () => {

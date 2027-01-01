@@ -72,7 +72,8 @@ export const cardSays = (reasons: readonly string[]): SQL =>
 
 /**
  * One line in a group, from an employee whose answer is not coming, to whoever asked. Filed as the group's
- * other lines are (`stampFor`, channels/group.ts).
+ * other lines are (`stampFor`, channels/group.ts). One that asks to say it again is taken back once it is known
+ * that something may have been done.
  */
 export const sayInGroup = (
   tx: Transaction,
@@ -91,7 +92,8 @@ export const sayInGroup = (
       ${channels.id}, ${line.ownerUserId}, ${line.agentId}, ${line.threadId ?? null}, ${line.text ?? VOIDED_IN_GROUP}, 'failed'
     from ${channels}
     where ${channels.id} = ${line.channelId}
-    on conflict do nothing
+    on conflict (id) do update set text = excluded.text
+      where ${groupMessages.text} = ${VOIDED_IN_GROUP} and excluded.text = ${GROUP_WAITING_ENDED}
   `);
 
 /**

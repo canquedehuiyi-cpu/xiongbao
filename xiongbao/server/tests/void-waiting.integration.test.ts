@@ -687,6 +687,41 @@ test("服务器和数据库的钟差一小时：恢复以后新交代的照做�
   }
 });
 
+test("做完的活过后才问停用过没有：只看做完以前的，停用过几次都分得清", async () => {
+  const { person } = await seed("until");
+  /** 停用以前收下、以前做完的，中间停用过的，恢复以后才收下的，各是什么时候。 */
+  const moments: number[] = [];
+  const moment = async () => {
+    await Bun.sleep(2);
+    moments.push(Date.now());
+    await Bun.sleep(2);
+  };
+  const lost = () =>
+    Promise.all(
+      moments.flatMap((from, n) =>
+        moments
+          .slice(n)
+          .map((until) => accessLost(database, person, from, until)),
+      ),
+    );
+  await moment();
+  await suspend(person);
+  expect(await lost()).toEqual([false]);
+  await moment();
+  // 停着的时候才做完的，哪怕已经恢复了，也算停用过。
+  expect(await lost()).toEqual([false, true, true]);
+  await restore(person);
+  expect(await lost()).toEqual([false, true, true]);
+  await moment();
+  await suspend(person);
+  // 又停用了一次：第一次停用以前做完的，和第一次恢复以后收下、这次停用以前做完的，都算数。
+  expect(await lost()).toEqual([false, true, true, true, true, false]);
+  await restore(person);
+  expect(await lost()).toEqual([false, true, true, true, true, false]);
+  // 不说到什么时候为止的，照旧问到现在。
+  expect(await accessLost(database, person, moments[2])).toBe(true);
+});
+
 /** 等到有人在等别人手里的行。 */
 const somebodyWaits = async () => {
   const watch = createDatabase(testDatabaseUrl(), TEST_POOL);
