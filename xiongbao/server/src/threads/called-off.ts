@@ -238,6 +238,28 @@ export const handedOnSince = (
   since: Moment,
 ) => becameSince(handle, tenantId, "handed", deviceId, since);
 
+/** Either of the two, which is when what they approved for it before no longer counts. */
+export const computerChangedSince = async (
+  handle: Handle,
+  tenantId: string,
+  deviceId: string,
+  since: Moment,
+): Promise<boolean> =>
+  (await removedSince(handle, tenantId, deviceId, since)) ||
+  (await handedOnSince(handle, tenantId, deviceId, since));
+
+/** When they last removed this computer, if they ever did. */
+export async function removedAt(
+  handle: Handle,
+  tenantId: string,
+  deviceId: string,
+): Promise<Date | undefined> {
+  const [mark] = await handle.execute<{ at: string }>(sql`
+    select finished_at::text as at from ${workItems}
+    where tenant_id = ${tenantId} and kind = ${TAKEN_BACK} and key = ${keyOf(tenantId, `removed:${deviceId}`)}`);
+  return mark && new Date(mark.at);
+}
+
 /** The computers they ever removed: one may be paired again, and what was approved for it is still there. */
 export async function removedComputers(
   handle: Handle,

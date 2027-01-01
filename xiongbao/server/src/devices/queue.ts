@@ -31,11 +31,10 @@ import {
   CALLED_OFF,
   type CalledOff,
   calledOff,
-  handedOnSince,
+  computerChangedSince,
   type Moment,
   momentAgo,
   removedComputers,
-  removedSince,
   sentFrom,
   writeTakenBack,
 } from "../threads/called-off";
@@ -104,6 +103,8 @@ export type QueuedOrigin = {
   turn?: string;
   /** When the person approved it or came back to its turn, where they did. */
   decidedAt?: string;
+  /** When they approved this very step, where it was asked about. */
+  approvedAt?: string;
   /** When they came back to that turn while it waited for them on the spot, and went on as the same turn. */
   cameBackAt?: string;
   /** When it was asked for (`askedAt`), written by the queue. */
@@ -163,6 +164,7 @@ function originOf(value: unknown): QueuedOrigin | null {
     "by",
     "turn",
     "decidedAt",
+    "approvedAt",
     "cameBackAt",
     "askedAt",
   ] as const) {
@@ -222,6 +224,8 @@ export type DeviceQueue = {
   ) => Promise<"queued" | "already" | "refused">;
   pending: (target: DispatchTarget) => Promise<number>;
   uncertain: (target: DispatchTarget) => Promise<number>;
+  /** Whether what is sent without waiting here was approved for the computer as it was before, and not as it is. */
+  outlived: (target: DispatchTarget, origin: QueuedOrigin) => Promise<boolean>;
   reviews: (target: DispatchTarget) => Promise<DeviceActionReview[]>;
   review: (
     target: DispatchTarget,
@@ -701,6 +705,18 @@ export function createDeviceQueue(
    * was done for, who may be a colleague using an employee of the computer's owner, or by that owner.
    * Asked while the device is held, in the frame of each in turn on this one connection.
    */
+  /**
+   * Whether this very step was approved before the computer was removed or was another account's, and was
+   * only on its way here by then. What its turn goes on to do, which nobody had to approve, is not that.
+   * Removing and pairing hold the device too: either they void the action, or their mark is seen here.
+   */
+  const outlivesComputer = async (
+    tx: Transaction,
+    { tenantId, deviceId }: DispatchTarget,
+    { approvedAt }: QueuedOrigin,
+  ): Promise<boolean> =>
+    approvedAt !== undefined &&
+    (await computerChangedSince(tx, tenantId, deviceId, approvedAt));
   const takenBack = async (
     tx: Transaction,
     { tenantId, deviceId }: DispatchTarget,
@@ -720,19 +736,7 @@ export function createDeviceQueue(
       cameBackAt,
       deviceId,
     };
-    /*
-     * Approved before this computer was removed or was another account's, and only on its way here by then.
-     * Removing and pairing hold the device too: either they void the action, or their mark is seen here.
-     */
-    const changedSince = async (at: string) =>
-      (await removedSince(tx, tenantId, deviceId, at)) ||
-      (await handedOnSince(tx, tenantId, deviceId, at));
-    if (
-      origin.decidedAt &&
-      (await changedSince(origin.decidedAt)) &&
-      // What they came back for since, they want on the computer as it is now.
-      (!cameBackAt || (await changedSince(cameBackAt)))
-    )
+    if (await outlivesComputer(tx, { tenantId, deviceId }, origin))
       return "unsure";
     if (actorId === tenantId)
       return calledOff(tx, tenantId, work, since, about);
@@ -924,6 +928,8 @@ export function createDeviceQueue(
       );
       return row?.value ?? 0;
     },
+    outlived: (target, origin) =>
+      withDevice(target, (tx) => outlivesComputer(tx, target, origin)),
     async uncertain(target) {
       const [row] = await withDevice(target, (tx) =>
         tx.select({ value: count() }).from(workItems).where(unresolved(target)),

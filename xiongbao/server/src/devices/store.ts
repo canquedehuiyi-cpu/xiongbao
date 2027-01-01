@@ -29,6 +29,7 @@ import {
   chosenFor,
   computerRemoved,
   type Moment,
+  removedAt,
   writeTakenBack,
 } from "../threads/called-off";
 import { stillStands, type WatchedTurn } from "../threads/last-turn";
@@ -960,42 +961,44 @@ export function createDeviceStore(
             code.mintedByUserId !== null &&
             listed?.pairedByUserId === code.mintedByUserId;
           // Every code a computer ever spent is kept, with whose it was. Another tenant does not take
-          // it off this list: it only stopped answering here while it was theirs.
-          const [elsewhere] =
-            listed && samePerson
-              ? await transaction
-                  .select({ usedAt: devicePairCodes.usedAt })
-                  .from(devicePairCodes)
-                  .where(
-                    and(
-                      eq(devicePairCodes.deviceId, input.deviceId),
-                      ne(devicePairCodes.tenantId, code.tenantId),
-                      gt(devicePairCodes.usedAt, listed.pairedAt),
-                    ),
-                  )
-                  .limit(1)
-              : [];
+          // it off this list: it only stopped answering here while it was theirs. One they removed is
+          // not on it, and what they approved even after that is for it as it was.
+          const since =
+            listed?.pairedAt ??
+            (await removedAt(transaction, code.tenantId, input.deviceId));
+          const [elsewhere] = since
+            ? await transaction
+                .select({ usedAt: devicePairCodes.usedAt })
+                .from(devicePairCodes)
+                .where(
+                  and(
+                    eq(devicePairCodes.deviceId, input.deviceId),
+                    ne(devicePairCodes.tenantId, code.tenantId),
+                    gt(devicePairCodes.usedAt, since),
+                  ),
+                )
+                .limit(1)
+            : [];
+          const handed =
+            (listed !== undefined && !samePerson) ||
+            elsewhere !== undefined ||
+            (input.openAccount !== undefined && input.openAccount !== account);
           // Nothing asked of it before it was removed is carried out now that it is back, nor what was
           // asked of it while it was somebody else's, which on another server only the computer knows.
-          if (
-            !samePerson ||
-            elsewhere ||
-            (input.openAccount !== undefined && input.openAccount !== account)
-          ) {
+          if (!listed || handed)
             await dropWaiting(transaction, {
               tenantId: code.tenantId,
               deviceId: input.deviceId,
             });
-            // Nor what they had approved by then. One that is new here had nothing approved for it, and
-            // one they removed says so itself.
-            if (listed)
-              await writeTakenBack(
-                transaction,
-                code.tenantId,
-                `handed:${input.deviceId}`,
-                { why: "moved" },
-              );
-          }
+          // Nor what they had approved by then. One that is new here had nothing approved for it, and
+          // that they removed one says so itself (`remove`).
+          if (since && handed)
+            await writeTakenBack(
+              transaction,
+              code.tenantId,
+              `handed:${input.deviceId}`,
+              { why: "moved" },
+            );
           /*
            * Spent or expired codes are refused the same way and for the same reason: a code that reads
            * `expired` is a hint that the format was right, which is a hint nobody outside needs.

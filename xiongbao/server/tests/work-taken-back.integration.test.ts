@@ -103,7 +103,6 @@ import {
   momentAgo,
   notGoneOn,
   toldIn,
-  writeTakenBack,
 } from "../src/threads/called-off";
 import { createLocalThreadPlatform } from "../src/threads/local-platform";
 import { PostgresAgentRunner } from "../src/threads/postgres-runner";
@@ -1785,26 +1784,6 @@ for (const way of ["stop", "later", "pause"] as const)
     expect(await outcome(here.asks("echo approved", { by, runId }))).toBe(
       "queued",
     );
-  });
-
-for (const what of ["removed", "handed"] as const)
-  test(`the computer was ${what === "removed" ? "removed" : "another account's"} and is back while a turn goes on that had a step approved before: what it asks for next is not done there, until its person hands back on the spot`, async () => {
-    const here = await world(`spot-${what}`);
-    const at = await here.as(() => momentAgo(database, 0));
-    const by = carriedOnBy({ kind: "person" }, { at });
-    const runId = await here.turn();
-    const spot = await onTheSpot(here, { runId, by });
-    await here.as(() =>
-      writeTakenBack(database, here.tenant, `${what}:${here.target.deviceId}`, {
-        why: "moved",
-      }),
-    );
-    expect(await outcome(here.asks("echo next", { by, runId }))).toBe(
-      notDone("unsure"),
-    );
-    await settle(5);
-    await spot.handBack();
-    expect(await spot.runs("echo after")).toBe("queued");
   });
 
 for (const [what, { why, given, turns }] of Object.entries(SWITCHED))
