@@ -62,11 +62,14 @@ export function dayStart(at: Date): Date {
 
 const ACTIVE = ["queued", "running"] as const;
 
-/** 占今天次数的：账号停用时还没开工就作废的不算，重新派才不会又占一次。 */
+/** 不怪本人的停下：协议改过要重新同意，服务停太久没人接着做。还没开工的退回次数，见 `stopShort`。 */
+export type StoppedShort = "consent_required" | "interrupted";
+
+/** 占今天次数的：账号停用、要重新同意协议或服务停太久，还没开工就停下的不算，重新派才不会又占一次。 */
 const countsSince = (from: Date) =>
   and(
     gte(phoneTasks.createdAt, from),
-    sql`(${phoneTasks.errorCode} is distinct from 'account_disabled' or ${phoneTasks.startedAt} is not null)`,
+    sql`(coalesce(${phoneTasks.errorCode}, '') not in ('account_disabled', 'consent_required', 'interrupted') or ${phoneTasks.startedAt} is not null)`,
   );
 
 /** 退回一次当月的次数，记在建任务的那个月上。 */
@@ -278,7 +281,13 @@ export function createPhoneTaskStore(deps: {
               })
               .returning();
             if (!task) throw new Error("phone task was not written");
-            await quota.recordTaskWithin(transaction, ownerId);
+            // 记在建它的那一刻所在的月份，退的时候才退得回同一个月。
+            await quota.recordTaskWithin(
+              transaction,
+              ownerId,
+              1,
+              task.createdAt,
+            );
             return { task, reused: false };
           }),
         );
@@ -367,6 +376,51 @@ export function createPhoneTaskStore(deps: {
           .returning({ id: phoneTasks.id });
         return rows.length > 0;
       });
+    },
+
+    /**
+     * 不做了，不怪本人。从没开过工的没花过模型的钱，退回次数；开过工的照算。
+     * 传了 `quietMs`，就只收这么久没动静的：巡查列出来以后刚开工的不收。
+     *
+     * 改状态和退次数在同一笔里，只有把它从没结束改成结束的那一次才退：重复收不会多退。和 {@link start} 抢同一行，
+     * 它先开了工就照算，这边先收了它就开不了工。
+     */
+    async stopShort(
+      ownerId: string,
+      id: string,
+      errorCode: StoppedShort,
+      quietMs?: number,
+    ): Promise<void> {
+      await runAsTenant(ownerId, () =>
+        database.transaction(async (transaction) => {
+          const [ended] = await transaction
+            .update(phoneTasks)
+            .set({
+              status: "failed",
+              errorCode,
+              finishedAt: now(),
+              updatedAt: now(),
+            })
+            .where(
+              and(
+                mine(ownerId, id),
+                inArray(phoneTasks.status, [...ACTIVE]),
+                quietMs === undefined
+                  ? undefined
+                  : lt(
+                      phoneTasks.updatedAt,
+                      new Date(now().getTime() - quietMs),
+                    ),
+              ),
+            )
+            .returning({
+              startedAt: phoneTasks.startedAt,
+              createdAt: phoneTasks.createdAt,
+            });
+          if (ended && !ended.startedAt)
+            await uncount(transaction, ownerId, ended.createdAt);
+        }),
+      );
     },
 
     /**
