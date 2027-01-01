@@ -118,6 +118,9 @@ function backEndUnreachable(said: string): string | null {
  * STILL GOING IS HEARD TOO. A run the replay started and has not ended is a turn the Bot is answering
  * now, and the join is what carries the rest of it to this screen (see `joinWithin`).
  *
+ * AND A STREAM THAT WENT UNDER IT. Once the connect is over, a run still `open` is one this screen stopped
+ * hearing, broken off or closed without a word, and not one that ended: the server goes on with it.
+ *
  * Subscribe before the connect starts: the agent hands a connect the subscribers it has then.
  */
 export function followLastRun(agent: Pick<AbstractAgent, "subscribe">): {
@@ -125,32 +128,37 @@ export function followLastRun(agent: Pick<AbstractAgent, "subscribe">): {
   failure: () => string | null;
   /** Whether the last run the join has heard of started and has not ended yet. */
   running: () => boolean;
+  /** The same, whether or not the connect has broken since. */
+  open: () => boolean;
+  /** Whether the connect broke: what was heard may stop anywhere. */
+  broken: () => boolean;
   stop: () => void;
 } {
   let failure: string | null = null;
   let broken = false;
-  let running = false;
+  let open = false;
   const subscription = agent.subscribe({
     onRunStartedEvent: () => {
       failure = null;
-      running = true;
+      open = true;
     },
     onRunFinishedEvent: () => {
       failure = null;
-      running = false;
+      open = false;
     },
     onRunErrorEvent: ({ event }) => {
       failure = stoppedReason(event?.message);
-      running = false;
+      open = false;
     },
     onRunFailed: () => {
       broken = true;
-      running = false;
     },
   });
   return {
     failure: () => (broken ? null : failure),
-    running: () => !broken && running,
+    running: () => !broken && open,
+    open: () => open,
+    broken: () => broken,
     stop: () => subscription.unsubscribe(),
   };
 }

@@ -117,10 +117,13 @@ export function useFrontendTool<T extends Record<string, unknown>>(
    *
    * Flipping this re-registers the tool (its `available` is part of the SDK's registration key), so the
    * handler a tool was first registered with is never the one a run uses after the answer changed.
+   *
+   * And no follow-up: a stream closed while one of them was still going left its call unanswered, and the
+   * SDK answered it with nothing and ran the turn again, over the one the server was still doing.
    */
   const serverRuns = useServerComputerTools() && isServerHeldTool(given.name);
   const tool: ReactFrontendTool<T> = serverRuns
-    ? { ...given, handler: undefined }
+    ? { ...given, handler: undefined, followUp: false }
     : given;
   const { copilotkit: copilotCore } = useChatRuntime();
   // Stable for the provider's life, so the SDK's once-registered handler may keep it.

@@ -85,7 +85,7 @@ export async function setChannelBusy(variables: {
   await tryClient(`/api/channels/${variables.channelId}/busy`, {
     method: "POST",
     body: { busy: variables.busy },
-  });
+  }).catch(() => undefined);
 }
 
 /** Pin or unpin a channel for this member. A marker, not a reorder, so no optimistic sort. */

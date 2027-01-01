@@ -19,7 +19,13 @@ import {
   Outlet,
   RouterProvider,
 } from "@tanstack/react-router";
-import { cleanup, fireEvent, render, waitFor } from "@testing-library/react";
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  waitFor,
+} from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { useSignOut } from "@/components/app-sidebar/use-sign-out";
 import { takeFirstMessage } from "@/components/channels/transcript-messages";
@@ -29,7 +35,7 @@ import { authKeys } from "@/lib/auth/queries";
 import { SessionWatch } from "@/lib/auth/session-watch";
 import { hasFailedStart } from "@/lib/channels/pending-start";
 import { useStartChannel } from "@/lib/channels/start";
-import { unsentAt } from "@/lib/channels/unsent";
+import { keepUnsent, newUnsent, unsentAt } from "@/lib/channels/unsent";
 import { leaveBox } from "@/lib/channels/unstarted";
 import { forgetSession } from "@/lib/session-memory";
 import { Route as HomeRoute } from "@/routes/_authed/_app/index";
@@ -319,6 +325,18 @@ test.each([
     );
   },
 );
+
+test("一段对话里的话还在确认有没有送到：不说它没有发出去，确定没送到了才说", async () => {
+  const place = { accountId: "alice", channelId: "channel-1" };
+  const sent = newUnsent({ text: TEXT, status: "checking", sentAs: ["s-1"] });
+  const view = open();
+  await view.box();
+  act(() => keepUnsent(place, sent));
+  await view.findByText("有消息还在确认有没有送到");
+  expect(shown(view)).not.toContain("没有发出去");
+  act(() => keepUnsent(place, { ...sent, status: "unsent" }));
+  await view.findByText("有消息没有发出去");
+});
 
 test("没能开始、正等着回首页输入框的那句，退出登录以后不给下一个人", async () => {
   const waiting = held(refused);
