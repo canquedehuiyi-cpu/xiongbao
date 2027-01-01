@@ -6,6 +6,7 @@ import {
   type Message,
   type RunAgentInput,
 } from "@ag-ui/client";
+import { RunBuiltAgent } from "@xiongbao/toolkit/runtime/agents";
 import { eq } from "drizzle-orm";
 import { EMPTY } from "rxjs";
 import {
@@ -827,7 +828,12 @@ test("正在电脑上做着，本人在网页上又说了一句：话交给它�
   const threadId = `thread-${suite}-later`;
   const say = (text: string) => {
     const runInput = input(text, { threadId });
-    const agent = t.agent();
+    // As copilot.ts hands an external employee to the runner: built anew for every run.
+    const agent = new RunBuiltAgent(
+      { agentId: "agent-1", description: "小码" },
+      t.agent(),
+      async () => t.agent(),
+    );
     agent.threadId = threadId;
     agent.setMessages(runInput.messages);
     return runAsTenant(
