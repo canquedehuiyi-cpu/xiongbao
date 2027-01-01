@@ -147,7 +147,9 @@ const groups = createGroupConversations({
     ),
 });
 /** In the group it was asked in, or in their own conversation. */
-const say = async (line: Parameters<typeof groups.sayFixed>[0]) => {
+const say = async (
+  line: Parameters<typeof groups.sayFixed>[0] & { tenantId: string },
+) => {
   const { tenantId, agentId, threadId, id, text } = line;
   if (await runAsTenant(tenantId, () => groups.sayFixed(line))) return true;
   const outcome = await post({
