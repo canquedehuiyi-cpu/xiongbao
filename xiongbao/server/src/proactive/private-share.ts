@@ -77,7 +77,8 @@ export type PrivateShareInput = {
 };
 
 export type PrivateShareVerdict =
-  | { status: "allowed"; reason: string }
+  /** `decidedAt`: when its owner allowed it, this once or from then on, where it took them to. */
+  | { status: "allowed"; reason: string; decidedAt?: Date | undefined }
   | { status: "denied"; message: string }
   | {
       status: "pending";
@@ -134,17 +135,20 @@ export function createPrivateShareCheck(deps: {
     }
     const scope = audienceScope(input.audience);
     const rules = await deps.approvals.rules(input.ownerUserId);
-    if (
-      rules.some(
-        (rule) =>
-          !rule.revokedAt &&
-          rule.botId === input.botId &&
-          rule.toolRef === PRIVATE_SHARE_TOOL_REF &&
-          rule.effect === PRIVATE_SHARE_EFFECT &&
-          rule.scope === scope,
-      )
-    )
-      return { status: "allowed", reason: "You always allow this." };
+    const always = rules.find(
+      (rule) =>
+        !rule.revokedAt &&
+        rule.botId === input.botId &&
+        rule.toolRef === PRIVATE_SHARE_TOOL_REF &&
+        rule.effect === PRIVATE_SHARE_EFFECT &&
+        rule.scope === scope,
+    );
+    if (always)
+      return {
+        status: "allowed",
+        reason: "You always allow this.",
+        decidedAt: always.createdAt,
+      };
 
     const continuation = input.continuation ?? currentApprovalContext();
     if (!continuation)
@@ -203,7 +207,12 @@ export function createPrivateShareCheck(deps: {
         record.decidedAt &&
         now().getTime() - record.decidedAt.getTime() < ONCE_WINDOW_MS,
     );
-    if (recent) return { status: "allowed", reason: "You allowed this share." };
+    if (recent)
+      return {
+        status: "allowed",
+        reason: "You allowed this share.",
+        decidedAt: recent.decidedAt ?? undefined,
+      };
 
     const request = await deps.approvals.open(action);
     if (request.status === "denied")
@@ -213,7 +222,11 @@ export function createPrivateShareCheck(deps: {
       };
     if (isVoided(request)) return { status: "denied", message: VOIDED_REASON };
     if (request.status !== "pending")
-      return { status: "allowed", reason: "You allowed this share." };
+      return {
+        status: "allowed",
+        reason: "You allowed this share.",
+        decidedAt: request.decidedAt ?? undefined,
+      };
     const message = `Waiting for permission to share private information with ${input.audience.label ?? scope}. Nothing was sent.`;
     return {
       status: "pending",

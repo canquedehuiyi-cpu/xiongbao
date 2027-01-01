@@ -214,6 +214,7 @@ describe("a hop, from the tool call to the delivery", () => {
         .where(eq(workItems.kind, HANDOFF_KIND)),
     );
     expect(seen?.sentAt).toEqual(hop?.createdAt);
+    expect(seen?.work).not.toHaveProperty("allowedAt");
     expect(seen?.work).toMatchObject({
       fromBotId: ASKER,
       actorId: ACTOR,
@@ -275,6 +276,38 @@ describe("a hop, from the tool call to the delivery", () => {
     expect(first.seen).toEqual([TARGET]);
     // The row is finished rather than deleted, so re-offering the same hop collides too.
     expect(second.seen).toEqual([]);
+  });
+
+  test("one they were asked about says when they allowed it, however long it waited before it was queued", async () => {
+    const allowedAt = new Date(Date.now() - 5 * 60_000);
+    await runAsTenant(ACTOR, () =>
+      desk.send({
+        from: {
+          botId: ASKER,
+          actorId: ACTOR,
+          runId: RUN,
+          threadId: `thread-${suite}`,
+          depth: 0,
+        },
+        target: "Target",
+        envelope: { task: "find the outage window" },
+        allowedAt,
+      }),
+    );
+    const delivered: (string | undefined)[] = [];
+    await createHandoffRunner({
+      queue: createWorkQueue(database),
+      owner: `allowed-${suite}`,
+      sign: () => "signed",
+      auditStore,
+      delivery: {
+        deliver: async ({ work }) => {
+          delivered.push(work.allowedAt);
+          return { answer: null };
+        },
+      },
+    }).sweep();
+    expect(delivered).toEqual([allowedAt.toISOString()]);
   });
 
   test("when work was handed on is kept for months after the hop itself is dropped, and not for ever", async () => {

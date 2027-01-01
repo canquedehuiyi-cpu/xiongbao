@@ -1260,6 +1260,39 @@ for (const [what, { why, given, turns, asBefore }] of Object.entries(
     expect(here.ran).toEqual(["echo again"]);
   });
 
+  test(`a ${what} switched off: what it had asked to hand over is done by the colleague only if they allowed it afterwards`, async () => {
+    const here = await world(`allowed-${what.replace(/\W/g, "")}`);
+    const { id, by } = await given(here);
+    const runId = await here.turn();
+    const allows = async () => {
+      await settle(2);
+      const at = await here.as(() => momentAgo(database, 0));
+      await settle(2);
+      return new Date(at).toISOString();
+    };
+    const colleague = async (command: string, allowedAt: string) => {
+      const { runId: turn, ...scratch } = await handedOver(
+        here,
+        here.beside.botId,
+        { runId, allowedAt, sentAt: new Date() },
+      );
+      return outcome(
+        here.asks(command, {
+          in: scratch,
+          by: handoffInitiator(here.botId, by),
+          runId: turn,
+        }),
+      );
+    };
+    const before = await allows();
+    await here.as(() => turns(here, id, false));
+    expect(await colleague("echo too-late", before)).toBe(notDone(why));
+    expect(await colleague("echo after-all", await allows())).toBe("queued");
+    here.comesOnline();
+    await poll(async () => (await queue.pending(here.target)) === 0);
+    expect(here.ran).toEqual(["echo after-all"]);
+  });
+
   test(`a ${what} switched off here and on again by an older server: what it asks for since is done`, async () => {
     const here = await world(`before-${what.replace(/\W/g, "")}`);
     const { id, by } = await given(here);
@@ -2294,6 +2327,63 @@ for (const whose of ["their own", "somebody else's, who did that"])
       await outcome(theirs.asks("echo sent before", await begins(before))),
     ).toBe(notDone(shared ? "withdrawn" : "paused"));
     expect(theirs.ran).toEqual(["echo sent after"]);
+  });
+
+/*
+ * Allowed, it may have to wait its turn: another approval of the same conversation is still gone on with. A
+ * pause in between is about what they allowed, as the one right after it is. Whose employee it is never said
+ * anything about it, and had them back at work before they were sent it.
+ */
+for (const pauses of ["the one who allowed it", "the employee's owner"])
+  test(`a hand-over they allowed waits before it is sent, and ${pauses} pauses the colleague meanwhile, over by then`, async () => {
+    const own = pauses === "the one who allowed it";
+    const here = await world(`allowed-waits-${own}`);
+    const theirs = await world(`allowed-waits-for-${own}`);
+    await theirs.as(() =>
+      database
+        .update(agentProfiles)
+        .set({ visibility: "public" })
+        .where(eq(agentProfiles.agentId, theirs.beside.botId)),
+    );
+    const now = async () =>
+      new Date(await here.as(() => momentAgo(database, 0)));
+    const turn = await here.turn();
+    const allowed = await now();
+    await settle(2);
+    const lifecycle = createBotLifecycleStore(database);
+    const by = own ? here : theirs;
+    const colleagues = [
+      theirs.beside.botId,
+      ...(own ? [here.beside.botId] : []),
+    ];
+    for (const botId of colleagues) {
+      await by.as(() => lifecycle.pause(by.tenant, botId));
+      await by.as(() => lifecycle.resume(by.tenant, botId));
+    }
+    await settle(2);
+    const sentAt = await now();
+    theirs.comesOnline();
+    here.comesOnline();
+    for (const botId of colleagues) {
+      const does = async (what: string, allowedAt?: Date) => {
+        const { runId, ...colleague } = await handedOver(here, botId, {
+          runId: turn,
+          sentAt,
+          ...(allowedAt ? { allowedAt: allowedAt.toISOString() } : {}),
+        });
+        const where = botId === here.beside.botId ? here : theirs;
+        return outcome(
+          where.asks(what, { in: colleague, runId, person: here.tenant }),
+        );
+      };
+      const said = await does("echo allowed", allowed);
+      if (own) expect(said).toBe(notDone("paused"));
+      // Nobody was asked about this one: they were back at work before they were sent it.
+      await does("echo not asked");
+    }
+    const ran = own ? ["echo not asked"] : ["echo allowed", "echo not asked"];
+    expect(theirs.ran).toEqual(ran);
+    expect(here.ran).toEqual(own ? ran : []);
   });
 
 for (const how of ["answered before it", "nobody came back to"])
