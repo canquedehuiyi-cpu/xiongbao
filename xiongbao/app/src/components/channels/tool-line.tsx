@@ -3,9 +3,11 @@ import {
   IconBan,
   IconCheck,
   IconChevronRight,
+  IconClock,
   IconLoader2,
 } from "@tabler/icons-react";
 import type { MouseEvent, ReactNode } from "react";
+import { WAITS_FOR_COMPUTER } from "@/lib/computers/queued";
 import { cn } from "@/lib/utils";
 
 /**
@@ -84,6 +86,8 @@ export function ToolLine({
   failed,
   unknown,
   notYet,
+  queued,
+  unanswered,
   byYou,
   bare,
   children,
@@ -93,7 +97,7 @@ export function ToolLine({
   /** What was done, in a couple of words: "Searched Slack", "Filled in", "Read the page". */
   label: string;
   /**
-   * 被拦截或被拒绝时用的说法，未完成式：「执行命令」，不是「执行了命令」。`label` 多是完成式，
+   * 被拦截、被拒绝、只排了队或还没有结果时用的说法，未完成式：「执行命令」，不是「执行了命令」。`label` 多是完成式，
    * 拼成「已拦截：执行了命令」就成了命令已经执行了，与事实相反。不给就用 `label`。
    */
   attempted?: string;
@@ -144,6 +148,13 @@ export function ToolLine({
    */
   notYet?: boolean;
   /**
+   * 电脑不在线，这一步只排了队，还没做（`lib/computers/queued.ts`）。没出错，所以不用警告色；也没做，
+   * 所以不打勾，说法用未完成式。
+   */
+  queued?: boolean;
+  /** 还没有答案：在等本人决定，或者本人刚决定、服务器还在做。不打勾，也不说做成了。 */
+  unanswered?: boolean;
+  /**
    * The step was handed to the person and they did it themselves. Muted like a success, because it
    * was done, and labelled so it does not read as the Bot having done it.
    */
@@ -181,6 +192,8 @@ export function ToolLine({
       aria-hidden
       className="size-[14px] shrink-0 text-(--gold,var(--muted-foreground)) motion-safe:animate-spin"
     />
+  ) : queued || unanswered ? (
+    <IconClock aria-hidden className="size-[14px] shrink-0 text-faint" />
   ) : (
     (icon ?? (
       <IconCheck aria-hidden className="size-[14px] shrink-0 text-faint" />
@@ -216,7 +229,9 @@ export function ToolLine({
    * 不是这里编的。
    */
   const spent = elapsedWords(elapsed);
-  const why = failureWords(failed ?? false, exitCode, failure);
+  const why = queued
+    ? WAITS_FOR_COMPUTER
+    : failureWords(failed ?? false, exitCode, failure);
 
   const text = (
     <span
@@ -244,11 +259,15 @@ export function ToolLine({
             ? `${label}，没有成功`
             : unknown
               ? `${label}，不确定是否成功`
-              : notYet
-                ? `${label}，还没做`
-                : byYou
-                  ? `${label}，由你完成`
-                  : label}
+              : queued
+                ? `已排队：${attempted ?? label}`
+                : unanswered && !running
+                  ? `${attempted ?? label}，还没有结果`
+                  : notYet
+                    ? `${label}，还没做`
+                    : byYou
+                      ? `${label}，由你完成`
+                      : label}
       </span>
       {detailNode}
       {spent ? (

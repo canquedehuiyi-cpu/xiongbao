@@ -1,5 +1,6 @@
 import { type BaseEvent, EventType } from "@ag-ui/client";
 import { runStopReasonOf, runStopText } from "@xiongbao/shared/run-stop";
+import { isQueued } from "../computer/queued";
 import { answerFailed } from "../learning/tool-outcome";
 import { mask } from "../local-learning/evidence";
 import { workspaceFilesWritten } from "./evidence-gate";
@@ -23,8 +24,16 @@ export const FAILURE_HANDOFF_STEPS = 5;
 /** 交接里最多写几个文件。 */
 export const FAILURE_HANDOFF_FILES = 10;
 
-/** 一次工具调用：名字、一句参数摘要（已脱敏）、成没成。没有答复的（停在那一步）不算成。 */
-export type RunStep = { tool: string; summary: string; ok: boolean };
+/**
+ * 一次工具调用：名字、一句参数摘要（已脱敏）、成没成。没有答复的（停在那一步）不算成；电脑不在线、只排了队的
+ * （`queued`）也不算，但它连上以后会做，所以另外说。
+ */
+export type RunStep = {
+  tool: string;
+  summary: string;
+  ok: boolean;
+  queued?: true;
+};
 
 export type FailureHandoff = {
   /** 停在哪：「被停下了：步数到顶」或「出错了：<错误首句>」。 */
@@ -136,6 +145,16 @@ function callsOf(events: readonly BaseEvent[]) {
   });
 }
 
+/** 电脑工具的答复是不是说这一步只排了队。别的工具的答复里叫这个名字的，是别人的字段。 */
+function saysQueued(call: { tool: string; answer: string | undefined }) {
+  if (!call.tool.startsWith("computer_") || !call.answer) return false;
+  try {
+    return isQueued(JSON.parse(call.answer));
+  } catch {
+    return false;
+  }
+}
+
 /** 最后至多 `limit` 次工具调用，每次一句已脱敏的参数摘要。 */
 export function lastStepsOf(
   events: readonly BaseEvent[],
@@ -144,11 +163,15 @@ export function lastStepsOf(
   if (limit <= 0) return [];
   return callsOf(events)
     .slice(-limit)
-    .map((call) => ({
-      tool: call.tool,
-      summary: clean(call.args, SUMMARY_CHARS),
-      ok: call.answer !== undefined && !answerFailed(call.answer),
-    }));
+    .map((call) => {
+      const queued = saysQueued(call);
+      return {
+        tool: call.tool,
+        summary: clean(call.args, SUMMARY_CHARS),
+        ok: call.answer !== undefined && !queued && !answerFailed(call.answer),
+        ...(queued ? { queued: true as const } : {}),
+      };
+    });
 }
 
 /** 这一轮做成的写文件、改文件写下的工作区路径，至多 `limit` 个，已脱敏。 */
@@ -195,7 +218,7 @@ export function renderFailureHandoff(handoff: FailureHandoff): string {
           `最后 ${handoff.steps.length} 次工具调用：`,
           ...handoff.steps.map(
             (step, index) =>
-              `${index + 1}. ${step.tool}${step.summary ? `（${step.summary}）` : ""}：${step.ok ? "成功" : "没成"}`,
+              `${index + 1}. ${step.tool}${step.summary ? `（${step.summary}）` : ""}：${step.queued ? "电脑不在线，已排队，还没做，连上以后会做" : step.ok ? "成功" : "没成"}`,
           ),
         ]
       : ["最后几次工具调用：没有"]),

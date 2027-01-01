@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import type { Message } from "@ag-ui/client";
+import { NO_ANSWER_YET, UNANSWERED } from "@xiongbao/shared/approval-outcomes";
 import { sanitizeSeededHistory } from "../src/history-sanitize";
 
 /**
@@ -287,5 +288,58 @@ describe("a call answered elsewhere survives", () => {
     expect(sanitizeSeededHistory(rows, new Set())).toEqual(
       sanitizeSeededHistory(rows),
     );
+  });
+
+  /*
+   * 卡片还等着，本人先说了别的话：那时补上的是「还没有结果」，真正的答案存在后面。网页发消息时会挪到调用旁边；
+   * 例行任务和别的渠道直接读存下来的对话，走的是这里。
+   */
+  test.each([
+    ["there was none yet", NO_ANSWER_YET],
+    ["none came back", UNANSWERED],
+    ["nothing at all", ""],
+  ])("the real answer takes the place of the one that said %s", (_n, said) => {
+    const rows = history([
+      { id: "u1", role: "user", content: "Save it." },
+      { id: "a1", role: "assistant", toolCalls: [call("c1"), call("c2")] },
+      { id: "t1", role: "tool", content: said, toolCallId: "c1" },
+      { id: "t2", role: "tool", content: "found", toolCallId: "c2" },
+      { id: "u2", role: "user", content: "What day is it?" },
+      { id: "a2", role: "assistant", content: "Friday." },
+      // 另一个标签页后来也补了一句：它同样不是答案。
+      { id: "t3", role: "tool", content: UNANSWERED, toolCallId: "c1" },
+      { id: "approval:1", role: "tool", content: "saved", toolCallId: "c1" },
+      { id: "u3", role: "user", content: "Thanks." },
+    ]);
+    const sanitized = sanitizeSeededHistory(rows);
+    expect(sanitized.map((message) => message.id)).toEqual([
+      "u1",
+      "a1",
+      "approval:1",
+      "t2",
+      "u2",
+      "a2",
+      "u3",
+    ]);
+    // 真正的那条原样放过来，没有改写。
+    expect(sanitized[2]).toBe(rows[7] as Message);
+  });
+
+  test("with no real answer, the one that says so stays; a real one never gives way to a later second one", () => {
+    const waiting = history([
+      { id: "a1", role: "assistant", toolCalls: [call("c1")] },
+      { id: "t1", role: "tool", content: NO_ANSWER_YET, toolCallId: "c1" },
+      { id: "u2", role: "user", content: "And?" },
+    ]);
+    expect(sanitizeSeededHistory(waiting)).toEqual(waiting);
+    const answered = history([
+      { id: "a1", role: "assistant", toolCalls: [call("c1")] },
+      { id: "t1", role: "tool", content: "saved", toolCallId: "c1" },
+      { id: "u2", role: "user", content: "And?" },
+      { id: "t2", role: "tool", content: "again", toolCallId: "c1" },
+    ]);
+    expect(
+      sanitizeSeededHistory(answered).map((message) => message.id),
+    ).toEqual(["a1", "t1", "u2"]);
   });
 });

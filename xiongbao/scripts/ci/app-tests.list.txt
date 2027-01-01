@@ -70,6 +70,7 @@ tests/approval-tools.test.tsx
 tests/approval-words.test.tsx
 tests/approvals-focus-row.test.tsx
 tests/approvals-rules.test.tsx
+tests/approved-steps.test.ts
 tests/arcade-breadth.test.tsx
 tests/arcade-connect-held-pages.test.tsx
 tests/arcade-connect-held.test.tsx

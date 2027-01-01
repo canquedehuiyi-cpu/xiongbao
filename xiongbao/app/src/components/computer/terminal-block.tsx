@@ -29,6 +29,8 @@ const SHOWN_LINES = 4;
 export type TerminalBlockStatus =
   | { state: "running" }
   | { state: "starting" }
+  /** 电脑不在线，只排了队，还没运行；或者还没有答案，运行没运行都不知道。 */
+  | { state: "queued" | "unanswered" }
   | { state: "exited"; exitCode: number; timedOut?: boolean }
   | {
       state: "blocked" | "declined" | "by-you" | "failed" | "unknown";
@@ -65,7 +67,11 @@ function StatusBadge({ status }: { status: TerminalBlockStatus }) {
                 ? ["neutral", "你自己做了", null]
                 : status.state === "unknown"
                   ? ["caution", "不确定是否成功", null]
-                  : ["negative", "没有运行", null];
+                  : status.state === "queued"
+                    ? ["neutral", "已排队", null]
+                    : status.state === "unanswered"
+                      ? ["neutral", "还没有结果", null]
+                      : ["negative", "没有运行", null];
   return (
     <span
       className={cn(
@@ -89,7 +95,9 @@ export function TerminalBlock({
   output,
   status,
   truncated,
-  label = "执行了命令",
+  label = status.state === "queued" || status.state === "unanswered"
+    ? "执行命令"
+    : "执行了命令",
   aside,
 }: {
   /** Whose terminal clicking opens. Absent, the block is only a record. */
@@ -238,8 +246,14 @@ export function commandStatus(input: {
   failed?: boolean;
   /** It may have run: its answer never came. */
   unknown?: boolean;
+  /** 电脑不在线，只排了队。 */
+  queued?: boolean;
+  /** 还没有答案。 */
+  unanswered?: boolean;
 }): TerminalBlockStatus {
   if (input.running) return { state: "running" };
+  if (input.queued) return { state: "queued" };
+  if (input.unanswered) return { state: "unanswered" };
   if (input.starting) return { state: "starting" };
   if (input.declined) return { state: "declined" };
   if (input.refused) return { state: "blocked" };

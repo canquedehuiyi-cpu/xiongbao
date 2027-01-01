@@ -1,6 +1,12 @@
 import { describe, expect, test } from "bun:test";
 import type { Message } from "@ag-ui/core";
-import { repairUnansweredToolCalls } from "../src/lib/copilot/repair-history";
+import { NO_ANSWER_YET } from "@xiongbao/shared/approval-outcomes";
+import {
+  repairUnansweredToolCalls,
+  UNANSWERED,
+  unansweredToolCalls,
+  withStoredAnswers,
+} from "../src/lib/copilot/repair-history";
 
 /**
  * A stored thread must remain provider-valid even when a tool call lost its result.
@@ -214,4 +220,120 @@ describe("repairUnansweredToolCalls without an id source", () => {
     // A real id, not an empty string and not the call's own id.
     expect(result.id).toMatch(/^[0-9a-f-]{36}$/);
   });
+});
+
+/*
+ * 一步还在等本人决定，本人先说了别的话。那句话要发出去，这一步就得有一条答复，可它的答案还没有：补上的那条
+ * 不能说「没有执行，还要就再做一遍」，本人随后决定了，真正的答案也不能被它挡在外面。
+ */
+describe("a step held for the person, who says something else first", () => {
+  const save = {
+    id: "a1",
+    role: "assistant",
+    content: "",
+    toolCalls: [call("c1", "computer_write_file")],
+  };
+  const answer = (id: string, content: string) => ({
+    id,
+    role: "tool",
+    toolCallId: "c1",
+    content,
+  });
+  const said = { id: "u2", role: "user", content: "And what is the date?" };
+  const reply = { id: "a2", role: "assistant", content: "Friday." };
+  const saved = answer("approval:1", '{"ok":true,"path":"notes.txt"}');
+  const contents = (messages: readonly Message[]) =>
+    messages.map((message) =>
+      message.role === "tool" ? message.content : message.id,
+    );
+
+  test.each([
+    ["the SDK's empty one", ""],
+    ["the gate's", '{"waiting":true}'],
+  ])(
+    "%s goes out as no answer yet, never as a step to run again",
+    (_name, standIn) => {
+      const repaired = repairUnansweredToolCalls(
+        [save, answer("t1", standIn), said] as Message[],
+        ids,
+      );
+      expect(contents(repaired)).toEqual(["a1", NO_ANSWER_YET, "u2"]);
+      expect(NO_ANSWER_YET).not.toContain("Run it again");
+    },
+  );
+
+  test.each([
+    ["no answer yet", NO_ANSWER_YET],
+    ["no result came back", UNANSWERED],
+  ])(
+    "the real answer, when it comes, takes the place of %s beside its call",
+    (_name, filledIn) => {
+      const repaired = repairUnansweredToolCalls(
+        [save, answer("t1", filledIn), said, reply, saved] as Message[],
+        ids,
+      );
+      expect(contents(repaired)).toEqual(["a1", saved.content, "u2", "a2"]);
+    },
+  );
+
+  test("an answer that arrived after the person's next words is put before them", () => {
+    // A provider looks for a call's answer before the next thing the person said, and refuses the history.
+    const repaired = repairUnansweredToolCalls(
+      [save, said, reply, saved] as Message[],
+      ids,
+    );
+    expect(contents(repaired)).toEqual(["a1", saved.content, "u2", "a2"]);
+  });
+
+  test("the stored answer is fetched for it, as for a call with none", () => {
+    const local = [save, answer("t1", NO_ANSWER_YET), said] as Message[];
+    expect([...unansweredToolCalls(local)]).toEqual(["c1"]);
+    const stored = [save, answer("t1", NO_ANSWER_YET), said] as Message[];
+    // The store has none either: nothing to add, and never the same message twice.
+    expect(withStoredAnswers(local, stored)).toBe(local);
+    expect(
+      contents(
+        repairUnansweredToolCalls(
+          withStoredAnswers(local, [...stored, saved] as Message[]),
+          ids,
+        ),
+      ),
+    ).toEqual(["a1", saved.content, "u2"]);
+  });
+
+  test("a step an open card holds goes out the same way when nothing here stands in for it", () => {
+    const messages = [save, said] as Message[];
+    expect(
+      contents(
+        repairUnansweredToolCalls(messages, ids, { waiting: new Set(["c1"]) }),
+      ),
+    ).toEqual(["a1", NO_ANSWER_YET, "u2"]);
+    expect(contents(repairUnansweredToolCalls(messages, ids))).toEqual([
+      "a1",
+      UNANSWERED,
+      "u2",
+    ]);
+  });
+
+  test.each([
+    ["the sentence filled in before", NO_ANSWER_YET],
+    ["the SDK's empty one", ""],
+  ])(
+    "once the server is done with a step and stored no answer, %s no longer tells anyone to wait",
+    (_name, standIn) => {
+      const messages = [save, answer("t1", standIn), said] as Message[];
+      const over = new Set(["c1"]);
+      expect(
+        contents(repairUnansweredToolCalls(messages, ids, { over })),
+      ).toEqual(["a1", UNANSWERED, "u2"]);
+      // 有真正的答案的，照旧是它。
+      expect(
+        contents(
+          repairUnansweredToolCalls([...messages, saved] as Message[], ids, {
+            over,
+          }),
+        ),
+      ).toEqual(["a1", saved.content, "u2"]);
+    },
+  );
 });

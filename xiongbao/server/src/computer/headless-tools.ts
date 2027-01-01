@@ -55,6 +55,7 @@ import {
   ComputerStillStartingError,
   HumanHasControlError,
 } from "./gateway";
+import { isQueued } from "./queued";
 import { CODING_TOOL_GOVERNED_LIKE, type ControlState } from "./schema";
 import {
   type ComputerWaiting,
@@ -529,12 +530,11 @@ function headlessComputerTools(options: {
         limit: lineNumber.optional(),
       }),
       async (input, { toolCallId, signal }) => {
+        const result = await gateway.readFile(seat, actor, input, signal);
+        // 只排了队：没有内容可以记账、可以截短。
+        if (isQueued(result)) return { ok: true, ...result };
         // 第一次踩坑提速：本轮整份读过、没改过的文件，只回一句短提示（`tool-output.ts`）。
-        const read = readLedger.wholeRead(
-          await gateway.readFile(seat, actor, input, signal),
-          input,
-          stepOf(toolCallId),
-        );
+        const read = readLedger.wholeRead(result, input, stepOf(toolCallId));
         if (read.unchanged) return { ok: true, ...read };
         // 期七：没指定行段、又很长的读，只给头尾（`tool-output.ts`）。
         return { ok: true, ...(await shrinkFileRead(read, input)) };
@@ -552,6 +552,8 @@ function headlessComputerTools(options: {
       async (input, { signal }) => {
         readLedger.wrote(input.path);
         const result = await gateway.editFile(seat, actor, input, signal);
+        // 只排了队：不是没改成。说成失败，员工会再改一遍，连上以后就改了两次。
+        if (isQueued(result)) return { ok: true, ...result };
         // Not found or ambiguous: answered in words for the model to retry, never thrown.
         return result.edited
           ? { ok: true, ...result }

@@ -8,6 +8,7 @@
  * importing the headless turn runner.
  */
 import type { Message, ToolCall } from "@ag-ui/client";
+import { saysNothingOfTheStep } from "@xiongbao/shared/approval-outcomes";
 
 /** Whether a message said nothing at all — no text, no parts, nothing to show a person. */
 function isSilent(message: Message): boolean {
@@ -67,6 +68,9 @@ function isSilent(message: Message): boolean {
  *     sits ahead of its own call even when a real answer follows later, and a second answer to a
  *     call already answered. The browser's `repair-history.ts` calls those shapes misplaced and
  *     relocates them; here they are dropped, because the real answer is already in place.
+ *  4. 站在答案位置上、却没说结果的那一条（`saysNothingOfTheStep`：补上的「还没有结果」「没有执行」、空的）让位给
+ *     真正的答案。本人先说了别的话，真正的答案存在那句话后面，照第 3 条就丢了，员工会以为那一步没有做。这是唯一
+ *     挪动位置的一处，那一条本身不改。
  *
  * Order is preserved, the input array is not mutated, and a message the pass does not change is
  * returned as the same object — a healthy thread, which is nearly all of them, goes through
@@ -138,8 +142,24 @@ export function sanitizeSeededHistory(
     answerAt.set(toolCallId, index);
   }
 
+  /** 第 4 条：站在答案位置上的那一条没说结果，真正的答案在它后面。位置 → 真正的那一条。 */
+  const realAt = new Map<number, Message>();
+  for (const [index, message] of history.entries()) {
+    const { toolCallId, content } = message as {
+      toolCallId?: string;
+      content?: unknown;
+    };
+    if (toolCallId === undefined || saysNothingOfTheStep(content)) continue;
+    const at = answerAt.get(toolCallId);
+    if (at === undefined || index <= at || realAt.has(at)) continue;
+    if (saysNothingOfTheStep((history[at] as { content?: unknown }).content))
+      realAt.set(at, message);
+  }
+
   const surviving = new Set<string>();
-  const kept: (Message | undefined)[] = history.map((message) => {
+  const kept: (Message | undefined)[] = history.map((message, index) => {
+    const real = realAt.get(index);
+    if (real) return real;
     const { toolCalls } = message as { toolCalls?: ToolCall[] };
     if (toolCalls === undefined) return message;
 

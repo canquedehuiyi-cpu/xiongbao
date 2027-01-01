@@ -81,6 +81,7 @@ import {
   type ApprovalInboxData,
   answerPersonQuestionMutationOptions,
   approvalInboxOptions,
+  approvedSteps,
   carryingOnAfterApproval,
 } from "@/lib/approvals";
 import { usePageAccount } from "@/lib/auth/page-account";
@@ -271,6 +272,9 @@ const NOT_BEGUN: unknown[] = [
   "model_not_connected",
   CONSENT_DUE,
 ];
+
+/** 发消息以前，最多等审批收件箱这么久。 */
+const INBOX_BEFORE_SEND_MS = 1500;
 
 type ChannelActivitySignature = {
   agentId: string;
@@ -1553,14 +1557,36 @@ export function ChannelChat({
      * further down only ever explains a call nothing answered. Before this message is added, so each
      * answer goes in beside its call rather than after the person's words. See `withStoredAnswers`.
      */
+    let asked: Partial<ReturnType<typeof approvedSteps>> | undefined;
     if (unansweredToolCalls(target.messages).size > 0) {
+      /*
+       * 刚挂上的卡片，轮询的那份里可能还没有，所以现读一次；读不到、读得慢就用手上的，本人的话不等它。
+       * 排在读对话前面：这里说已经了结的一步，答案在后面那一读里一定已经有了，不会当成没有。
+       */
+      const inbox = await Promise.race([
+        queryClient
+          .fetchQuery({ ...approvalInboxOptions(), staleTime: 0 })
+          .catch(() => undefined),
+        afterMs(INBOX_BEFORE_SEND_MS).then(() => undefined),
+      ]);
+      const steps = approvedSteps(
+        inbox ??
+          queryClient.getQueryData<ApprovalInboxData>(
+            approvalInboxOptions().queryKey,
+          ),
+        channel.threadId,
+      );
       const stored = await readThreadMessages(
         channel.threadId,
         runtimeAgentId,
       ).catch(() => null);
       if (stored?.availability === "ready") {
+        asked = steps;
         const answered = withStoredAnswers(target.messages, stored.messages);
         if (answered !== target.messages) target.setMessages(answered);
+      } else {
+        // 对话没读到，了结的那几步有没有答案就不知道：先叫员工别重复，下一句话再看。
+        asked = { waiting: new Set([...steps.waiting, ...steps.over]) };
       }
     }
     const existingMessageIds = new Set(
@@ -1604,7 +1630,11 @@ export function ChannelChat({
     report(trimmed || describeAttachments(attachments), null);
 
     // Providers reject later turns if prior tool calls have no result; repair before sending.
-    const repaired = repairUnansweredToolCalls(target.messages);
+    const repaired = repairUnansweredToolCalls(
+      target.messages,
+      undefined,
+      asked,
+    );
     if (repaired !== target.messages) {
       target.setMessages(repaired as typeof target.messages);
     }

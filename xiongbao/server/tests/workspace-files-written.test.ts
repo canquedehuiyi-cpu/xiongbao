@@ -85,6 +85,12 @@ test("a call that failed, was refused or never got an answer wrote nothing", () 
       "Refused. a rule of this deployment",
       { raw: true },
     ),
+    // 电脑不在线，只排了队：答的也是 `ok: true`，文件还没写。
+    ...call(
+      "computer_write_file",
+      { path: "queued.md", contents: "x" },
+      { ok: true, queued: true, key: "k" },
+    ),
     // Waiting on the person's approval: no result yet.
     ...call("computer_write_file", { path: "waiting.md", contents: "x" }),
     ...wrote("ok.md"),

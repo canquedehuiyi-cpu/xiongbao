@@ -31,6 +31,7 @@ import { testsPassedHintOn } from "./agents/step-hints";
 import { outsideApprovalContext } from "./approvals/types";
 import type { ComputerSeat } from "./computer/computer-key";
 import type { ActionActor, ComputerGateway } from "./computer/gateway";
+import { isQueued } from "./computer/queued";
 
 /** 不超过这么多字节的输出原样回传。 */
 export const OUTPUT_INLINE_BYTES = 16 * 1024;
@@ -193,7 +194,7 @@ export function workspaceOutputSink(options: {
     const path = outputPath(tool, id, (options.now ?? (() => new Date()))());
     try {
       // 在发出这一次工具调用的审批上下文之外：这一次写没有对话可以问，要问的就放弃。
-      await outsideApprovalContext(() =>
+      const saved = await outsideApprovalContext(() =>
         options.gateway.writeFile(
           options.seat,
           options.actor,
@@ -201,7 +202,8 @@ export function workspaceOutputSink(options: {
           options.signal,
         ),
       );
-      return path;
+      // 电脑不在线，只排了队：现在还没有这份文件，不能说存好了。
+      return isQueued(saved) ? undefined : path;
     } catch {
       return undefined;
     }

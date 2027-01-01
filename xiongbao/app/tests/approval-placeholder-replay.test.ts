@@ -6,7 +6,10 @@ import {
   type Message,
   type RunAgentInput,
 } from "@copilotkit/react-core/v2";
-import { DECLINED_BY_PERSON } from "@xiongbao/shared/approval-outcomes";
+import {
+  DECLINED_BY_PERSON,
+  NO_ANSWER_YET,
+} from "@xiongbao/shared/approval-outcomes";
 import { Observable } from "rxjs";
 import { readOutcome } from "@/lib/computers/activity";
 import { observeApprovalAgent } from "@/lib/copilot/approval-context";
@@ -167,4 +170,38 @@ test("a step still waiting for the person is not sent with a placeholder for an 
     ),
   ).toBe(false);
   release();
+});
+
+/*
+ * 电脑工具由服务器来跑时，SDK 替那一步记的是一条空的答复。卡片还等着，对话里又来了一条通知，SDK 会自己接着开
+ * 一轮，不经过本人说话的那条路。
+ */
+test("in a run nobody asked for, a step the server holds goes out as no answer yet, and only until it has one", async () => {
+  const empty: Message = {
+    id: "empty-1",
+    role: "tool",
+    toolCallId: CALL,
+    content: "",
+  };
+  const notice: Message = {
+    id: "notice-1",
+    role: "assistant",
+    content: "An earlier step finished.",
+  };
+  const sent = async (messages: Message[]) => {
+    const bot = new Bot(new Thread());
+    bot.messages = structuredClone(messages);
+    const release = observeApprovalAgent(bot as never);
+    await bot.runAgent();
+    release();
+    return bot.messages.flatMap((message) =>
+      message.role === "tool" ? [message.content] : [],
+    );
+  };
+  const asked = HISTORY.slice(0, 2);
+  // 员工看得到自己已经问过这一步，不会再问一遍。
+  expect(await sent([...asked, empty, notice])).toEqual([NO_ANSWER_YET]);
+  expect(await sent([...asked, empty, ...HISTORY.slice(2)])).toEqual([
+    DECLINED_BY_PERSON,
+  ]);
 });

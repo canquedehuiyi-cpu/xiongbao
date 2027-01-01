@@ -205,6 +205,7 @@ describe("the files of this turn", () => {
     ["it did not work", { ok: false, reason: "The folder could not be written." }],
     ["the person did it themselves", { ok: true, doneByPerson: true }],
     ["still held for an answer", "Waiting for you"],
+    ["only queued for a computer that is away", { ok: true, queued: true, key: "k" }],
     ["an answer that is not an object", "saved"],
   ])("a write %s is not an artifact", (_name, answer) => {
     const messages = [

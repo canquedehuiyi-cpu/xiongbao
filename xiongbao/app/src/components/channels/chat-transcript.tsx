@@ -2214,7 +2214,9 @@ export function ServerToolLine({
         ? { detail: folderRefusal ?? detail }
         : {})}
       // A blocked step did not happen: "Blocked: Save a file", never "Blocked: Saved a file".
-      {...(refused ? { attempted: ownToolAttempt(name) ?? undefined } : {})}
+      {...(refused || ended === "queued" || ended === "unanswered"
+        ? { attempted: ownToolAttempt(name) ?? undefined }
+        : {})}
       // 桌面上没做成的一步同样不能写成「点击了」。
       label={
         ended !== "done" && isDesktopStep(name)
@@ -2225,6 +2227,8 @@ export function ServerToolLine({
       declined={refusal?.declined ?? false}
       failed={failed}
       unknown={ended === "unknown"}
+      queued={ended === "queued"}
+      unanswered={ended === "unanswered"}
       elapsed={facts.elapsedMs}
       exitCode={facts.exitCode}
       failure={facts.failure}
