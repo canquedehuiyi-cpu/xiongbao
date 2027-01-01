@@ -336,6 +336,7 @@ afterAll(async () => {
   await runAsTenant(owner, async () => {
     await database.delete(attachments).where(eq(attachments.uploadedBy, owner));
   }).catch(() => undefined);
+  await database.$client.close();
 });
 
 /** 交付留底的行，连同它们挂在哪个频道上。 */
