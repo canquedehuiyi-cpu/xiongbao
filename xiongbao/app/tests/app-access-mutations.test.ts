@@ -267,7 +267,10 @@ test("whatever gives, takes back or settles something is sent now or not at all:
       const { result } = await run(build, variables);
       expect([name, (result as Error).message]).toEqual([
         name,
-        "没有连上服务器，什么都没有改。请看一下网络，再试一次。",
+        // A code is minted for who is signed in, which is looked up first, and says so itself.
+        name === "mint a pair code"
+          ? "没有连上服务器或无法确认登录，未生成配对码。请检查网络后手动重试。"
+          : "没有连上服务器，什么都没有改。请看一下网络，再试一次。",
       ]);
     }
   } finally {
