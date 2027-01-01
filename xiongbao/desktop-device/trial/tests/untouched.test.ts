@@ -14,7 +14,7 @@ const REPO = join(DEVICE, "..", "..");
 
 /**
  * The tracked files with a line like this, other than the trial's own, the workflow that builds it, and
- * the server it talks to (`scripts/ci/trial-server.ts`), which is there without it.
+ * the server it talks to (`scripts/ci/trial-server.ts`).
  */
 function files(pattern: string, ...where: string[]): string[] {
   const { exitCode, stdout, stderr } = Bun.spawnSync(
