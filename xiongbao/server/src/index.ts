@@ -1022,6 +1022,7 @@ await startupLifecycle.run(async (startup) => {
     onMoved: (agentIds, target) => {
       for (const agentId of agentIds) deviceSelector.use(agentId, target);
     },
+    usedBy: (agentId, tenantId) => deviceSelector.held(agentId, tenantId),
   });
 
   /*
@@ -5268,6 +5269,7 @@ await startupLifecycle.run(async (startup) => {
         createApprovalResumeTick({
           approvalQueue,
           approvalOwner,
+          machine: computerMachine,
           approvalService,
           executeApprovedAction,
           database,

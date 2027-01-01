@@ -5,6 +5,7 @@ import {
 } from "@tanstack/react-query";
 import { offersStandingRule as offersStandingRuleFor } from "@xiongbao/shared/standing-rule";
 import { TURN_TIME_LIMIT_MINUTES } from "@xiongbao/shared/turn-notices";
+import { atOnce } from "@/lib/at-once";
 import { botLifecycleKeys } from "@/lib/bot-lifecycle/queries";
 import { client } from "@/lib/client";
 import {
@@ -452,18 +453,19 @@ const settle = (queryClient: QueryClient) => () =>
 
 export const approvalPreferencesMutationOptions = (queryClient: QueryClient) =>
   mutationOptions({
-    mutationFn: setApprovalPreferences,
+    ...atOnce(setApprovalPreferences),
     onSettled: settle(queryClient),
   });
 export const createApprovalRuleMutationOptions = (queryClient: QueryClient) =>
   mutationOptions({
-    mutationFn: createApprovalRule,
+    ...atOnce(createApprovalRule),
     onSettled: settle(queryClient),
   });
 export const updateApprovalRuleMutationOptions = (queryClient: QueryClient) =>
   mutationOptions({
-    mutationFn: ({ id, behaviour }: { id: string; behaviour: RuleBehaviour }) =>
+    ...atOnce(({ id, behaviour }: { id: string; behaviour: RuleBehaviour }) =>
       updateApprovalRule(id, { behaviour }),
+    ),
     onSettled: settle(queryClient),
   });
 /** Turn off one "Allow for this conversation": the next such action there asks again. */
@@ -471,60 +473,64 @@ export const revokeConversationGrantMutationOptions = (
   queryClient: QueryClient,
 ) =>
   mutationOptions({
-    mutationFn: revokeConversationGrant,
+    ...atOnce(revokeConversationGrant),
     onSettled: settle(queryClient),
   });
 export const revokeApprovalRuleMutationOptions = (queryClient: QueryClient) =>
   mutationOptions({
-    mutationFn: revokeApprovalRule,
+    ...atOnce(revokeApprovalRule),
     onSettled: settle(queryClient),
   });
 export const teamApprovalSettingsMutationOptions = (queryClient: QueryClient) =>
   mutationOptions({
-    mutationFn: setTeamApprovalSettings,
+    ...atOnce(setTeamApprovalSettings),
     onSettled: settle(queryClient),
   });
 export const createTeamApprovalRuleMutationOptions = (
   queryClient: QueryClient,
 ) =>
   mutationOptions({
-    mutationFn: createTeamApprovalRule,
+    ...atOnce(createTeamApprovalRule),
     onSettled: settle(queryClient),
   });
 export const updateTeamApprovalRuleMutationOptions = (
   queryClient: QueryClient,
 ) =>
   mutationOptions({
-    mutationFn: ({ id, behaviour }: { id: string; behaviour: RuleBehaviour }) =>
+    ...atOnce(({ id, behaviour }: { id: string; behaviour: RuleBehaviour }) =>
       updateTeamApprovalRule(id, { behaviour }),
+    ),
     onSettled: settle(queryClient),
   });
 export const revokeTeamApprovalRuleMutationOptions = (
   queryClient: QueryClient,
 ) =>
   mutationOptions({
-    mutationFn: revokeTeamApprovalRule,
+    ...atOnce(revokeTeamApprovalRule),
     onSettled: settle(queryClient),
   });
 /** Allow once, for this conversation or always, deny, or "I did it myself" on one waiting action. */
 export const decideApprovalMutationOptions = (queryClient: QueryClient) =>
   mutationOptions({
-    mutationFn: ({ id, choice }: { id: string; choice: ApprovalDecision }) =>
+    ...atOnce(({ id, choice }: { id: string; choice: ApprovalDecision }) =>
       decideApproval(id, choice),
+    ),
     onSuccess: settle(queryClient),
   });
 /** Answer a question a Bot asked mid-run; the run resumes with the answer. */
 export const answerPersonQuestionMutationOptions = (queryClient: QueryClient) =>
   mutationOptions({
-    mutationFn: ({
-      id,
-      response,
-      inConversation,
-    }: {
-      id: string;
-      response: string;
-      inConversation?: boolean;
-    }) => answerPersonQuestion(id, response, inConversation),
+    ...atOnce(
+      ({
+        id,
+        response,
+        inConversation,
+      }: {
+        id: string;
+        response: string;
+        inConversation?: boolean;
+      }) => answerPersonQuestion(id, response, inConversation),
+    ),
     /*
      * Answered is answered, whatever the turn that carries the answer comes to: the question's card
      * goes at once, and the badge that counted it is read again rather than on its next poll.
@@ -552,7 +558,7 @@ export const dismissPersonQuestionMutationOptions = (
   queryClient: QueryClient,
 ) =>
   mutationOptions({
-    mutationFn: ({ id }: { id: string }) => dismissPersonQuestion(id),
+    ...atOnce(({ id }: { id: string }) => dismissPersonQuestion(id)),
     onSuccess: () => queryClient.invalidateQueries(),
   });
 

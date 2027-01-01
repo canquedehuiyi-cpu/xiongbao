@@ -8,6 +8,7 @@ import {
   decisionErrorText,
 } from "@/components/channels/acp-cards";
 import { approvalRequestOptions, decideApproval } from "@/lib/approvals";
+import { atOnce } from "@/lib/at-once";
 import { type GroupAcpPermission, groupKeys } from "@/lib/groups";
 import { cn } from "@/lib/utils";
 
@@ -93,7 +94,7 @@ function HirerCard({ approvalId }: { approvalId: string }) {
     retry: false,
   });
   const decision = useMutation({
-    mutationFn: (choice: AcpChoice) => decideApproval(approvalId, choice),
+    ...atOnce((choice: AcpChoice) => decideApproval(approvalId, choice)),
     onSettled: () =>
       Promise.all([
         cache.invalidateQueries({ queryKey: ["approvals"] }),

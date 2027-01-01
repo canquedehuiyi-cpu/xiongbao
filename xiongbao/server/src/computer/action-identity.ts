@@ -28,6 +28,8 @@ export const cameBackTo = (...runIds: (string | undefined)[]) =>
     .sort()
     .at(-1);
 export function noteCameBack(runId: string, at: string): void {
+  // Two waits of one turn at the same time may be heard of in the other order.
+  if (at < (cameBack.get(runId) ?? "")) return;
   cameBack.set(runId, at);
   // Longer than any turn lasts.
   setTimeout(() => {

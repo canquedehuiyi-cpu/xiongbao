@@ -255,6 +255,104 @@ describe("each task picks its own machine", () => {
     expect(selector.peek("bot-3", TENANT, [])).toBeNull();
   });
 
+  test("held says since when it is on a machine, over every time the person says to go on with that one, and nothing where that pick is over", async () => {
+    let time = 1_000;
+    const devices = ["laptop", "desktop"].map((deviceId) => ({
+      deviceId,
+      online: true,
+    }));
+    const selector = createDeviceSelector({
+      ownerOf: async () => TENANT,
+      devicesOf: async () => devices,
+      isReachable: ({ deviceId }) => deviceId === "laptop",
+      now: () => time,
+      pinTtlMs: 100,
+    });
+    const go = (deviceId: string) =>
+      selector.use("bot-1", { tenantId: TENANT, deviceId });
+    const on = (deviceId: string, at: number, chosen = false) => ({
+      deviceId,
+      at: new Date(at),
+      chosen,
+    });
+    expect(selector.held("bot-1", TENANT)).toBeUndefined();
+    await selector.forBot("bot-1");
+    for (time of [1_050, 1_120]) go("laptop");
+    expect(selector.held("bot-1", TENANT)).toEqual(on("laptop", 1_000));
+    expect(selector.held("bot-1", "another")).toBeUndefined();
+    for (time of [1_130, 1_135]) go("desktop");
+    expect(selector.held("bot-1", TENANT)).toEqual(on("desktop", 1_130, true));
+    time = 1_140;
+    await selector.forTask("bot-1", "run-a");
+    await selector.forTask("bot-1", "run-a");
+    expect(selector.held("bot-1", TENANT)).toEqual(on("laptop", 1_140));
+    time = 1_150;
+    await selector.forTask("bot-1", "run-b");
+    // The first one goes on, on its own pick, but it was on another task's meanwhile.
+    time = 1_160;
+    await selector.forTask("bot-1", "run-a");
+    expect(selector.held("bot-1", TENANT)).toEqual(on("laptop", 1_160));
+    time = 1_241;
+    expect(selector.held("bot-1", TENANT)).toBeUndefined();
+  });
+
+  test("back on its own pick once the task's is over, it counts from then", async () => {
+    let time = 1_000;
+    const selector = createDeviceSelector({
+      ownerOf: async () => TENANT,
+      devicesOf: async () => [
+        { deviceId: "laptop", online: true },
+        { deviceId: "desktop", online: true },
+      ],
+      isReachable: () => true,
+      now: () => time,
+      pinTtlMs: 100,
+    });
+    await selector.forTask("bot-1", "run-a");
+    time = 1_050;
+    await selector.forTask("bot-1", "run-b");
+    selector.use("bot-1", { tenantId: TENANT, deviceId: "desktop" });
+    time = 1_060;
+    await selector.forTask("bot-1", "run-a");
+    time = 1_110;
+    expect(await selector.forBot("bot-1")).toEqual({
+      tenantId: TENANT,
+      deviceId: "desktop",
+    });
+    expect(selector.held("bot-1", TENANT)).toEqual({
+      deviceId: "desktop",
+      at: new Date(1_110),
+      chosen: false,
+    });
+  });
+
+  test("a task that begins while its own pick is looked up is kept to", async () => {
+    const read = Promise.withResolvers<void>();
+    let waits = false;
+    const selector = createDeviceSelector({
+      ownerOf: async () => TENANT,
+      devicesOf: async () => {
+        if (waits) {
+          waits = false;
+          await read.promise;
+        }
+        return [
+          { deviceId: "laptop", online: true },
+          { deviceId: "desktop", online: true },
+        ];
+      },
+      isReachable: () => true,
+    });
+    waits = true;
+    const own = selector.forBot("bot-1");
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    const task = await selector.forTask("bot-1", "run-a");
+    read.resolve();
+    await own;
+    expect(await selector.forBot("bot-1")).toEqual(task);
+    expect(selector.held("bot-1", TENANT)?.deviceId).toBe(task.deviceId);
+  });
+
   test("a tenant with no paired machine is refused, and a Bot with no tenant too", async () => {
     const selector = selectorFor([], () => false);
     await expect(selector.forTask("bot-1", "run-1")).rejects.toThrow(

@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { isOwnersMachineTool } from "@xiongbao/shared/local-tools";
 import { RUN_ENDED_EARLY, replyShown } from "@xiongbao/shared/run-stop";
 import {
   HeadlessToolSuspension,
@@ -37,6 +38,7 @@ import {
   CALLED_OFF,
   type CalledOff,
   calledOff,
+  removedSince,
 } from "../threads/called-off";
 import { ASK_AGAIN_MS, conversationBusy } from "../threads/one-at-a-time";
 import { holdWhileWorking } from "../work/loop";
@@ -54,6 +56,7 @@ import {
   type ApprovalResumeDependencies,
   type ApprovalService,
 } from "./service";
+import { type ApprovalAction, ApprovalRefusedError } from "./types";
 
 /** What the person reads on an approved action that was not carried out because their access was revoked. */
 export const APPROVAL_ACCESS_REVOKED =
@@ -132,6 +135,30 @@ export type ResumablePipeline = {
 };
 
 /**
+ * Whether it is done on a computer of the person's, so that what they say about those is about it as well. With
+ * employees working on the deployment's computer (`workspace`), only some of their tools reach the person's.
+ */
+function onTheirComputer(
+  { toolRef, continuation }: ApprovalAction,
+  machine: "device" | "workspace" = "device",
+): boolean {
+  if (toolRef.startsWith("acp/")) return true;
+  // `approvalAction` strips `subject`, so real `host/` folder tools are told apart from a custom MCP
+  // connector named `host` (`mcp__host__*`) by `continuation.toolName` (`execute.ts`).
+  if (toolRef.startsWith("host/"))
+    return continuation?.toolName.startsWith("host_") === true;
+  return machine === "device"
+    ? toolRef.startsWith("computer_")
+    : isOwnersMachineTool(toolRef);
+}
+
+/** The computer of theirs it was approved for, where the approval names it (`onMachine` in computer/gateway.ts). */
+function approvedFor({ target }: ApprovalAction): string | undefined {
+  const machine = (target as { machine?: unknown } | null | undefined)?.machine;
+  return typeof machine === "string" ? machine : undefined;
+}
+
+/**
  * One pass of the approval resume loop: claim a decided approval, carry it out, and pick the waiting
  * turn back up — a responsibility run, a group conversation or a routine run — then tell the channel.
  *
@@ -152,6 +179,8 @@ export function createApprovalResumeTick(deps: {
   approvalOwner: string;
   /** Only for tests. */
   leaseMs?: number;
+  /** Where the employees' computer tools work: on their owner's own computer, or on the deployment's. */
+  machine?: "device" | "workspace";
   approvalService: ApprovalService;
   executeApprovedAction: ApprovalResumeDependencies["execute"];
   database: Database;
@@ -822,9 +851,8 @@ export function createApprovalResumeTick(deps: {
                             threadId: action.threadId,
                             runId: action.continuation?.runId,
                             turn: action.continuation?.initiator?.resumed?.turn,
-                            noComputer: !/^(?:computer_|acp\/)/.test(
-                              action.toolRef,
-                            ),
+                            noComputer: !onTheirComputer(action, deps.machine),
+                            deviceId: approvedFor(action),
                             by: arrangementOf(action.continuation?.initiator),
                           },
                           decidedAt,
@@ -886,10 +914,22 @@ export function createApprovalResumeTick(deps: {
                   threadId: action.threadId,
                 });
               },
-              validate: (action) =>
-                approvalService.validateReentry(action, () =>
+              validate: async (action, decidedAt) => {
+                const machine = approvedFor(action);
+                if (
+                  machine &&
+                  decidedAt &&
+                  (await runAsTenant(action.actorId, () =>
+                    removedSince(database, action.actorId, machine, decidedAt),
+                  ))
+                )
+                  throw new ApprovalRefusedError(
+                    "批准以后，本人移除了批准时用的那台电脑，这个批准不再算数。",
+                  );
+                return approvalService.validateReentry(action, () =>
                   executeApprovedAction(action),
-                ),
+                );
+              },
               execute: executeApprovedAction,
               /*
                * ONCE THE CARRIED-ON TURN HAS STARTED, NOTHING HERE RUNS IT AGAIN. Its tools ran as it
