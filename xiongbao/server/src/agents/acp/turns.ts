@@ -6,6 +6,7 @@ import {
   isNotNull,
   notExists,
   notInArray,
+  type SQL,
   sql,
 } from "drizzle-orm";
 import type { Database } from "../../db/client";
@@ -74,6 +75,8 @@ export function acpPromptOf(row: Pick<AcpTurnRow, "prompt">): {
   accountCut?: true;
   /** Cancelled because its computer was removed, and told like a cut ({@link CUT_MARKS}). */
   computerRemoved?: true;
+  /** When it was last handed to the computer, in epoch milliseconds (`claim`). */
+  claimedAt?: number;
 } {
   const { prompt } = row;
   if (Array.isArray(prompt)) return { content: prompt };
@@ -85,6 +88,7 @@ export function acpPromptOf(row: Pick<AcpTurnRow, "prompt">): {
       signedInWith,
       accountCut,
       computerRemoved,
+      claimedAt,
     } = prompt as {
       content?: unknown;
       runRef?: unknown;
@@ -92,6 +96,7 @@ export function acpPromptOf(row: Pick<AcpTurnRow, "prompt">): {
       signedInWith?: unknown;
       accountCut?: unknown;
       computerRemoved?: unknown;
+      claimedAt?: unknown;
     };
     return {
       content: Array.isArray(content) ? content : [],
@@ -102,6 +107,7 @@ export function acpPromptOf(row: Pick<AcpTurnRow, "prompt">): {
         : {}),
       ...(accountCut ? { accountCut: true as const } : {}),
       ...(computerRemoved ? { computerRemoved: true as const } : {}),
+      ...(typeof claimedAt === "number" ? { claimedAt } : {}),
     };
   }
   return { content: [] };
@@ -119,8 +125,10 @@ export const CUT_MARKS = {
 } as const;
 export type CutMark = (typeof CUT_MARKS)[keyof typeof CUT_MARKS];
 export const cutMark = sql`${acpTurns.prompt}->>'accountCut'`;
+const promptWith = (more: SQL) =>
+  sql`(case when jsonb_typeof(${acpTurns.prompt}) = 'array' then jsonb_build_object('content', ${acpTurns.prompt}) else ${acpTurns.prompt} end) || ${more}`;
 export const promptMarked = (mark: CutMark) =>
-  sql`(case when jsonb_typeof(${acpTurns.prompt}) = 'array' then jsonb_build_object('content', ${acpTurns.prompt}) else ${acpTurns.prompt} end) || jsonb_build_object('accountCut', ${mark}::text)`;
+  promptWith(sql`jsonb_build_object('accountCut', ${mark}::text)`);
 
 export type AcpTurnStore = {
   /** Queue a turn. A `turnId` already stored is left as it is. */
@@ -387,7 +395,13 @@ export function createAcpTurnStore(
       const [row] = await runAsTenant(tenantId, () =>
         database
           .update(acpTurns)
-          .set({ status: "sent", updatedAt: sql`now()` })
+          .set({
+            status: "sent",
+            prompt: promptWith(
+              sql`jsonb_build_object('claimedAt', ${Date.now()}::bigint)`,
+            ),
+            updatedAt: sql`now()`,
+          })
           .where(
             and(
               eq(acpTurns.tenantId, tenantId),

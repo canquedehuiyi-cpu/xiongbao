@@ -290,6 +290,8 @@ export type Delivery = {
       agentId: string;
       actor: TaskEventActor;
       deliverable: DeliverableRef;
+      /** Also when a later round has the card by now: work done on its own computer goes on behind its run. */
+      behindItsRun?: true;
       /**
        * The computer the hand-in's files and programs are on (`computerKeyText` of the seat the server
        * works out for the coworker and the card's person), kept on the card as `deliverable_ref.seat`
@@ -810,7 +812,14 @@ export function createDelivery(database: Database): Delivery {
                 inArray(tasks.status, ["running", "awaiting_review"]),
                 // The card's coworker, in the card's round: not one the work was taken from.
                 eq(tasks.executorAgentId, input.agentId),
-                eq(tasks.activeRunRef, input.runId),
+                or(
+                  eq(tasks.activeRunRef, input.runId),
+                  ...(input.behindItsRun
+                    ? [
+                        sql`exists (select 1 from ${taskEvents} where ${taskEvents.tenantId} = ${tenantId} and ${taskEvents.taskId} = ${taskId} and ${taskEvents.detail}->>'runId' = ${input.runId})`,
+                      ]
+                    : []),
+                ),
               ),
             )
             .for("update");

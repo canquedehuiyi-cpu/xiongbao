@@ -591,6 +591,7 @@ const withTrust = (
 export function createDeviceStore(
   database: Database,
   options?: {
+    /** Paired again: its old connection is closed, and what it is doing goes on. */
     onRevoked?: (target: { tenantId: string; deviceId: string }) => void;
     /** What waited for these computers was given up with a press on a card: its conversation is to be told. */
     onGivenUp?: (computers: DispatchTarget[]) => void;
@@ -598,6 +599,11 @@ export function createDeviceStore(
     onMoved?: (agentIds: string[], target: DispatchTarget) => void;
     /** Where each employee keeps to a computer of its own: the one it is working on, and since when. */
     usedBy?: (agentId: string, tenantId: string) => InUse | undefined;
+    /** Taken away by its owner: what it is doing is stopped, then its connection is closed. */
+    onRemoved?: (target: {
+      tenantId: string;
+      deviceId: string;
+    }) => Promise<void>;
   },
 ): DeviceStore {
   const revoke = (target: { tenantId: string; deviceId: string }) =>
@@ -1137,7 +1143,8 @@ export function createDeviceStore(
           return device;
         }),
       );
-      if (removed) revoke({ tenantId, deviceId: removed.deviceId });
+      if (removed)
+        await options?.onRemoved?.({ tenantId, deviceId: removed.deviceId });
       return Boolean(removed);
     },
   };

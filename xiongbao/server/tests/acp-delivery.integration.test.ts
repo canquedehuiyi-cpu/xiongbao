@@ -1,6 +1,7 @@
 import { afterAll, describe, expect, test } from "bun:test";
 import { randomUUID } from "node:crypto";
 import { type BaseEvent, EventType, type RunAgentInput } from "@ag-ui/client";
+import { RUN_ENDED_EARLY } from "@xiongbao/shared/run-stop";
 import { and, asc, eq, inArray } from "drizzle-orm";
 import {
   ACP_DELIVERY_LATE_NOTE,
@@ -165,6 +166,8 @@ async function harness(
     /** Stands in for the delivery loop's end hook (a slow one, say). */
     ended?: AcpDelivery["ended"];
     deliverySettleMs?: number;
+    /** What the card's 接下 waits for before it is written. */
+    beforeAccept?: () => Promise<void>;
   } = {},
 ) {
   const tenantId = `acpdl-${suite}-${randomUUID().slice(0, 8)}`;
@@ -232,7 +235,13 @@ async function harness(
     log: () => undefined,
   });
   const realDelivery = createAcpDelivery({
-    delivery,
+    delivery: {
+      ...delivery,
+      accept: async (...card) => {
+        await options.beforeAccept?.();
+        return delivery.accept(...card);
+      },
+    },
     gate,
     dispatched: channelDispatched(database),
     timeZone: async () => "Asia/Shanghai",
@@ -1017,6 +1026,32 @@ describe("external employees in the delivery loop", () => {
       expect(await closed()).toBe(status);
     },
   );
+
+  test("stopped as it starts, before the card has it down as taken on: the card has no round on any more, and says that it stopped", async () => {
+    const taking = Promise.withResolvers<void>();
+    const stopped = Promise.withResolvers<void>();
+    const h = await harness({
+      beforeAccept: async () => {
+        taking.resolve();
+        await stopped.promise;
+      },
+    });
+    const threadId = `acpdl-thread-${randomUUID().slice(0, 8)}`;
+    const work = h.say(threadId, "把导出改成异步", { dispatched: true });
+    await h.open(threadId, 0);
+    await taking.promise;
+    await runAsTenant(h.tenantId, () => h.runner.stop({ threadId }));
+    await work.done;
+    stopped.resolve();
+    const card = async () =>
+      (await h.cards()).find((row) => row.runRef === work.runId);
+    await until(async () => Boolean((await card())?.lastError), "the card");
+    expect(await card()).toMatchObject({
+      tracked: true,
+      activeRunRef: null,
+      lastError: RUN_ENDED_EARLY,
+    });
+  });
 
   test("stopped once it is done, while its hand-in is still being settled: it did finish", async () => {
     const h = await harness({
