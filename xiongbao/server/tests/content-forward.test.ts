@@ -1111,7 +1111,10 @@ function openSetup(
     key: KEY,
     now: () => T0,
     access,
-    gateway: { statFile: (async () => null) as never },
+    gateway: {
+      statFile: (async () => null) as never,
+      readForCheck: async () => null,
+    },
     auditStore: {
       insert: async (event) => {
         audits.push(event);

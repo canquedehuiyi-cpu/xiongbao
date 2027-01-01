@@ -1,5 +1,6 @@
 import { afterAll, afterEach, beforeAll, expect, test } from "bun:test";
 import { GlobalRegistrator } from "@happy-dom/global-registrator";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { cleanup, render } from "@testing-library/react";
 import {
   fileChecksOf,
@@ -87,15 +88,23 @@ test("带「复核不一致」的卡才有警告", () => {
   ).toBeNull();
 });
 
-const evidence = (deliverable: unknown) =>
-  render(
-    <DeliveryEvidence
-      agentId="bot-1"
-      criteria="去重后数清行数"
-      deliverable={deliverable}
-      taskId="t1"
-    />,
+const evidence = (deliverable: unknown) => {
+  const queryClient = new QueryClient();
+  // 没留底的文件要问一句它在不在员工的工作区里：先放好答案，这里不发请求。
+  queryClient.setQueryData(["computers", "local-tools", "bot-1"], {
+    machine: "workspace",
+  });
+  return render(
+    <QueryClientProvider client={queryClient}>
+      <DeliveryEvidence
+        agentId="bot-1"
+        criteria="去重后数清行数"
+        deliverable={deliverable}
+        taskId="t1"
+      />
+    </QueryClientProvider>,
   );
+};
 
 test("交付详情：顶部一行警告，三行结果紧挨员工自查，不一致那一行是 warn 样式", () => {
   const view = evidence(three);

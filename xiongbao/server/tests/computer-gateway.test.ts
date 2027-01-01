@@ -1029,8 +1029,8 @@ describe("the computer gateway", () => {
         path: "decks/Q3 汇报.pptx",
       });
 
-      expect("unavailable" in result).toBe(false);
-      if ("unavailable" in result) return;
+      expect("body" in result).toBe(true);
+      if (!("body" in result)) return;
       expect(result.bytes).toBe(4);
       expect(
         new Uint8Array(await new Response(result.body).arrayBuffer()),

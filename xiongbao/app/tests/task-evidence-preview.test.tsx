@@ -1,6 +1,14 @@
 import { afterAll, afterEach, beforeAll, expect, test } from "bun:test";
 import { GlobalRegistrator } from "@happy-dom/global-registrator";
-import { act, cleanup, render, waitFor, within } from "@testing-library/react";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import {
+  act,
+  cleanup,
+  render as renderPage,
+  waitFor,
+  within,
+} from "@testing-library/react";
+import type { ReactNode } from "react";
 import { PreviewTargetContext } from "@/lib/computers/preview";
 import {
   DeliveryEvidence,
@@ -33,6 +41,18 @@ afterAll(async () => {
   await settleReactWork();
   GlobalRegistrator.unregister();
 });
+
+/** 任务页在应用里总有查询客户端：没留底的文件要问一句它在不在员工的工作区里。 */
+const render = (node: ReactNode) =>
+  renderPage(
+    <QueryClientProvider
+      client={
+        new QueryClient({ defaultOptions: { queries: { retry: false } } })
+      }
+    >
+      {node}
+    </QueryClientProvider>,
+  );
 
 function serve(): string[] {
   const asked: string[] = [];
@@ -86,6 +106,30 @@ test("a workspace file on the task page has 预览, and it opens the pane scoped
     expect(document.querySelector("[data-artifact-preview]")).toBeNull(),
   );
   expect(ui().getByRole("button", { name: "预览 测试-test.txt" })).toBeTruthy();
+});
+
+test("the pane asks for the delivered version, and says which one it shows", async () => {
+  const asked = serve();
+  const sha256 = "a".repeat(64);
+  render(
+    <DeliveryEvidence
+      agentId="bot-1"
+      deliverable={{
+        kind: "deliverable",
+        workspaceFiles: ["报价.txt"],
+        keptFiles: [{ path: "报价.txt", sha256 }],
+      }}
+      taskId="t1"
+    />,
+  );
+  await act(async () => {
+    ui().getByRole("button", { name: "预览 报价.txt" }).click();
+  });
+  await waitFor(() => expect(ui().getByText("核对完了")).toBeTruthy());
+  expect(ui().getByText("交付时的版本")).toBeTruthy();
+  expect(asked).toContain(
+    `/api/computers/bot-1/files/text?path=${encodeURIComponent("报价.txt")}&task=t1&sha256=${sha256}`,
+  );
 });
 
 test("without the card's employee there is no 预览, as there is no download", () => {

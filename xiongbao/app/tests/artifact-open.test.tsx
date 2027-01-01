@@ -127,6 +127,67 @@ describe("open through the content origin", () => {
     expect(calls[0]?.body).toEqual({ kind: "dir", path: "a", task: "k1" });
   });
 
+  /*
+   * 交付卡上的网页指明了交付时的那一版：打开请求带上它。内容源给的是文件夹里现在的文件，服务器核不上就不开，
+   * 退回受限预览，那里给的是交付时那一份；开了的也要说明图片和数据是现在的。
+   */
+  describe("a page that names its version", () => {
+    const sha256 = "a".repeat(64);
+    const delivered: FilePreviewTarget = {
+      botId: "b1",
+      path: "a/index.html",
+      scope: { task: "k1" },
+      version: sha256,
+    };
+    /** 受限预览的地址先问一次给不给得出这一版，再交给 iframe。 */
+    function serve(openAnswer: () => Response) {
+      const opens: unknown[] = [];
+      globalThis.fetch = Object.assign(
+        async (input: RequestInfo | URL, init?: RequestInit) => {
+          const url = new URL(String(input), "http://localhost/");
+          if (url.pathname.endsWith("/open")) {
+            opens.push(JSON.parse(String(init?.body)));
+            return openAnswer();
+          }
+          expect(url.searchParams.get("sha256")).toBe(sha256);
+          return new Response("<p>甲</p>", {
+            headers: { "content-type": "text/html" },
+          });
+        },
+        { preconnect: originalFetch.preconnect },
+      );
+      return opens;
+    }
+
+    test("the open request carries it, and the pane says what is current around it", async () => {
+      const opens = serve(() => available("http://c.example/__open/t"));
+      render(<ArtifactPreview target={delivered} />);
+      await waitFor(() =>
+        expect(document.querySelector("iframe")?.getAttribute("src")).toBe(
+          "http://c.example/__open/t",
+        ),
+      );
+      expect(opens).toEqual([{ kind: "dir", path: "a", sha256, task: "k1" }]);
+      expect(
+        ui().getByText(
+          "网页本身和交付时一样；它用到的图片、样式和数据是文件夹里现在的",
+        ),
+      ).toBeTruthy();
+    });
+
+    test("a folder that changed: the delivered page in the restricted preview, said so", async () => {
+      serve(() => json({ error: "changed", version: "changed" }, 409));
+      render(<ArtifactPreview target={delivered} />);
+      await ui().findByText(
+        "这个网页的文件夹打不开或后来改过，这里用受限预览显示交付时的那一份，图片和样式可能不全",
+      );
+      const frame = document.querySelector("iframe");
+      expect(frame?.getAttribute("src")).toBe(previewHref(delivered));
+      expect(frame?.getAttribute("src")).toContain(`sha256=${sha256}`);
+      expect(frame?.getAttribute("sandbox")).toBe("allow-scripts");
+    });
+  });
+
   test("unavailable: fallback note, and the app-origin iframe never gets allow-same-origin", async () => {
     serveOpen(() => json({ available: false, reason: "no content origin" }));
     render(<ArtifactPreview target={target("site/index.html")} />);

@@ -86,6 +86,7 @@ class TakesOnLate extends SaysAll {
   override run({ threadId, runId }: RunAgentInput): Observable<BaseEvent> {
     this.ran += 1;
     const tools = deliveryTools({
+      copies: undefined,
       delivery,
       gate: this.gate,
       board,

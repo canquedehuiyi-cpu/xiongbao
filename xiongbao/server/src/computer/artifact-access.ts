@@ -151,6 +151,14 @@ export type ArtifactAccessDeps = {
     /** The running programs the card lists (port and landing path); absent when it lists none. */
     apps?: DeliveredApp[];
   } | null>;
+  /**
+   * 这张卡交付时留下的那一份文件（`tasks/delivery-copies.ts`）：`path` 的内容摘要是 `sha256` 的那一份，没有就是
+   * null。和 {@link ArtifactAccessDeps.cardFor} 一样只看这个人自己的卡。没接这一项就是从没留过底。
+   */
+  keptFor?(
+    actor: AgentActor,
+    wanted: { taskId: string; agentId: string; path: string; sha256: string },
+  ): Promise<Uint8Array | null>;
   /** The seat this employee runs on for this person: the one every turn of theirs used. */
   seatFor(botId: string, personId: string): Promise<ComputerSeat>;
   /** Whether the employee still exists for that person (not deleted). */
@@ -287,6 +295,39 @@ export async function resolveArtifactAccess(
     deps,
   );
   return seat ? { seat } : null;
+}
+
+/**
+ * 交付卡上指明了版本的文件，交付时留的底：有就给它的字节，没有就是 null（再照 {@link resolveArtifactAccess}
+ * 去电脑上找现在的那一份，由路由核对版本）。
+ *
+ * 谁能打开和以前一样：只有卡的主人，而且那位员工还在。不去比对座位、不碰电脑：留底不在任何一台电脑上，电脑
+ * 没开、活后来换人接手、文件被改被删，交付时的那一份都还是那一份。答的座位只用来问下载规则和记审计。
+ */
+export async function resolveKeptArtifact(
+  input: {
+    actor: AgentActor;
+    botId: string;
+    path: string;
+    version: string;
+    scope: ArtifactScope;
+  },
+  deps: ArtifactAccessDeps,
+): Promise<{ seat: ComputerSeat; bytes: Uint8Array } | null> {
+  const { actor, botId } = input;
+  const { channel, run, task } = input.scope;
+  if (!deps.keptFor || !task || channel !== undefined || run !== undefined)
+    return null;
+  const path = normalizedArtifactPath(input.path);
+  if (path === null || botId === "") return null;
+  const bytes = await deps.keptFor(actor, {
+    taskId: task,
+    agentId: botId,
+    path,
+    sha256: input.version,
+  });
+  if (!bytes || !(await deps.botIsLive(actor.id, botId))) return null;
+  return { seat: await deps.seatFor(botId, actor.id), bytes };
 }
 
 /**

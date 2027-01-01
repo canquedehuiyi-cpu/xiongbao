@@ -41,6 +41,7 @@ import {
   artifactScopeOf,
   normalizedArtifactPath,
   resolveArtifactAccess,
+  resolveKeptArtifact,
 } from "./artifact-access";
 import {
   type ComputerSeat,
@@ -919,12 +920,21 @@ export function createComputerRoutes(
         wanted: string;
         botId: string;
         scope: ArtifactScope | null;
+        /** 链接指明的那一版（`?sha256=`，见 `shared/file-version.ts`）；没指明就是当前版本。 */
+        version?: string;
+        /** 指明的那一版是交付时留过底的：它的字节。 */
+        kept?: Uint8Array;
       }
     | Response
   > => {
     const botId = context.req.param("botId") ?? "";
     const path = context.req.query("path");
     const scope = artifactScopeOf(context.req.url);
+    const version = context.req.query(FILE_VERSION_PARAM);
+    if (version !== undefined && !isFileVersion(version)) {
+      return context.json({ error: "This file link is not valid." }, 400);
+    }
+    const wantedVersion = version === undefined ? {} : { version };
 
     /*
      * A scope, however little of one, is the only rule that applies. It never falls back to the
@@ -933,25 +943,41 @@ export function createComputerRoutes(
      */
     if (scope) {
       const named = normalizedArtifactPath(path ?? "");
+      const asked = {
+        actor: { id: context.var.actor.id, role: context.var.actor.role },
+        botId,
+        path: named ?? "",
+        scope,
+      };
+      // 交付卡指明了版本：先看交付时留的底，有就不用再去找电脑上现在的那一份。
+      const copy =
+        artifactAccess && named !== null && version !== undefined
+          ? await resolveKeptArtifact({ ...asked, version }, artifactAccess)
+          : null;
+      if (copy && named !== null) {
+        return {
+          seat: copy.seat,
+          wanted: named,
+          botId,
+          scope,
+          ...wantedVersion,
+          kept: copy.bytes,
+        };
+      }
       const access =
         artifactAccess && named !== null
-          ? await resolveArtifactAccess(
-              {
-                actor: {
-                  id: context.var.actor.id,
-                  role: context.var.actor.role,
-                },
-                botId,
-                path: named,
-                scope,
-              },
-              artifactAccess,
-            )
+          ? await resolveArtifactAccess(asked, artifactAccess)
           : null;
       if (!access || named === null) {
         return context.json({ error: "There is no such Bot." }, 404);
       }
-      return { seat: access.seat, wanted: named, botId, scope };
+      return {
+        seat: access.seat,
+        wanted: named,
+        botId,
+        scope,
+        ...wantedVersion,
+      };
     }
     if (!path?.trim()) {
       return context.json({ error: "A file path is required." }, 400);
@@ -962,66 +988,66 @@ export function createComputerRoutes(
         wanted: path.trim(),
         botId,
         scope: null,
+        ...wantedVersion,
       };
     } catch (error) {
       return actionFailure(context, error);
     }
   };
 
-  routes.get("/:botId/files/download", async (context) => {
-    /*
-     * 链接可以指明它要的是哪一版（`?sha256=`，见 `shared/file-version.ts`）：旧消息里的文件名、本轮产物
-     * 清单都带着保存那一刻的版本。带了就先核对，核不上不给字节：内容变了答 409，文件不在了答 410，
-     * 页面据此告诉人「这个文件后来改过」，而不是悄悄把新的一版当成原件存下来。不带版本就是当前版本。
-     */
-    const version = context.req.query(FILE_VERSION_PARAM);
-    if (version !== undefined && !isFileVersion(version)) {
-      return context.json({ error: "This file link is not valid." }, 400);
+  /**
+   * 下载、预览、文本三条路由取字节的同一处：链接指明了版本就先核对，没指明就是工作区里现在的文件。
+   *
+   * 旧消息里的文件名、本轮产物清单、交付卡都带着当时那一版的摘要。交付时留过底的直接给那一份；没有底的核对
+   * 工作区里现在的文件，核不上不给字节：内容变了答 409，文件不在了答 410，页面据此告诉人「这个文件后来改过」，
+   * 而不是悄悄把新的一版当成原件。
+   */
+  const openFile = async (
+    context: ComputerContext,
+    resolved: {
+      seat: ComputerSeat;
+      wanted: string;
+      version?: string;
+      kept?: Uint8Array;
+    },
+  ): Promise<
+    Awaited<ReturnType<ComputerGateway["downloadFile"]>> | Response
+  > => {
+    const { version, kept } = resolved;
+    let file: Awaited<ReturnType<ComputerGateway["downloadFile"]>>;
+    try {
+      file = await gateway.downloadFile(
+        resolved.seat,
+        actorOf(context.var.actor),
+        { path: resolved.wanted, ...(kept ? { kept } : {}) },
+        context.req.raw.signal,
+      );
+    } catch (error) {
+      if (version !== undefined && error instanceof WorkspaceNotFoundError)
+        return versionMismatch(context, "missing");
+      throw error;
     }
+    if (version === undefined) return file;
+    const bytes = await readVersionedBody(file.body);
+    if (
+      bytes === null ||
+      createHash("sha256").update(bytes).digest("hex") !== version
+    )
+      return versionMismatch(context, "changed");
+    return {
+      body: new Blob([bytes]).stream(),
+      bytes: bytes.byteLength,
+      name: file.name,
+    };
+  };
+
+  routes.get("/:botId/files/download", async (context) => {
     const resolved = await resolveFileRequest(context);
     if (resolved instanceof Response) return resolved;
 
-    if (version !== undefined) {
-      let file: Awaited<ReturnType<ComputerGateway["downloadFile"]>>;
-      try {
-        file = await gateway.downloadFile(
-          resolved.seat,
-          actorOf(context.var.actor),
-          { path: resolved.wanted },
-          context.req.raw.signal,
-        );
-      } catch (error) {
-        if (error instanceof WorkspaceNotFoundError)
-          return versionMismatch(context, "missing");
-        return actionFailure(context, error);
-      }
-      try {
-        const bytes = await readVersionedBody(file.body);
-        if (
-          bytes === null ||
-          createHash("sha256").update(bytes).digest("hex") !== version
-        )
-          return versionMismatch(context, "changed");
-        await recordArtifactAccess(context, resolved, {
-          eventType: "artifact.downloaded",
-          mode: "download",
-        });
-        return new Response(bytes, {
-          headers: downloadHeaders(file.name, bytes.byteLength),
-        });
-      } catch (error) {
-        await cancelBody(file.body);
-        return actionFailure(context, error);
-      }
-    }
-
     try {
-      const file = await gateway.downloadFile(
-        resolved.seat,
-        actorOf(context.var.actor),
-        { path: resolved.wanted },
-        context.req.raw.signal,
-      );
+      const file = await openFile(context, resolved);
+      if (file instanceof Response) return file;
       await recordArtifactAccess(
         context,
         resolved,
@@ -1048,7 +1074,7 @@ export function createComputerRoutes(
   routes.get("/:botId/files/preview", async (context) => {
     const resolved = await resolveFileRequest(context);
     if (resolved instanceof Response) return resolved;
-    const { seat, wanted } = resolved;
+    const { seat, wanted, version, kept } = resolved;
 
     const kind = previewKindOf(wanted);
     const contentType = previewContentType(wanted);
@@ -1057,14 +1083,32 @@ export function createComputerRoutes(
     }
 
     try {
-      const actor = actorOf(context.var.actor);
       if (kind === "office") {
-        const converted = await gateway.previewPdf(
-          seat,
-          actor,
-          { path: wanted },
-          context.req.raw.signal,
-        );
+        /*
+         * 转成 PDF 要用员工的电脑，它只会转工作区里现在的文件：指明了版本就由网关核对，不是那一版就不转，
+         * 哪怕留过底（底只能下载，回答里带上 `kept`）。页面据此说「后来改过」，不拿现在的内容冒充。
+         */
+        const converted = await gateway
+          .previewPdf(
+            seat,
+            actorOf(context.var.actor),
+            { path: wanted, ...(version === undefined ? {} : { version }) },
+            context.req.raw.signal,
+          )
+          .catch((error: unknown) => {
+            if (
+              version !== undefined &&
+              error instanceof WorkspaceNotFoundError
+            )
+              return { missing: true as const };
+            throw error;
+          });
+        if ("missing" in converted || "changed" in converted)
+          return versionMismatch(
+            context,
+            "missing" in converted ? "missing" : "changed",
+            kept !== undefined,
+          );
         if ("unavailable" in converted) {
           return context.json({ unavailable: true });
         }
@@ -1082,12 +1126,8 @@ export function createComputerRoutes(
           ),
         });
       }
-      const file = await gateway.downloadFile(
-        seat,
-        actor,
-        { path: wanted },
-        context.req.raw.signal,
-      );
+      const file = await openFile(context, resolved);
+      if (file instanceof Response) return file;
       await recordArtifactAccess(
         context,
         resolved,
@@ -1114,7 +1154,7 @@ export function createComputerRoutes(
   routes.get("/:botId/files/text", async (context) => {
     const resolved = await resolveFileRequest(context);
     if (resolved instanceof Response) return resolved;
-    const { seat, wanted } = resolved;
+    const { wanted } = resolved;
 
     const kind = previewKindOf(wanted);
     if (kind !== "markdown" && kind !== "csv" && kind !== "text") {
@@ -1125,12 +1165,8 @@ export function createComputerRoutes(
     }
 
     try {
-      const file = await gateway.downloadFile(
-        seat,
-        actorOf(context.var.actor),
-        { path: wanted },
-        context.req.raw.signal,
-      );
+      const file = await openFile(context, resolved);
+      if (file instanceof Response) return file;
       const { text, truncated } = await readTextHead(file.body);
       await recordArtifactAccess(context, resolved, {
         eventType: "artifact.previewed",
@@ -1643,17 +1679,27 @@ function actionFailure(context: ComputerContext, error: unknown) {
 /**
  * 带版本的链接核不上时的回答：没有附件头、没有一个字节的文件内容，只说是哪一种。
  * `changed`（409）：文件还在，内容已经不是链接指的那一版；`missing`（410）：文件不在了。
+ * `kept`：交付时留过底，这里预览不了，但下载给得出。
  */
-function versionMismatch(context: ComputerContext, state: FileVersionMismatch) {
+function versionMismatch(
+  context: ComputerContext,
+  state: FileVersionMismatch,
+  kept = false,
+) {
   return state === "missing"
     ? context.json(
-        { error: "This file is no longer there.", version: state },
+        {
+          error: "This file is no longer there.",
+          version: state,
+          ...(kept ? { kept } : {}),
+        },
         410,
       )
     : context.json(
         {
           error: "This file has changed since this link was made.",
           version: state,
+          ...(kept ? { kept } : {}),
         },
         409,
       );

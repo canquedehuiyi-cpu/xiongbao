@@ -556,6 +556,7 @@ async function start(
         execute: async () => "已更新计划：2 项，完成 0 项。",
       },
       ...deliveryTools({
+        copies: undefined,
         delivery: createDelivery(database),
         gate: {} as never,
         board,

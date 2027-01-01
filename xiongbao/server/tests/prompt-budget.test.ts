@@ -129,6 +129,7 @@ function grantedForBoardTurn(): GrantedTool[] {
       board: {} as never,
       ownerUserId: "owner",
       agentId: "bot",
+      copies: undefined,
     }),
     escalationTool({
       from: {} as never,

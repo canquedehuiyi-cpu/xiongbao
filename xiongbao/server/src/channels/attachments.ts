@@ -31,6 +31,7 @@ import {
   channels,
   intelligenceChannelMappings,
 } from "../db/schema";
+import { DELIVERY_COPY_GROUP } from "../tasks/delivery-copies";
 import { currentTenant, runAsTenant } from "../tenant/context";
 import { sniffMimeType } from "./attachment-mime";
 import type { StoredAttachment } from "./attachment-parts";
@@ -231,9 +232,20 @@ export async function loadAttachmentForTurn(
           isNotNull(attachments.attachedAt),
           eq(attachments.uploadedBy, turn.actorId),
         ),
+        isNotDeliveryCopy(),
       ),
     );
   return row ?? null;
+}
+
+/**
+ * Not the copy of a file an employee handed in. Those live in this table too
+ * (`tasks/delivery-copies.ts`), but nobody attached them to a message: they are never read to a model,
+ * and a person opens one from its delivery card, where the rule on downloading that file is asked.
+ * Served from here, the copy would be a way round that rule.
+ */
+function isNotDeliveryCopy() {
+  return sql`${attachments.uploadGroup} is distinct from ${DELIVERY_COPY_GROUP}`;
 }
 
 /**
@@ -1409,6 +1421,7 @@ function visibleToActor(database: Database, actorId: string, id: string) {
         ),
     ),
     or(isNotNull(attachments.attachedAt), eq(attachments.uploadedBy, actorId)),
+    isNotDeliveryCopy(),
   );
 }
 

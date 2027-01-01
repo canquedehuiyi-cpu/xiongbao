@@ -187,3 +187,46 @@ describe("mergeDeliverables: fileChecks", () => {
     ]);
   });
 });
+
+/*
+ * 每次交付记下的那一版（`keptFiles`）：重新交过的路径只认这次的。旧的那一版留在第一次交付的流水里，
+ * 合并时还带着它，任务页就会把新交的文件指到上一版去。
+ */
+describe("mergeDeliverables: keptFiles", () => {
+  const kept = (path: string, mark: string, id?: string) => ({
+    path,
+    sha256: mark.repeat(64),
+    ...(id ? { id } : {}),
+  });
+
+  test("a file handed in again is the new version; an untouched one keeps its own", () => {
+    const merged = mergeDeliverables(
+      {
+        kind: "deliverable",
+        workspaceFiles: ["a.md", "b.md"],
+        keptFiles: [kept("a.md", "1", "old-a"), kept("b.md", "2", "old-b")],
+      },
+      {
+        kind: "deliverable",
+        workspaceFiles: ["a.md"],
+        keptFiles: [kept("a.md", "3", "new-a")],
+      },
+    );
+    expect(merged.keptFiles).toEqual([
+      kept("b.md", "2", "old-b"),
+      kept("a.md", "3", "new-a"),
+    ]);
+  });
+
+  test("a file handed in again with nothing kept this time does not fall back to the earlier version", () => {
+    const merged = mergeDeliverables(
+      {
+        kind: "deliverable",
+        workspaceFiles: ["a.md"],
+        keptFiles: [kept("a.md", "1", "old-a")],
+      },
+      { kind: "deliverable", workspaceFiles: ["a.md"] },
+    );
+    expect(merged.keptFiles).toBeUndefined();
+  });
+});

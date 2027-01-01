@@ -241,6 +241,16 @@ export type DeliverableRef = {
    * that may be stored here is a path inside that workspace.
    */
   workspaceFiles?: string[];
+  /**
+   * Which contents of `workspaceFiles` were handed in, as the server read them off the coworker's
+   * computer at that moment (`tasks/delivery-copies.ts`), never anything the coworker said: the
+   * SHA-256 of each, and the `attachments` row the bytes were kept in. The workspace is shared by every
+   * conversation with the coworker, so a path alone may hold another customer's file by now. No `id`: the
+   * file was not kept (over the hand-in's total, no conversation to keep it in), and its link is checked
+   * against the digest. A file not listed here could not be read then, or is larger than a version may
+   * be (`shared/file-version.ts`), or was handed in before cards kept this: the card says so.
+   */
+  keptFiles?: { path: string; sha256: string; id?: string }[];
   /** The `workspaceFiles` the server could not check for being there (a paired personal computer, or a computer that did not answer): the card says 未核实. */
   unverifiedFiles?: string[];
   /** Programs a coworker Bot left running on its own computer: the port, the first page and the name the card shows. */

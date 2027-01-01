@@ -116,6 +116,7 @@ test("delivery.delivered 事件带上交付的员工 id，群聊标记也带", a
     board: {} as never,
     ownerUserId: "owner",
     agentId: "bot-1",
+    copies: undefined,
     emit: (_runId, event) => {
       said.push(event as { name?: string; value?: unknown });
     },
@@ -186,6 +187,7 @@ test("deliver_task 把文件所在的座位记到卡上，不写进对话事件�
       board: {} as never,
       ownerUserId: "owner",
       agentId: "bot-1",
+      copies: undefined,
       emit: (_runId, event) => {
         said.push(event as { name?: string; value?: unknown });
       },
