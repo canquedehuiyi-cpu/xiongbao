@@ -26,6 +26,7 @@ import {
   ROUTINE_FIRE_KIND,
   type RoutineSweepOptions,
 } from "../../server/src/routines/sweep";
+import { accessLost } from "../../server/src/tenant/access";
 import { runAsTenant } from "../../server/src/tenant/context";
 import { createWorkQueue } from "../../server/src/work/queue";
 import { loadWorkerEnv, routineRunUrl } from "./env";
@@ -97,7 +98,13 @@ async function dispatch(routineRunId: string): Promise<void> {
   }
 }
 
-const options: RoutineSweepOptions = { routineStore, queue, dispatch, owner };
+const options: RoutineSweepOptions = {
+  routineStore,
+  queue,
+  dispatch,
+  owner,
+  accessLost: (userId, since) => accessLost(database, userId, since),
+};
 
 /** How often both sweep phases run. A laptop's clock, standing in for the CronJob's schedule. */
 const TICK_MS = 30_000;

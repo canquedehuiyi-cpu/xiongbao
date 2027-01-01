@@ -18,12 +18,20 @@ import { threads } from "../../db/schema";
 import type { DeviceChannel } from "../../devices/channel";
 import { CONSENT_DUE_MESSAGE, consentDue } from "../../legal/gate";
 import { dueSaidIn } from "../../tasks/due-time";
+import { askerOf } from "../../tenant/asker";
 import { runAsTenant } from "../../tenant/context";
 import { currentSignIn, withWorkSignIn } from "../../tenant/sign-in-frame";
+import { sayAskedTurnVoid } from "../../tenant/void-asked";
+import { dropQueuedTurns, sayTurnsVoid } from "../../tenant/void-records";
 import { markModelFree } from "../../threads/model-free";
 import { adoptRunnerCard } from "../../threads/postgres-runner";
 import { withRunSideEvents } from "../../threads/run-side-events";
-import { saidItsLast, stoppedOnItsOwn } from "../../threads/stopped-runs";
+import {
+  saidInTime,
+  saidItsLast,
+  stoppedOnItsOwn,
+  stoppingForLostAccess,
+} from "../../threads/stopped-runs";
 import {
   clearPersonChat,
   onlyOnIdleThread,
@@ -75,7 +83,9 @@ export { acpPromptOf };
  * `stopReason: "error"` → `RUN_ERROR` with the device's own sentence (`acp.error`); interrupted (the
  * adapter's process went away, or reconciliation found the turn gone) → "电脑关机，这件活中断了。"
  * and `CUSTOM acp.interrupted {turnId, prompt}` (what the person asked, to send again as a new turn)
- * before `RUN_FINISHED`. One cancel can end several turns of one employee at once: each run ends
+ * before `RUN_FINISHED`. Where the owner's account was suspended since the turn began, that is what cut
+ * it (its pass to the model is void, `tenant/access.ts`): the sentence says so, and the event carries
+ * `reason: "suspended"`. One cancel can end several turns of one employee at once: each run ends
  * on its own turn's end. `ask_mode_lost` also drops the lane's remembered session, so the next
  * turn starts a fresh one.
  *
@@ -383,6 +393,8 @@ export type DeviceAcpAgentConfig = {
    * this process). Absent: it is not.
    */
   onlineElsewhere?: () => Promise<boolean>;
+  /** Whether a person has had access without a break since then (`tenant/access.ts`). Absent: they have. */
+  accessHeldSince?: (personId: string, at: number) => Promise<boolean>;
   /** Calls `tick` every `ms` until the returned function is called. Injected for a test's clock. */
   every?: (ms: number, tick: () => void) => () => void;
   newTurnId?: () => string;
@@ -469,6 +481,8 @@ class AcpRun {
   private unsubscribe: (() => void) | null = null;
   private notes = 0;
   private aborted = false;
+  /** When this turn's work began, at the latest: a turn followed after a restart is older than the run. */
+  private readonly since: number;
   /** The board card this run answers for: its own, or the one the run that queued it left open. */
   private readonly cardRef: string;
   /** The heartbeat before found the turn over with no end told to this run. */
@@ -509,6 +523,11 @@ class AcpRun {
       threadId: input.threadId,
     };
     this.target = { tenantId: config.tenantId, deviceId: config.deviceId };
+    // A turn followed after a restart is as old as its row, queued time included. A suspension while it
+    // still waited is blamed then for a cut that came later: that late, it is the likelier reason.
+    this.since =
+      (config.adopted ? config.claimed?.createdAt.getTime() : undefined) ??
+      Date.now();
     this.cardRef =
       (config.claimed ? acpPromptOf(config.claimed).runRef : undefined) ??
       input.runId;
@@ -825,7 +844,8 @@ class AcpRun {
     // The card's first round is told the rules first (once per card, whatever the session).
     const rules = await config.delivery?.opening(this.deliveryTurn);
     if (rules) content = [{ type: "text", text: rules }, ...content];
-    if (this.phase !== "opening") return;
+    // Ended meanwhile, or its end is being said: a computer that lost the turn is not handed it again.
+    if (this.phase !== "opening" || this.ending) return;
     const sent = relay.send(this.target, {
       type: "acp.prompt",
       agentId: config.agentId,
@@ -1041,6 +1061,22 @@ class AcpRun {
     );
   }
 
+  /** Whether the owner's account was suspended since the turn began. Not known: no. */
+  private async suspendedSince(): Promise<boolean> {
+    const { accessHeldSince, ownerUserId } = this.config;
+    if (!accessHeldSince) return false;
+    try {
+      // The run ends without the reason rather than waiting for a database that does not answer.
+      return await within(
+        accessHeldSince(ownerUserId, this.since).then((held) => !held),
+        this.config.deliverySettleMs ?? ACP_DELIVERY_SETTLE_MS,
+        false,
+      );
+    } catch {
+      return false;
+    }
+  }
+
   private end(frame: Record<string, unknown>) {
     // Over before its prompt was written (reconciled away): there is nothing to put back.
     this.handle.resolve();
@@ -1048,15 +1084,27 @@ class AcpRun {
     if (frame.interrupted === true || frame.stopReason === "cancelled")
       stoppedOnItsOwn(this.input.runId);
     if (frame.interrupted === true) {
-      this.finish([
-        ...this.note("电脑关机，这件活中断了。"),
-        {
-          type: EventType.CUSTOM,
-          name: "acp.interrupted",
-          value: { turnId: this.turnId, prompt: promptText(this.prompt) },
-        } as BaseEvent,
-        this.finished(),
-      ]);
+      // Nothing more of the turn while its reason is asked for.
+      this.ending = true;
+      void this.suspendedSince().then((suspended) =>
+        this.finish([
+          ...this.note(
+            suspended
+              ? "账号停用过，这件活中断了。"
+              : "电脑关机，这件活中断了。",
+          ),
+          {
+            type: EventType.CUSTOM,
+            name: "acp.interrupted",
+            value: {
+              turnId: this.turnId,
+              prompt: promptText(this.prompt),
+              ...(suspended ? { reason: "suspended" } : {}),
+            },
+          } as BaseEvent,
+          this.finished(),
+        ]),
+      );
       return;
     }
     if (frame.stopReason === "error") {
@@ -1276,6 +1324,8 @@ export type DeviceAcpRuntime = {
     tenantId: string;
     deviceId: string;
   }) => Promise<boolean>;
+  /** Whether a person has had access without a break since then (`tenant/access.ts`). */
+  accessHeldSince?: DeviceAcpAgentConfig["accessHeldSince"];
   /** Set by the permission bridge; read on every request, so it can be attached after boot. */
   onPermission?: AcpPermissionHook;
   /** The delivery loop's part (delivery.ts), attached once the loop exists; read when an agent is built. */
@@ -1379,6 +1429,9 @@ export function deviceAcpAgentFor(
         harness: employee.harness,
         ...(employee.runtime === "cloud" ? { runtime: "cloud" as const } : {}),
       })) ?? null,
+    ...(runtime.accessHeldSince
+      ? { accessHeldSince: runtime.accessHeldSince }
+      : {}),
     onPermission: (request) => runtime.onPermission?.(request),
     ...(runtime.delivery ? { delivery: runtime.delivery } : {}),
     ...(options.claimed ? { claimed: options.claimed } : {}),
@@ -1405,7 +1458,13 @@ export type AcpThreadRunner = {
       forwardedProps: Record<string, never>;
     };
   }) => Observable<BaseEvent>;
+  stop?: (request: { threadId: string; runId: string }) => Promise<unknown>;
 };
+
+/** How often a turn asks whether the colleague who asked for it still has their account. */
+const ASKER_CHECK_MS = 5_000;
+/** How often it is tried to say that a turn is void because that account is gone. */
+const SAY_TRIES = 3;
 
 /**
  * `startQueuedTurn` (relay.ts): a turn queued while the computer was away (or its lane busy, or by
@@ -1417,7 +1476,8 @@ export type AcpThreadRunner = {
  * throws (the turn goes back in the queue, tried again on the next heartbeat) when the thread is
  * mid-run or the device went away again. An employee that is gone or moved to another computer, or
  * a thread that is another tenant's or another employee's, cancels the turn (`abandoned` is told,
- * to close the card it left open).
+ * to close the card it left open). So does an account that was disabled since the turn was queued: the
+ * turn is void, and the group it was asked for in is told that it is not coming.
  *
  * Once the run is over, `announce` is told its answer, or that it failed (to bump the roster, or put
  * it in a group's shared transcript). A run that only found the turn queued again says nothing.
@@ -1451,7 +1511,15 @@ export function createAcpTurnStarter(options: {
     text: string;
     failed: boolean;
   }) => Promise<void>;
-  abandoned?: (row: AcpTurnRow, runRef: string | undefined) => Promise<void>;
+  abandoned?: (
+    row: AcpTurnRow,
+    runRef: string | undefined,
+    why: "gone" | "void",
+  ) => Promise<void>;
+  /** Whether this person's account is disabled, or was since then (`accessLost`, tenant/access.ts). */
+  accessLost?: (userId: string, since: number) => Promise<boolean>;
+  /** Only for tests. */
+  askerCheckMs?: number;
   log?: (message: string) => void;
 }): AcpTurnStarter {
   const { database, turns, runner } = options;
@@ -1475,12 +1543,60 @@ export function createAcpTurnStarter(options: {
         return stored !== null && acpPromptOf(stored).accountCut === true;
       },
     );
+  /**
+   * Asked for by a colleague whose account is gone, or was since: said, and the card closed or held. Tried
+   * again where it cannot be written: nobody comes by a turn that is over to say it later.
+   */
+  const sayAskerGone = async (row: AcpTurnRow, begun: boolean) => {
+    for (let tries = 1; ; tries++)
+      try {
+        return await runAsTenant("platform", () =>
+          database.transaction((tx) =>
+            sayAskedTurnVoid(
+              tx,
+              { ...row, runRef: acpPromptOf(row).runRef ?? null },
+              begun,
+            ),
+          ),
+        );
+      } catch (error) {
+        if (tries === SAY_TRIES) throw error;
+        await new Promise((resolve) => setTimeout(resolve, tries * 200));
+      }
+  };
   /** False: the turn has nowhere to go on (not started, nothing changed). */
   const post = (row: AcpTurnRow, adopted: boolean): Promise<boolean> =>
     inItsSignIn(row, async () => {
       const { runRef, accountCut } = acpPromptOf(row);
       // Cut while the computer had it and no run followed it: not gone on with.
       if (adopted && accountCut) return false;
+      if (
+        !adopted &&
+        (await options.accessLost?.(row.tenantId, row.createdAt.getTime()))
+      ) {
+        // Ended last: whatever fails before it leaves the turn queued, to be found void again.
+        await runAsTenant("platform", () =>
+          database.transaction((tx) => sayTurnsVoid(tx, row.tenantId, [row])),
+        );
+        await options.abandoned?.(row, runRef, "void");
+        await turns.setStatus(row.tenantId, row.turnId, "cancelled");
+        await runAsTenant("platform", () =>
+          dropQueuedTurns(database, row.tenantId, [row.turnId]),
+        );
+        return false;
+      }
+      const asker = options.accessLost
+        ? await askerOf(database, row.threadId, row.tenantId)
+        : null;
+      const askerGone = async () =>
+        asker !== null &&
+        (await options.accessLost?.(asker, row.createdAt.getTime())) === true;
+      if (await askerGone()) {
+        await sayAskerGone(row, adopted);
+        if (!adopted)
+          await turns.setStatus(row.tenantId, row.turnId, "cancelled");
+        return false;
+      }
       const employee = await options.employeeFor(row);
       const [thread] = await database
         .select({ agentId: threads.agentId, tenantId: threads.tenantId })
@@ -1499,7 +1615,7 @@ export function createAcpTurnStarter(options: {
           `acp: queued turn ${row.turnId} has no employee, computer or thread to run in any more; cancelled`,
         );
         await turns.setStatus(row.tenantId, row.turnId, "cancelled");
-        await options.abandoned?.(row, runRef)?.catch(() => undefined);
+        await options.abandoned?.(row, runRef, "gone")?.catch(() => undefined);
         return false;
       }
       const agent = agentFor(employee, row, adopted);
@@ -1521,6 +1637,31 @@ export function createAcpTurnStarter(options: {
       let error: string | null = null;
       let queuedAgain = false;
       let prompted = false;
+      // Its asker's account was disabled under it: stopped as its hirer's would be, and the group is told.
+      let gone = false;
+      let asking: ReturnType<typeof setInterval> | undefined;
+      // It has come to its end: whatever it came to is its answer.
+      let over = false;
+      const stopIfAskerGone = async () => {
+        if (gone || !(await askerGone())) return;
+        if (await saidInTime(runId)) return;
+        if (gone || over) return;
+        gone = true;
+        clearInterval(asking);
+        const say = (begun: boolean) =>
+          sayAskerGone(row, begun).catch((reason: unknown) =>
+            log(
+              `acp: turn ${row.turnId} is void and it could not be said: ${reason instanceof Error ? reason.message : String(reason)}`,
+            ),
+          );
+        const begun = prompted;
+        await say(begun);
+        await stoppingForLostAccess(() =>
+          runner.stop?.({ threadId: row.threadId, runId }),
+        );
+        // It had got to the computer meanwhile.
+        if (prompted && !begun) await say(true);
+      };
       agent.started.then(
         () => {
           prompted = true;
@@ -1533,17 +1674,23 @@ export function createAcpTurnStarter(options: {
       });
       failed.catch(() => undefined);
       const tell = (text: string, failedRun: boolean) => {
-        if (!options.announce) return;
-        void runAsTenant(row.tenantId, () =>
-          (options.announce as NonNullable<typeof options.announce>)({
+        void runAsTenant(row.tenantId, async () => {
+          // No answer comes into the conversation of whoever is out, or was since: the group hears that.
+          if (await askerGone())
+            return runAsTenant("platform", () =>
+              database.transaction((tx) =>
+                sayTurnsVoid(tx, row.tenantId, [row], new Set([row.turnId])),
+              ),
+            );
+          await options.announce?.({
             tenantId: row.tenantId,
             agentId: row.agentId,
             threadId: row.threadId,
             ownerUserId: employee.ownerUserId,
             text,
             failed: failedRun,
-          }),
-        ).catch((reason: unknown) =>
+          });
+        }).catch((reason: unknown) =>
           log(
             `acp: the answer of turn ${row.turnId} could not be announced: ${reason instanceof Error ? reason.message : String(reason)}`,
           ),
@@ -1563,6 +1710,18 @@ export function createAcpTurnStarter(options: {
             forwardedProps: {},
           },
         });
+      if (asker !== null) {
+        asking = setInterval(
+          () =>
+            void stopIfAskerGone().catch((reason: unknown) =>
+              log(
+                `acp: whether turn ${row.turnId} may go on could not be read: ${reason instanceof Error ? reason.message : String(reason)}`,
+              ),
+            ),
+          options.askerCheckMs ?? ASKER_CHECK_MS,
+        );
+        asking.unref?.();
+      }
       // Refused, not started over a turn that came in since the question above: it is tried again.
       onlyOnIdleThread(() =>
         runRef ? adoptRunnerCard(runRef, start) : clearPersonChat(start),
@@ -1587,14 +1746,18 @@ export function createAcpTurnStarter(options: {
             queuedAgain = true;
         },
         error: (reason) => {
+          over = true;
+          clearInterval(asking);
           runFailed(reason);
           // Before its prompt went out it goes back in the queue and is tried again: nothing to say.
-          if (prompted) tell(`${employee.name}没能完成这件活。`, true);
+          if (prompted && !gone) tell(`${employee.name}没能完成这件活。`, true);
         },
         complete: () => {
+          over = true;
+          clearInterval(asking);
           runFailed(new Error("the run ended before its prompt was written"));
           // Before its prompt went out the turn is back in the queue: nothing to say yet.
-          if (queuedAgain || !prompted) return;
+          if (queuedAgain || !prompted || gone) return;
           const text = said.join("").trim();
           if (error) tell(text ? `${text}\n\n${error}` : error, true);
           else if (text) tell(text, false);

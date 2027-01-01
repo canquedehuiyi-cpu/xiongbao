@@ -82,6 +82,7 @@ import {
   isTrialInitiator,
 } from "../proactive/initiator";
 import { presetsOnlyFor, sharedBot } from "../team-bots/shared-bot";
+import { accessLost } from "../tenant/access";
 import {
   capabilityFor,
   currentTenant,
@@ -150,7 +151,7 @@ import {
   entraTokenFor,
   MOVED_WHILE_ADDING,
 } from "./entra-access";
-import { type ListedTool, McpServerError } from "./mcp";
+import { type ListedTool, type McpCallResult, McpServerError } from "./mcp";
 import { registerDynamicClient } from "./oauth";
 import {
   type GivenApp,
@@ -173,7 +174,7 @@ import {
   sharedUseAppLockKey,
 } from "./shared-use-store";
 import { underOwnName, type VendorNameOf } from "./single-user-identity";
-import { withReadRetries } from "./transient";
+import { withReadRetries, withTurnedAwayRetries } from "./transient";
 import { transportFor } from "./transport";
 import { withVendorDeadline } from "./vendor-deadline";
 
@@ -11006,7 +11007,7 @@ export function createPluginStore(options: PluginStoreOptions) {
        * asked, rather than asking which conversation.
        */
       threadId?: string;
-    }): Promise<{ text: string; isError: boolean }> {
+    }): Promise<Pick<McpCallResult, "text" | "isError" | "outcomeUnknown">> {
       // 模型拿到的是截短过的名字时（{@link toolNameFor}），先换回真正的动作，之后每一道门问的都是它。
       const input = { ...asked, ref: await canonicalToolRef(asked.ref) };
       const [serverId, ...rest] = input.ref.split("/");
@@ -11706,7 +11707,8 @@ export function createPluginStore(options: PluginStoreOptions) {
           injectedVendor ?? transportFor(access.transport).callTool;
         /*
          * A READ THAT FAILED FOR A REASON THAT PASSES IS TRIED AGAIN HERE, before the Bot hears of
-         * it, and a write never is: a write that timed out may have landed. Here rather than around
+         * it, and a write only where the app said that it had not taken it: one that timed out may
+         * have landed. Here rather than around
          * the whole call, so the grant, the policy and the approval above are settled once, and the
          * trail gets one row for what finally happened. See `./transient`.
          */
@@ -11765,10 +11767,18 @@ export function createPluginStore(options: PluginStoreOptions) {
             throw new PluginRefusedError(taken.message, null);
           }
         }
+        const sentAt = Date.now();
         const result =
           effect === "read"
             ? await withReadRetries(callVendor)
-            : await callVendor();
+            : await withTurnedAwayRetries(callVendor, async () => {
+                // Whose work it is, and whose account it goes out on.
+                for (const who of new Set([input.actorId, opensAsPerson]))
+                  if (who !== "" && (await accessLost(database, who, sentAt)))
+                    return false;
+                return (await this.decide("mcp", input.ref, input.botId))
+                  .allowed;
+              });
         await recordAuditEvent(auditStore, {
           eventType: result.isError ? "mcp.call_failed" : "mcp.call_succeeded",
           targetType: "mcp_tool",
@@ -11794,7 +11804,14 @@ export function createPluginStore(options: PluginStoreOptions) {
               }
             : decided,
         });
-        const answer = { text: result.text, isError: result.isError };
+        const answer = {
+          text: result.text,
+          isError: result.isError,
+          // 只是查一查的，没等到答复也没有改过什么。
+          ...(result.outcomeUnknown && effect !== "read"
+            ? { outcomeUnknown: true as const }
+            : {}),
+        };
         await approval?.complete(answer);
         if (!result.actionNotAllowed) return answer;
         // 厂商不让这个账号执行这个动作：出了这个 try 再处理，这次调用上面已经记过一次失败。

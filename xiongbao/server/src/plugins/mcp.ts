@@ -633,6 +633,12 @@ export type McpCallResult = {
   isError: boolean;
   truncated: boolean;
   /**
+   * 已经发给应用，没有得到能读懂的答复：做没做不知道。只和 `isError` 一起给。说成「没做成」，会让人再做一遍。
+   */
+  outcomeUnknown?: true;
+  /** 这一次没等到答复，或者那边正忙：只读的可以再问（`withReadRetries`）。 */
+  passing?: true;
+  /**
    * 厂商拒绝这个账号执行这个动作（Arcade 要求授权）。只由 Arcade 传输层设置。
    *
    * store 据此给本人带「重新连接」的卡片，并去问 broker 这个账号在这个应用上是否还持有什么：什么都不
@@ -641,6 +647,21 @@ export type McpCallResult = {
    */
   actionNotAllowed?: true;
 };
+
+/**
+ * 这样抛出的错，能不能当作「应用明说没做」。看 HTTP 状态：4xx 是应用拒绝了；408、409（重试时撞上自己前一次）、5xx、
+ * 没有状态（连接断了、等超时了）都说不准。包在 `cause` 里的也看。
+ */
+export function refusedOutright(error: unknown): boolean {
+  let at = error;
+  for (let depth = 0; depth < 5 && at && typeof at === "object"; depth += 1) {
+    const { status, cause } = at as { status?: unknown; cause?: unknown };
+    if (typeof status === "number")
+      return status >= 400 && status < 500 && status !== 408 && status !== 409;
+    at = cause;
+  }
+  return false;
+}
 
 /**
  * Call one tool.

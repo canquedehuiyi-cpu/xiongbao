@@ -12,6 +12,7 @@ import type { Database } from "../db/client";
 import { threadRuns, threads } from "../db/schema";
 import { scrubCommand } from "../telemetry/scrub";
 import { runAsTenant } from "../tenant/context";
+import { VOIDED_STEP, withoutWhoseAccount } from "../tenant/voided";
 import { markModelFree } from "../threads/model-free";
 import { conversationBusy } from "../threads/one-at-a-time";
 import {
@@ -92,6 +93,7 @@ export function queuedResultText(notice: QueuedNotice): string {
     : path
       ? `之前排队的操作（${notice.action}，\`${path}\`）`
       : `之前排队的操作（${notice.action}）`;
+  if (notice.voided) return `${what}没有执行：${VOIDED_STEP}`;
   if (notice.accountCut)
     return `${what}还没发给电脑，熊宝账号就停用或注销了，已经作废，没有执行。需要的话可以让我重新发起。`;
   // A read changes nothing, so a lost answer is a failure too, and never pauses the device.
@@ -155,12 +157,24 @@ export function createQueuedResultNotices(options: {
     let deferred = false;
     for (const notice of due) {
       let outcome: "posted" | "busy" | "gone";
+      const { origin } = notice;
+      /*
+       * A colleague's, asked through an employee of this computer's owner: they were told that it waits
+       * and would start by itself, in a conversation of their own. It may be void for either of them, or
+       * with the outside account of this computer's owner, and neither is told whose account it was.
+       */
+      const colleagues =
+        (notice.voided || notice.accountCut) &&
+        origin.actorId !== target.tenantId;
+      const text = queuedResultText(
+        colleagues ? { ...notice, voided: true } : notice,
+      );
       try {
         outcome = await post({
-          tenantId: target.tenantId,
-          origin: notice.origin,
+          tenantId: colleagues ? origin.actorId : target.tenantId,
+          origin,
           runId: queuedResultRunId(target, notice.key),
-          text: queuedResultText(notice),
+          text: colleagues ? withoutWhoseAccount(text) : text,
         });
       } catch (error) {
         console.warn(

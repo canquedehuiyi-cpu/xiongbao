@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { workOwner } from "@xiongbao/shared/work-owner";
-import { eq, inArray } from "drizzle-orm";
+import { eq, inArray, sql } from "drizzle-orm";
 import { type AuditStore, handoffInitiator } from "../audit";
 import type { StartupScope } from "../auth/role-writer-lifecycle";
 import type { GroupConversations } from "../channels/group";
@@ -20,6 +20,7 @@ import {
 import type { QuotaService } from "../quota/limits";
 import type { TaskProjector } from "../tasks/projector";
 import { runAsTenant } from "../tenant/context";
+import { isInSharedGroup, voidPutBack } from "../tenant/void-records";
 import { type HoldConversation, heldLock } from "../threads/one-at-a-time";
 import { repeatAfterEach } from "../work/loop";
 import {
@@ -75,6 +76,16 @@ export function answerGoneFrom(database: Database) {
     return null;
   };
 }
+
+/** Whether the conversation an answer goes home to is in a group others are in. */
+const answerIsSharedIn = (database: Database) => (work: HandoffWork) =>
+  runAsTenant("platform", async () => {
+    if (!work.answerIn) return false;
+    const [row] = (await database.execute(
+      sql`select ${isInSharedGroup(work.answerIn)} as shared`,
+    )) as unknown as { shared: boolean }[];
+    return row?.shared === true;
+  });
 
 type Line = {
   tenantId: string;
@@ -181,6 +192,8 @@ export async function startHandoffDelivery(deps: {
     // The asking conversation, told what it is waiting on once the queue has moved for a hop.
     onSettled: (work) => channelStore.signalWork(work.threadId),
     answerGone: answerGoneFrom(database),
+    answerIsShared: answerIsSharedIn(database),
+    putBackIsVoid: (userId, runId) => voidPutBack(database, userId, runId),
     ...(say ? { sayStopped: sayWhereHopWasAsked(database, say) } : {}),
     delivery: createHandoffDelivery({
       admission: serverTurnAdmission,

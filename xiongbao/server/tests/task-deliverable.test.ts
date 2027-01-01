@@ -432,6 +432,7 @@ describe("an unattended firing's card", () => {
           components: [{ name: "showBarChart", args: CHART_ARGS }],
           attachments: ["att-weekly"],
         },
+        onlyUnsettled: true,
       },
     ]);
     // Still the review lane: neither `failed` nor anything else that would change the status rule.

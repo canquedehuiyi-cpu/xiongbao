@@ -40,6 +40,7 @@ import {
 } from "../src/db/schema";
 import { createHeartbeatRunner } from "../src/heartbeat/runner";
 import { createHeartbeatStore } from "../src/heartbeat/store";
+import { createPeopleStore } from "../src/people/store";
 import { createProactiveStore } from "../src/proactive/store";
 import { requireOpenGoal } from "../src/responsibilities/paused-goal";
 import { createResponsibilityStore } from "../src/responsibilities/store";
@@ -52,6 +53,7 @@ import { createDelivery } from "../src/tasks/delivery";
 import { appendTaskEvent } from "../src/tasks/events";
 import { NotNudgeable } from "../src/tasks/nudge-run";
 import { createTaskProjector } from "../src/tasks/projector";
+import { accessHeldSince } from "../src/tenant/access";
 import {
   asPlatform,
   runAsClaimedTenant,
@@ -60,6 +62,7 @@ import {
 import { PostgresAgentRunner } from "../src/threads/postgres-runner";
 import { asPersonChat } from "../src/threads/unattended-card";
 import { createWorkQueue } from "../src/work/queue";
+import type { AccountClient } from "../src/xiongbao-account/client";
 import {
   AccountRefusedError,
   AccountUnreachableError,
@@ -74,6 +77,7 @@ import {
   createPausedWork,
   createPausedWorkRoutes,
 } from "../src/xiongbao-account/paused-work";
+import { createAccountService } from "../src/xiongbao-account/service";
 import { createAccountSessions } from "../src/xiongbao-account/session";
 import {
   arrangedNow,
@@ -1356,12 +1360,43 @@ test("只留熊宝账号登录：有人会进不来就不切换；切换以后�
     expect((await settleAccountOnly(deps, true)).only).toBe(false);
   }
   state = "正常";
+  // 早就启用了、通知却丢了的：这边还记着停用，切换以后就是整个停着，所以马上重查，不等一天一次的巡查。
+  await disconnect(bound);
+  const checkedOf = async (who: Person) => {
+    const [row] = await asPlatform(() =>
+      database
+        .select({ at: xiongbaoAccountLinks.checkedAt })
+        .from(xiongbaoAccountLinks)
+        .where(eq(xiongbaoAccountLinks.userId, who.id)),
+    );
+    return row?.at.getTime();
+  };
+  const checked = await checkedOf(unbound);
   expect(await settleAccountOnly(deps, true)).toEqual({
     only: true,
     blockers: [],
   });
+  expect(await checkedOf(bound)).toBe(0);
+  expect(await checkedOf(unbound)).toBe(checked as number);
   // 切换以后有人注销，重启也不会把原来的登录又打开。
   state = "停用";
+  const before = Date.now();
+  await Bun.sleep(2);
+  expect((await settleAccountOnly(deps, true)).only).toBe(true);
+  expect(await accessHeldSince(database, bound.id, before)).toBe(true);
+  // 停着的时候加进应急名单，重启以后原来的登录又进得来：停用前发出去的不能跟着回来。只算这一次。
+  const promoted = {
+    ...deps,
+    initialAdminEmails: [...others, bound.email.toUpperCase()],
+  };
+  expect((await settleAccountOnly(promoted, true)).only).toBe(true);
+  expect(await accessHeldSince(database, bound.id, before)).toBe(false);
+  await Bun.sleep(2);
+  const since = Date.now();
+  await Bun.sleep(2);
+  expect((await settleAccountOnly(promoted, true)).only).toBe(true);
+  expect(await accessHeldSince(database, bound.id, since)).toBe(true);
+  await disconnect(bound, false);
   expect((await settleAccountOnly(deps, true)).only).toBe(true);
   // 中途退回过旧版，有人用邮箱注册了：再升级回来不算切换过，也不用等 AIGC 答。
   const late = await person();
@@ -1508,6 +1543,118 @@ test("看板卡按来源停：熊宝的和看不出的没人领，放回来的�
   await pause(who);
   expect((await claim(who))?.id).toBe(bears.id);
   expect(await claim(who)).toBeNull();
+});
+
+/** 整个账号停用、再恢复：没人领的卡都停着，等本人看过。 */
+async function disabledAndBack(who: Person, how: "熊宝账号" | "管理员") {
+  if (how === "管理员") {
+    const staff = createPeopleStore(database, []);
+    await asPlatform(() => staff.revoke(who.id, "boss"));
+    await asPlatform(() => staff.restore(who.id));
+    return;
+  }
+  let disabled = true;
+  const account = async (id: string) => ({
+    id,
+    userName: "熊宝用户",
+    disabled,
+  });
+  const service = createAccountService({
+    database,
+    client: {
+      exchange: account,
+      user: account,
+      entitlement: async () => ({ plan: "free", expiresAt: null }),
+    } as unknown as AccountClient,
+    createUser: async () => {
+      throw new Error("这里的人都是先建好的");
+    },
+  });
+  const [link] = await asPlatform(() =>
+    database
+      .select({ accountId: xiongbaoAccountLinks.accountId })
+      .from(xiongbaoAccountLinks)
+      .where(eq(xiongbaoAccountLinks.userId, who.id)),
+  );
+  await service.check(link?.accountId ?? "");
+  disabled = false;
+  await service.check(link?.accountId ?? "");
+}
+
+test.each(["熊宝账号", "管理员"] as const)(
+  "只有熊宝账号的人，%s停用又恢复：没人领的卡停着，他用熊宝登录看过就能恢复，不记成原来的登录",
+  async (how) => {
+    const who = await person();
+    await link(who);
+    const [bound] = await asPlatform(() =>
+      database
+        .select({ accountId: xiongbaoAccountLinks.accountId })
+        .from(xiongbaoAccountLinks)
+        .where(eq(xiongbaoAccountLinks.userId, who.id)),
+    );
+    // 这个工作区是用熊宝账号登录时建的：邮箱是占位的，没有别的登录方式。
+    await asPlatform(() =>
+      database
+        .update(users)
+        .set({ email: accountEmail(bound?.accountId ?? "") })
+        .where(eq(users.id, who.id)),
+    );
+    const { id } = await asRequest(who, await bearSession(who), () =>
+      cardFor("停用前放的"),
+    );
+    await disabledAndBack(who, how);
+    // 停用前的不自己接着做。
+    expect((await cardOf(who, id)).status).toBe("paused");
+    expect(await claim(who)).toBeNull();
+
+    // 恢复以后要重新登录。
+    const bear = await bearSession(who);
+    const { items, canResume } = await look(who, bear);
+    expect(items).toMatchObject([
+      { kind: "board_card", id, reason: "xiongbao" },
+    ]);
+    expect(canResume).toBe(true);
+    // 他安排的活自己跑着，不算他看过；没有登录的也不算。
+    for (const unattended of [
+      () => withWorkSignIn(who.id, "xiongbao", () => paused.canResume(who.id)),
+      () => paused.canResume(who.id),
+    ])
+      expect(await unattended()).toBe(false);
+    expect(await claim(who)).toBeNull();
+
+    expect(await resume(who, "board_card", id, bear)).toEqual({
+      status: 200,
+      body: { nextRunAt: null },
+    });
+    expect(await cardOf(who, id)).toMatchObject({
+      status: "open",
+      signedInWith: "xiongbao",
+      accountPausedAt: null,
+    });
+    expect((await claim(who))?.id).toBe(id);
+  },
+);
+
+test("绑定的老用户整个账号停用又恢复：没人领的卡仍只认原来的登录来恢复", async () => {
+  const who = await person();
+  await link(who);
+  const { id } = await asRequest(who, await bearSession(who), () =>
+    cardFor("停用前放的"),
+  );
+  await disabledAndBack(who, "管理员");
+  const bear = await bearSession(who);
+  expect((await look(who, bear)).canResume).toBe(false);
+  expect(await resume(who, "board_card", id, bear)).toMatchObject({
+    status: 403,
+    body: { code: "own_sign_in" },
+  });
+  expect(await claim(who)).toBeNull();
+  const mail = cookieOf(
+    await post("/sign-in/email", { email: who.email, password: who.password }),
+  );
+  expect((await resume(who, "board_card", id, mail)).status).toBe(200);
+  expect((await cardOf(who, id)).signedInWith).toBe("own");
+  expect((await claim(who))?.id).toBe(id);
 });
 
 test("领了卡开的那一轮：卡和叫醒员工的都是原来的登录，才算原来的登录", async () => {

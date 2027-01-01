@@ -483,6 +483,8 @@ export function createResponsibilityStore(
                 : []),
             ),
           )
+          // In one order, as whoever else takes several of a person's goals (tenant/void-waiting.ts).
+          .orderBy(responsibilities.id)
           .for("update");
         const matching = candidates.filter(
           (goal) =>
@@ -529,8 +531,9 @@ export function createResponsibilityStore(
         .from(responsibilities)
         .where(eq(responsibilities.id, reference.responsibilityId));
       if (!targetGoal) return null;
+      const lost = await recovery?.accessLost?.(targetGoal.ownerUserId);
       const target =
-        targetGoal.status === "active"
+        targetGoal.status === "active" && !lost
           ? await options.resolveTarget(
               targetGoal.ownerUserId,
               targetGoal.agentId,
@@ -538,7 +541,7 @@ export function createResponsibilityStore(
             )
           : null;
       const repeats =
-        targetGoal.status === "active"
+        targetGoal.status === "active" && !lost
           ? await repeatsOf(database, targetGoal)
           : null;
       return database.transaction(async (transaction) => {
@@ -573,9 +576,10 @@ export function createResponsibilityStore(
         }
         if (run.status !== "queued") return null;
         if (
-          goal.status !== "active" ||
-          !target ||
-          target.threadId !== goal.threadId
+          !lost &&
+          (goal.status !== "active" ||
+            !target ||
+            target.threadId !== goal.threadId)
         ) {
           // Paused by the cut while this run waited its turn to be carried on: what became of the action
           // its person allowed is said, as it is for the ones the cut itself ended.

@@ -1870,11 +1870,15 @@ export function createArcadeClient(
     },
     execute: async (r) =>
       vendorCall(`running ${r.tool_name}`, () =>
-        client.tools.execute({
-          tool_name: r.tool_name,
-          input: r.input,
-          user_id: r.user_id,
-        }),
+        client.tools.execute(
+          {
+            tool_name: r.tool_name,
+            input: r.input,
+            user_id: r.user_id,
+          },
+          // 不让 SDK 自己再问：头一次可能已经做了，后一次的「不收」说明不了头一次。只读的由 `withReadRetries` 再试。
+          { maxRetries: 0 },
+        ),
       ),
   };
   const broker: ArcadeBroker = {

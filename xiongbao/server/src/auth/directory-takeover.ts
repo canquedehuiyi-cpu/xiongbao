@@ -123,6 +123,7 @@ export function createDirectoryTakeover(options: {
   alsoTheirs(
     state: { userId: string; active: boolean },
     database: Reads & Pick<DBAdapter, "update">,
+    hold?: (userId: string) => Promise<unknown>,
   ): Promise<string[]>;
 } {
   const { connectionId, signInProvider, environment } = options;
@@ -310,6 +311,8 @@ export function createDirectoryTakeover(options: {
   async function alsoTheirs(
     { userId, active }: { userId: string; active: boolean },
     database: Reads & Pick<DBAdapter, "update">,
+    /** Taken before their row is, as whoever lets them back in at this moment does (`lockAccess`). */
+    hold?: (userId: string) => Promise<unknown>,
   ): Promise<string[]> {
     const entry = await entryOf(userId, database);
     const known = entry ? [entry] : await deletedEntriesOf(userId, database);
@@ -323,6 +326,7 @@ export function createDirectoryTakeover(options: {
         : [];
       for (const holder of new Set(holders.sort())) {
         if (holder === userId || (await entryOf(holder, database))) continue;
+        await hold?.(holder);
         // Their row is kept until this is done, so that a change to another of their ids at this moment
         // waits, and is then judged by what this one has become. Judged side by side, neither sees the other.
         // So whatever is asked of them is asked after the wait, an entry of their own once more. Asked only

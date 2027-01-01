@@ -43,7 +43,11 @@ import {
 import { QuotaExceeded, type QuotaService } from "../quota/limits";
 import type { TaskProjector } from "../tasks/projector";
 import { runAsTenant } from "../tenant/context";
-import { arrangedNow, noteFlowEdit } from "../xiongbao-account/sign-in";
+import {
+  arrangedNow,
+  forEveryone,
+  noteFlowEdit,
+} from "../xiongbao-account/sign-in";
 import {
   FlowGenerationCancelledError,
   FlowGenerationRefusedError,
@@ -830,13 +834,13 @@ export function createWakerFlowStore(options: {
     return row ?? null;
   };
 
-  /** A run of THIS Flow in THIS tenant; anything else reads as not here. */
+  /** A run of THIS Flow in THIS tenant, and who started it; anything else reads as not here. */
   const ownRun = async (tenantId: string, flowId: string, runId: string) => {
     if (!isUuid(runId) || !(await visibleFlow(tenantId, flowId)))
       throw new WakerFlowRunNotFoundError();
     const [row] = await runAsTenant(tenantId, async () =>
       database
-        .select({ id: groupTaskRuns.id })
+        .select({ initiatedBy: groupTaskRuns.initiatedBy })
         .from(groupTaskRuns)
         .where(
           and(
@@ -848,6 +852,7 @@ export function createWakerFlowStore(options: {
         .limit(1),
     );
     if (!row) throw new WakerFlowRunNotFoundError();
+    return row;
   };
   /** WF7: one saved version of a live Flow of this tenant, with the template it compiled to. */
   const pinnedVersion = async (
@@ -2048,7 +2053,7 @@ export function createWakerFlowStore(options: {
       runId: string,
       page: { after?: number; limit?: number } = {},
     ): Promise<{ events: WakerFlowRunEvent[]; next: number | null }> {
-      await ownRun(tenantId, id, runId);
+      const { initiatedBy } = await ownRun(tenantId, id, runId);
       const after =
         Number.isSafeInteger(page.after) && (page.after ?? 0) > 0
           ? (page.after as number)
@@ -2078,11 +2083,16 @@ export function createWakerFlowStore(options: {
           .orderBy(asc(flowRunEvents.sequence))
           .limit(limit + 1),
       );
+      // As in the run itself (`inspect`, pipeline/store.ts): the run of whoever had the group before.
+      const payloadFor = (payload: Record<string, unknown> | null) =>
+        initiatedBy !== tenantId && typeof payload?.error === "string"
+          ? { ...payload, error: forEveryone(payload.error) }
+          : (payload ?? {});
       const shown = rows.slice(0, limit).map((row) => ({
         sequence: Number(row.sequence),
         type: row.type,
         correlationId: row.correlationId,
-        payload: (row.payload ?? {}) as Record<string, unknown>,
+        payload: payloadFor(row.payload as Record<string, unknown> | null),
         createdAt: row.createdAt.toISOString(),
       }));
       return {

@@ -836,6 +836,12 @@ by its own person, and goes when the row in `users` is deleted. Count it when so
 to be erased. Overwriting the address in `users` instead records the overwritten one here: delete that
 row too.
 
+An administrator, the directory and a person's 熊宝 account each take access away and give it back on
+their own: nobody is let in while one of them still has that person out. Restoring somebody in
+XiongBao Work therefore does nothing while the directory has them deactivated, and the member list says
+so. An administrator can let them in again once the directory reactivates or deletes them, or SCIM is
+off.
+
 **Before you connect a directory:**
 
 - Have a second administrator, best one the directory does not manage. The directory can deactivate the

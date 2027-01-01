@@ -28,6 +28,7 @@ import {
 } from "../src/db/schema";
 import { createPipelineStore } from "../src/pipeline/store";
 import { createPipelineStepRunner } from "../src/pipeline/turn-channel";
+import { restoreTenant, suspendTenant } from "../src/platform/store";
 import {
   billingPeriod,
   createQuotaService,
@@ -39,6 +40,7 @@ import { createRoutineStore } from "../src/routines/store";
 import { createTaskProjector } from "../src/tasks/projector";
 import { runAsTenant } from "../src/tenant/context";
 import { provisionTenant } from "../src/tenant/provisioning";
+import { VOIDED_REASON } from "../src/tenant/voided";
 import { PostgresAgentRunner } from "../src/threads/postgres-runner";
 import { suppressRunnerCard } from "../src/threads/unattended-card";
 import { TEST_POOL, testDatabaseUrl } from "./support/database";
@@ -82,6 +84,7 @@ function cardsOf(tenant: string) {
         status: tasks.status,
         runRef: tasks.runRef,
         title: tasks.title,
+        lastError: tasks.lastError,
       })
       .from(tasks)
       .where(eq(tasks.tenantId, tenant))
@@ -304,6 +307,48 @@ test("a routine firing leaves exactly one card and spends exactly one task", asy
   expect(cards.find((card) => card.runRef === runId)?.triggerSource).toBe(
     "routine",
   );
+});
+
+test("its owner's account disabled and back before a firing answered: the answer does not reopen the void card", async () => {
+  const { tenant, agentId, channelId, threadId } = await workspace("void");
+  const routineStore = createRoutineStore(database);
+  const routine = await runAsTenant(tenant, async () =>
+    routineStore.create({
+      ownerUserId: tenant,
+      agentId,
+      channelId,
+      instruction: "把今天的进展汇总一下。",
+      cron: "0 9 * * *",
+    }),
+  );
+  const runner = createRoutineRunner({
+    routineStore,
+    channelStore: {
+      ...channelStoreOf({
+        id: channelId,
+        name: "例行对话",
+        agentIds: [agentId],
+        threadId,
+        active: true,
+        lastMessageAt: null,
+      }),
+      signalBusy: async () => undefined,
+    },
+    runTurn: async () => {
+      await suspendTenant(database, tenant, { id: "boss" });
+      await restoreTenant(database, tenant);
+      return { replyText: "汇总好了" };
+    },
+    board: billed,
+    quota: quotaService,
+  });
+  const { runId } = await runAsTenant(tenant, async () =>
+    routineStore.startManualRun(tenant, routine.id),
+  );
+  await runAsTenant(tenant, async () => runner.run(runId));
+
+  const card = (await cardsOf(tenant)).find((row) => row.runRef === runId);
+  expect(card).toMatchObject({ status: "failed", lastError: VOIDED_REASON });
 });
 
 test("one crew step leaves one step card and no extra conversation card", async () => {

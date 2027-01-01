@@ -20,6 +20,11 @@ export type Person = {
   /** Whether they closed the account themselves, which also reads as `revoked`. */
   closedBySelf: boolean;
   /**
+   * Who has them out when it is not this deployment: their 熊宝 account is disabled, or the company
+   * directory has them deactivated. They come back once that side lets them, not from here.
+   */
+  heldBy?: "account" | "directory";
+  /**
    * Whether the deployment's configuration fixes their role.
    *
    * The server's verdict, rendered rather than recomputed here: this screen does not know what is in

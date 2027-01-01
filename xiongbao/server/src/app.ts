@@ -67,6 +67,7 @@ import {
   createRequireUser,
   type RoleRepository,
   requireAdmin,
+  rolesForRequest,
 } from "./auth/guards";
 import type { IdentityProviderStore } from "./auth/identity-provider-store";
 import { createInvitationRoutes } from "./auth/invitation-routes";
@@ -501,6 +502,8 @@ export function createApp(
   userPreferences?: UserPreferencesStore,
   voiceSessions?: VoiceSessionServices,
   coworker?: {
+    /** Whether a person has had access without a break since then (`tenant/access.ts`). */
+    accessHeldSince?: (personId: string, at: number) => Promise<boolean>;
     /** AUT3: whether an automation may target a WakerFlow (its executor is registered). */
     wakerflowAutomations?: boolean;
     approvals?: ApprovalService;
@@ -902,8 +905,10 @@ export function createApp(
         }),
       );
       const roles = session?.user
-        ? ((await asIdentityLayer(() =>
-            roleRepository?.rolesForUser(session.user.id),
+        ? ((await asIdentityLayer(
+            () =>
+              roleRepository &&
+              rolesForRequest(roleRepository, session.user.id),
           )) ?? [])
         : [];
       if (!roles.includes("admin")) {
@@ -1689,19 +1694,27 @@ export function createApp(
         return context.json({ error: "不能移除你自己的访问权限。" }, 409);
       }
 
-      if (person.revoked !== revoked) {
-        if (revoked) {
-          await peopleStore.revoke(userId, context.var.actor.id);
-        } else {
-          await peopleStore.restore(userId);
-        }
-        await recordPersonEvent(
-          auditStore,
-          context,
-          revoked ? "person.access_revoked" : "person.access_restored",
-          person,
-          {},
-        );
+      if (revoked) {
+        // Also for somebody their 熊宝 account or the directory has out already: without the
+        // administrator's own ban they would be back the moment that one ends.
+        if (await peopleStore.revoke(userId, context.var.actor.id))
+          await recordPersonEvent(
+            auditStore,
+            context,
+            "person.access_revoked",
+            person,
+            {},
+          );
+      } else if (person.revoked) {
+        const restored = await peopleStore.restore(userId);
+        if (restored?.lifted)
+          await recordPersonEvent(
+            auditStore,
+            context,
+            "person.access_restored",
+            person,
+            restored.heldBy ? { stillHeldBy: restored.heldBy } : {},
+          );
       }
 
       if (revoked && adminScope) {
@@ -2628,10 +2641,11 @@ export function createApp(
            * than assuming yes. It also cannot remove anybody, which is exactly why guessing here
            * would be a hole nothing else closes.
            */
-          personHasAccess: async (userId) => {
+          personHasAccess: async (userId, since) => {
             if (!peopleStore) return false;
             const person = await peopleStore.find(userId);
-            return person !== undefined && !person.revoked;
+            if (!person || person.revoked) return false;
+            return (await coworker?.accessHeldSince?.(userId, since)) ?? true;
           },
           // The deployment-wide fallback a Bot may present, as a yes or no. The secret itself stays
           // in config and is checked in `/api/agent-tools/call`; the surface only needs to know
@@ -2691,6 +2705,9 @@ export function createApp(
         legacyToken,
         lookup: async (hash) =>
           (await agentProfileStore?.agentForCallbackToken(hash)) ?? null,
+        ...(coworker?.accessHeldSince
+          ? { accessHeldSince: coworker.accessHeldSince }
+          : {}),
       });
       if (!verdict.ok) {
         /*

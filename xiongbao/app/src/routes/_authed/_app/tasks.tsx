@@ -20,6 +20,7 @@ import {
   Outlet,
   useNavigate,
 } from "@tanstack/react-router";
+import { saysVoided } from "@xiongbao/shared/voided-work";
 import { type ReactNode, useRef, useState } from "react";
 import { AbstractAvatar } from "@/components/agents/abstract-avatar";
 import { LabeledSelect } from "@/components/layout/labeled-select";
@@ -1183,6 +1184,12 @@ function TaskCard({
             <span className="text-faint">对话已不在</span>
           ) : null}
         </div>
+        {task.status === "failed" && saysVoided(task.lastError) ? (
+          // Its conversation has no line about it, and nothing else on the row would say it is void.
+          <p className="mt-[5px] text-[11px] text-muted-foreground leading-[16px]">
+            {task.lastError}
+          </p>
+        ) : null}
         {breaker ? (
           /*
            * Spec C3: why it failed and what happened next, on the card. The routine is already off

@@ -37,7 +37,11 @@ import { withinModelRun } from "../src/models/token-metering";
 import { REFUSAL_MARKER } from "../src/plugins/tools";
 import { createQuotaService } from "../src/quota/limits";
 import { createTurnRunner } from "../src/routines/run-turn";
-import { CARD_CUT_REASON, holdCards } from "../src/tasks/account-cut";
+import {
+  CARD_CUT_REASON,
+  heldSinceCut,
+  holdCards,
+} from "../src/tasks/account-cut";
 import { createBriefings } from "../src/tasks/briefing";
 import {
   CardTurnRefused,
@@ -64,6 +68,7 @@ import { createNudgeRuns } from "../src/tasks/nudge-run";
 import { createTaskProjector } from "../src/tasks/projector";
 import { createTaskRoutes, type TaskRouteOptions } from "../src/tasks/routes";
 import { runAsTenant } from "../src/tenant/context";
+import { VOIDED_REASON } from "../src/tenant/voided";
 import { PostgresAgentRunner } from "../src/threads/postgres-runner";
 import {
   configureSignIn,
@@ -2530,11 +2535,111 @@ test("熊宝账号断开时还在做的活：到点只提醒本人，不自己�
         threadId,
         runId: `run-${randomUUID()}`,
       });
+    // Until that round is written down: the checker passes over a card that is being written just then.
     await until(
       () => kinds(tenantId, taskId),
-      (seen) => seen.includes("run_ended") || seen.includes("nudged"),
+      (seen) => seen.includes("run_ended"),
     );
     await check(at(base, 9 * HOUR));
     expect(nudges.map((nudge) => nudge.taskId)).toEqual([taskId]);
   }
+});
+
+for (const other of ["", "随后交付了", "随后被取消了"])
+  for (const failed of [false, true])
+    test(`熊宝账号断开以前，这一轮又接下另一件活${other && `，${other}`}，${failed ? "说到一半被停下" : "赶在停下以前说完"}：两张卡都不自己催，本人又让它跑完一轮的照常检查`, async () => {
+      configureSignIn({ database });
+      const base = new Date(Date.now() + HOUR);
+      const { tenantId, agentId, threadId, taskId } = await acceptedCard(
+        `two-${randomUUID().slice(0, 8)}`,
+        { acceptedAt: at(base, -HOUR), dueAt: base },
+      );
+      const second = await card(tenantId, {
+        executorAgentId: agentId,
+        threadRef: threadId,
+        channelRef: threadId,
+      });
+      const round = `run-${randomUUID()}`;
+      expect(await delivery.attachRun(tenantId, taskId, round)).toBe(true);
+      noteRunEndsWithAccount(round, tenantId);
+      expect(
+        await delivery.accept(tenantId, second, {
+          runId: round,
+          threadRef: threadId,
+          dueAt: base,
+          actor: `agent:${agentId}`,
+        } as never),
+      ).not.toBeNull();
+      // 编号挪到了新接的那张卡上。
+      expect((await row(tenantId, taskId)).activeRunRef).toBeNull();
+      await runAsTenant(tenantId, async () => {
+        if (other)
+          await database
+            .update(tasks)
+            .set(
+              other === "随后交付了"
+                ? { status: "awaiting_review" }
+                : { status: "cancelled", activeRunRef: null },
+            )
+            .where(eq(tasks.id, second));
+        await database.transaction(async (transaction) => {
+          await transaction.insert(xiongbaoAccountLinks).values({
+            userId: tenantId,
+            accountId: randomUUID(),
+            userName: "熊宝用户",
+            disabled: true,
+          });
+          await holdCards(transaction, tenantId);
+        });
+      });
+      for (const id of [taskId, second])
+        await delivery.runEnded(tenantId, id, {
+          runId: round,
+          failed,
+          ...(failed ? { error: "停下了" } : { firstSentence: "两件都在做。" }),
+        });
+      const { check, nudges } = checker([tenantId]);
+      await check(at(base, 6 * MINUTE));
+      await check(at(base, 40 * MINUTE));
+      await check(at(base, 5 * HOUR));
+      expect(nudges).toEqual([]);
+
+      const again = `run-${randomUUID()}`;
+      expect(await delivery.attachRun(tenantId, taskId, again)).toBe(true);
+      await delivery.runEnded(tenantId, taskId, {
+        runId: again,
+        failed: false,
+      });
+      await check(at(base, 9 * HOUR));
+      expect(nudges.map((nudge) => nudge.taskId)).toEqual([taskId]);
+    });
+
+test("停卡只停指定的那一件，原因默认是熊宝断开；整个账号停用时停全部，写的是作废的原因", async () => {
+  const base = new Date(Date.now() + HOUR);
+  const window = { acceptedAt: at(base, -HOUR), dueAt: base };
+  const { tenantId, taskId: named } = await acceptedCard("hold", window);
+  const { taskId: other } = await acceptedCard("hold-other", {
+    ...window,
+    tenantId,
+  });
+  const why = async () => [
+    (await row(tenantId, named)).lastError,
+    (await row(tenantId, other)).lastError,
+  ];
+  const hold = (options?: Parameters<typeof holdCards>[2]) =>
+    runAsTenant(tenantId, () =>
+      database.transaction((tx) => holdCards(tx, tenantId, options)),
+    );
+
+  await hold({ onlyTask: named });
+  expect(await why()).toEqual([CARD_CUT_REASON, null]);
+  await hold({ reason: VOIDED_REASON });
+  expect(await why()).toEqual([VOIDED_REASON, VOIDED_REASON]);
+  // 两种都不自己催。
+  for (const taskId of [named, other])
+    expect(
+      await runAsTenant(tenantId, () =>
+        heldSinceCut(database, tenantId, taskId),
+      ),
+    ).toBe(true);
 });

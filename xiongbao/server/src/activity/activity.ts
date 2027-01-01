@@ -51,6 +51,7 @@ import {
 import { routineRunsGoal } from "../responsibilities/types";
 import { describeCron } from "../routines/schedule";
 import { listedTask } from "../tasks/store";
+import { saysVoided } from "../tenant/voided";
 import { DEFAULT_MAX_ATTEMPTS } from "../work/queue";
 import { QUEUED_CUT_REASON } from "../xiongbao-account/sign-in";
 
@@ -419,9 +420,14 @@ export function createActivityStore(database: Database) {
           id: hop.key,
           kind: "handoff",
           title: clip(work.task, 120) ?? "Delegated task",
-          detail: asked ? `Delegated to ${other}` : `Asked by ${other}`,
+          detail:
+            hop.lastError && saysVoided(hop.lastError)
+              ? hop.lastError
+              : asked
+                ? `Delegated to ${other}`
+                : `Asked by ${other}`,
           status: hop.finishedAt
-            ? NOT_DELIVERED.has(hop.lastError)
+            ? NOT_DELIVERED.has(hop.lastError) || saysVoided(hop.lastError)
               ? "stopped"
               : "delivered"
             : gaveUp

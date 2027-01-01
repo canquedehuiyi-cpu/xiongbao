@@ -49,6 +49,7 @@ import { createRoutineStore } from "../src/routines/store";
 import { createStaffingExecutor } from "../src/staffing/executor";
 import { createStaffingProposalStore } from "../src/staffing/store";
 import { runAsTenant } from "../src/tenant/context";
+import { VOIDED_REASON } from "../src/tenant/voided";
 import { createWorkQueue } from "../src/work/queue";
 import { TEST_POOL, testDatabaseUrl } from "./support/database";
 import { filledLater } from "./support/filled-later";
@@ -575,6 +576,57 @@ describe("drafting staffing proposals from a run", () => {
     expect(trail[0]?.payload).toMatchObject({
       proposalId: drafted.card.proposalId,
     });
+  });
+
+  test("proposal_status on a discarded proposal says why when it was voided, and never that the person did it", async () => {
+    const owner = await person("voided");
+    const helper = await bot(owner, "小管家");
+    const thread = id(`thread-${randomUUID().slice(0, 6)}`);
+    const { card } = cardOf(
+      (
+        await run(owner, helper, thread).call(
+          "propose_employee",
+          employee("小蓝"),
+        )
+      ).text,
+    );
+    // As the lifting of a ban leaves it (tenant/void-waiting.ts).
+    const voided = {
+      step: "作废",
+      outcome: "failed",
+      message: VOIDED_REASON,
+    };
+    const made = { step: "create", target: helper, outcome: "done" };
+    const statusWith = async (result: unknown[] | null) => {
+      await asPlatform(() =>
+        database
+          .update(staffingProposals)
+          .set({ status: "discarded", result: result as never })
+          .where(eq(staffingProposals.id, card.proposalId)),
+      );
+      const { text } = await run(owner, helper, thread).call(
+        "proposal_status",
+        { proposalId: card.proposalId },
+      );
+      expect(text).toContain("这份提议已经作废");
+      expect(text).toContain("不要说已经建好了");
+      expect(text).not.toContain("用户");
+      return text;
+    };
+
+    const waiting = await statusWith([voided]);
+    expect(waiting).toContain(VOIDED_REASON);
+    // The reason is not a step that went wrong.
+    expect(waiting).not.toContain("逐项结果");
+    expect(waiting).not.toContain("失败");
+
+    const partly = await statusWith([made, voided]);
+    expect(partly).toContain(VOIDED_REASON);
+    expect(partly).toContain("create");
+    expect(partly).not.toContain("什么都没有建");
+    expect(partly).not.toContain("失败");
+
+    expect(await statusWith(null)).not.toContain(VOIDED_REASON);
   });
 
   test("list_staff names the person's employees, the groups they started and the models they may pick", async () => {

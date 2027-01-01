@@ -24,6 +24,8 @@ import {
   type RunnerLike,
 } from "../routines/run-turn";
 import type { TaskProjector } from "../tasks/projector";
+import { runAsTenant } from "../tenant/context";
+import { reasonOfRun } from "../tenant/void-actions";
 import type { HoldConversation } from "../threads/one-at-a-time";
 import { markUntrusted } from "../untrusted-content";
 import { createWorkQueue } from "../work/queue";
@@ -75,7 +77,7 @@ export function createServerResponsibilityEngine(deps: {
   quota?: QuotaService;
   deviceIdOf?: (agentId: string, taskRef?: string) => Promise<string | null>;
   /** Spec J5: a responsibility woken for a banned workspace stays in place until the ban is lifted. */
-  accessRevokedOf?: (userId: string) => Promise<boolean>;
+  accessRevokedOf?: (userId: string, since?: number) => Promise<boolean>;
   signInOf?: SignInOfWork;
   /** Where the computer tools act, so their descriptions tell the model the truth (G5). */
   machine?: "device" | "workspace";
@@ -115,6 +117,15 @@ export function createServerResponsibilityEngine(deps: {
         ? { accessRevokedOf: deps.accessRevokedOf }
         : {}),
       ...(deps.signInOf ? { signInOf: deps.signInOf } : {}),
+      voidedReasonOf: ({ ownerUserId, runId, continuation }) =>
+        runAsTenant(ownerUserId, () =>
+          reasonOfRun(
+            database,
+            ownerUserId,
+            runId,
+            continuation?.waiting.approvalId,
+          ),
+        ),
       runTurn: async (context) => {
         // A goal on trial is marked on its initiator, which every door that holds a run to reading
         // asks (`isReadOnlyInitiator`). Read off the goal as this run began, never from the event.
@@ -214,6 +225,9 @@ export function createServerResponsibilityEngine(deps: {
           agentId: context.agentId,
           threadId: context.threadId,
           runId: context.turnRunId,
+          // The engine's card is this run's record: the runner files and counts none of its own.
+          runRef: context.runId,
+          cardOwnedByCaller: context.cardOwnedByCaller,
           initiator,
           signal: context.signal,
           /*

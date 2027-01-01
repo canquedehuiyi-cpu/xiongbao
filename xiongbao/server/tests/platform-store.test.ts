@@ -166,7 +166,10 @@ test("suspend blocks sign-in, drops sessions and freezes the schedule", async ()
 });
 
 test("restore lifts the block", async () => {
-  expect(await restoreTenant(database, tenantB.id)).toBe(true);
+  expect(await restoreTenant(database, tenantB.id)).toEqual({
+    lifted: true,
+    heldBy: null,
+  });
   const revoked = await runAsTenant("platform", () =>
     database
       .select({ email: revokedAccess.email })

@@ -8,12 +8,15 @@ import type { Database } from "../db/client";
 import { taskEvents, tasks } from "../db/schema";
 import type { NoticeRunner } from "../devices/queued-results";
 import { consentGiven } from "../legal/gate";
+import { accessNotRevoked, isAccessRevoked } from "../tenant/access";
+import { askerOf } from "../tenant/asker";
 import {
   asPlatform,
   assertPersonTenant,
   runAsTenant,
   TenantContextError,
 } from "../tenant/context";
+import { holdAskedCards } from "../tenant/void-asked";
 import {
   DEFAULT_WORK_HOURS,
   type QuietUntil,
@@ -583,6 +586,8 @@ async function cardsAfter(
         and(
           eq(tasks.tracked, true),
           eq(tasks.status, "running"),
+          // Nobody is reminded of anything while they are out.
+          accessNotRevoked(tasks.tenantId),
           // Nobody is reminded about work that waits for them to agree to the terms.
           consentGiven(tasks.tenantId),
           ...(deps.onlyTenants
@@ -658,6 +663,9 @@ async function checkCard(
     (await deps
       .isExternal?.(tenantId, seen.executorAgentId)
       .catch(() => false)) ?? false;
+  // A colleague's conversation in a group, whose account is disabled: what they had asked for is void.
+  const asker = await askerOf(database, seen.threadRef, tenantId);
+  const askerOut = asker !== null && (await isAccessRevoked(database, asker));
 
   const hours = await deps.workHours(tenantId);
   // Quiet hours count as out of hours: nobody is nudged and nothing is pushed until they end.
@@ -686,9 +694,11 @@ async function checkCard(
       await waitingSinceOf(transaction, tenantId, card),
     );
     const due = dueOn(card, schedule, now, { inHours, today, startBriefing });
-    // Its person's account was disconnected under it: they are still reminded, but no round starts by itself.
-    if (queued || (await heldSinceCut(transaction, tenantId, taskId)))
-      due.nudge = false;
+    // Its person's account was disabled or disconnected under it: they are still reminded, but no round starts by itself.
+    const held = await heldSinceCut(transaction, tenantId, taskId);
+    if (askerOut && !held)
+      await holdAskedCards(transaction, tenantId, eq(tasks.id, taskId));
+    if (queued || held || askerOut) due.nudge = false;
     if (!due.nudge && !due.overdue && !due.notify) return null;
     const notice = noticeOf(card, schedule, now, name, queued);
     await transaction
