@@ -23,6 +23,7 @@ import type { QuotaService } from "../quota/limits";
 import type { TaskProjector } from "../tasks/projector";
 import { runAsTenant } from "../tenant/context";
 import { isInSharedGroup, voidPutBack } from "../tenant/void-records";
+import { VOIDED_QUEUED, VOIDED_QUEUED_ACTED } from "../tenant/voided";
 import { computerChangedSince } from "../threads/called-off";
 import { type HoldConversation, heldLock } from "../threads/one-at-a-time";
 import { repeatAfterEach } from "../work/loop";
@@ -198,7 +199,9 @@ export const sayWhereTurnWasAsked =
           ? text
           : text === TURN_OF_REMOVED_COMPUTER
             ? HOP_OF_CHANGED_COMPUTER
-            : QUEUED_CUT_REASON;
+            : text === VOIDED_QUEUED || text === VOIDED_QUEUED_ACTED
+              ? VOIDED_QUEUED_ACTED
+              : QUEUED_CUT_REASON;
         if (hop) {
           const row = (key: string) =>
             and(eq(workItems.kind, HANDOFF_KIND), eq(workItems.key, key));
