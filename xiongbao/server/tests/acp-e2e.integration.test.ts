@@ -2853,14 +2853,14 @@ describe("an external employee, end to end", () => {
         async () => (await cardOf(hirer, runId))?.activeRunRef === null,
         "its first round to be over",
       );
-      if (how === "handed in and sent back") {
-        const card = await cardOf(hirer, runId);
-        expect(card?.status).toBe("awaiting_review");
+      const card = await cardOf(hirer, runId);
+      const handedIn = how === "handed in and sent back";
+      expect(card?.status).toBe(handedIn ? "awaiting_review" : "running");
+      if (handedIn)
         await createDelivery(database).returnTask(hirer.id, card?.id ?? "", {
           actor: `user:${hirer.id}`,
           reason: "颜色不对",
         });
-      }
       d.disconnect();
       await lastSeenLongAgo(hirer);
       await askedForMore(job, "用蓝色，继续");
