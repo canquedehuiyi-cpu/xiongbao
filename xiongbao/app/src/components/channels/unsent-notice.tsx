@@ -8,8 +8,8 @@ import {
   dropFailedStart,
   type FailedStart,
   handBack,
+  handBackHome,
   hasFailedStart,
-  stashFailedStart,
   takeFailedStart,
 } from "@/lib/channels/pending-start";
 import { channelListQueryOptions } from "@/lib/channels/queries";
@@ -180,7 +180,7 @@ function Unstarted({
         });
         return;
       }
-      stashFailedStart(words);
+      handBackHome(words);
       await navigate({ to: "/" });
       // 首页的输入框里有别的字，没有接。首页可能还在画，等它一下。
       for (let wait = 0; wait < 20 && hasFailedStart(); wait++)

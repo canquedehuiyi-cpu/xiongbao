@@ -10,6 +10,7 @@ import {
 } from "@/lib/auth/session-watch";
 import { client, RequestError } from "@/lib/client";
 import { newId } from "@/lib/new-id";
+import { rememberForSession } from "@/lib/session-memory";
 
 /**
  * 人按了发送、还没确认送到的话。断网、账号断开、登录失效、切到别的对话、关掉页面，都不能让一句话悄悄没了。
@@ -238,6 +239,13 @@ function letGo(reason: string): void {
   report();
   changed();
 }
+
+// 在这一页退出登录不重新加载页面：拿着的一样要放下，原来的人再登录回来才看得到；没有主人的不留给下一个人。
+rememberForSession(() => {
+  letGo(LEFT_BEHIND_REASON);
+  for (const key of keysUnder(PAGE_PREFIX)) drop(key);
+});
+
 function released(stored: Stored, reason = LEFT_BEHIND_REASON): Stored {
   const { message } = stored;
   return {

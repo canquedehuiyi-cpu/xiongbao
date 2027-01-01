@@ -1,8 +1,10 @@
+import { rememberForSession } from "@/lib/session-memory";
 import {
   type FirstWords,
   forgetBoxed,
   keepStart,
   startFailed,
+  stillTheirs,
 } from "./unstarted";
 
 /**
@@ -102,8 +104,15 @@ let failedStart: FailedStart | null = null;
 const failedStartListeners = new Set<() => void>();
 
 export function stashFailedStart(failed: FailedStart): void {
-  failedStart = failed;
+  // Its person has signed out meanwhile: it is on their own list, and no home page is theirs now.
+  if (failed.startId && !stillTheirs(failed.startId)) return;
   if (failed.startId) startFailed(failed.startId, failed.error);
+  handBackHome(failed);
+}
+
+/** The same for one the person took from the list of what was not sent. */
+export function handBackHome(words: FailedStart): void {
+  failedStart = words;
   for (const listener of failedStartListeners) listener();
 }
 
@@ -149,3 +158,11 @@ export function handBack(composition: string, words: FailedStart): void {
 export function handedBackTo(composition: string): FailedStart | undefined {
   return handedBack.get(composition);
 }
+
+// Signing out does not reload the page: whoever signs in next must not be given any of this.
+rememberForSession(() => {
+  pendingStarts.clear();
+  startedChannels.clear();
+  handedBack.clear();
+  failedStart = null;
+});

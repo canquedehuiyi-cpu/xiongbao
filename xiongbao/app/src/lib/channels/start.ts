@@ -24,7 +24,13 @@ import { pendingStartPath, settlePendingStart } from "./pending-start";
 import { channelKeys } from "./queries";
 import { routeMessage } from "./route";
 import { sendUnsent } from "./unsent";
-import { keepStart, startFailed, startOpened } from "./unstarted";
+import {
+  keepStart,
+  mustBeTheirs,
+  startFailed,
+  startOpened,
+  stillTheirs,
+} from "./unstarted";
 
 /**
  * Start a channel with a coworker the person chose themselves, and say so first.
@@ -167,6 +173,17 @@ export function firstMessagePreview(
   return text ? `${text}\n\n${uploading}` : uploading;
 }
 
+/** One step of a start: taken only while whoever pressed send is still the one signed in here. */
+const asTheirs =
+  <A extends unknown[], R>(
+    startId: string,
+    step: (...args: A) => Promise<R>,
+  ): ((...args: A) => Promise<R>) =>
+  async (...args) => {
+    mustBeTheirs(startId);
+    return step(...args);
+  };
+
 /**
  * Start a channel from a just-submitted first message, then navigate there.
  *
@@ -203,39 +220,43 @@ export function useStartChannel() {
   ) => {
     // 从首页来的一按发送就记下了（`beginPendingStart`），这里不会再记第二遍。
     const startId = pendingId ?? newId();
-    keepStart(startId, { text, to: [agentId], files });
+    if (stillTheirs(startId))
+      keepStart(startId, { text, to: [agentId], files });
     return startWithModel({
       pick: pick ?? null,
       files,
-      upload: uploadForFirstMessage,
-      create: async () => {
+      upload: asTheirs(startId, uploadForFirstMessage),
+      create: asTheirs(startId, async () => {
         const channel = await createChannel.mutateAsync([agentId]);
         queryClient.setQueryData(channelKeys.detail(channel.id), channel);
         return channel;
-      },
-      save: saveConversationModel,
-      discard: async (channelId) => {
+      }),
+      save: asTheirs(startId, saveConversationModel),
+      discard: asTheirs(startId, async (channelId: string) => {
         await discardFailedStart.mutateAsync(channelId);
-      },
-      open: async (channelId, attachments) => {
-        const away =
-          pendingId !== undefined &&
-          router.state.location.pathname !== pendingStartPath(pendingId);
-        stashFirstMessage(
-          channelId,
-          text,
-          attachments,
-          startOpened(startId, channelId, attachments, { away }),
-        );
-        // Remembered whether or not they are looking, so coming back to the placeholder opens it.
-        if (pendingId !== undefined) settlePendingStart(pendingId, channelId);
-        if (away) return;
-        await navigate({
-          params: { channelId },
-          replace: true,
-          to: "/channel/$channelId",
-        });
-      },
+      }),
+      open: asTheirs(
+        startId,
+        async (channelId: string, attachments: Attachment[]) => {
+          const away =
+            pendingId !== undefined &&
+            router.state.location.pathname !== pendingStartPath(pendingId);
+          stashFirstMessage(
+            channelId,
+            text,
+            attachments,
+            startOpened(startId, channelId, attachments, { away }),
+          );
+          // Remembered whether or not they are looking, so coming back to the placeholder opens it.
+          if (pendingId !== undefined) settlePendingStart(pendingId, channelId);
+          if (away) return;
+          await navigate({
+            params: { channelId },
+            replace: true,
+            to: "/channel/$channelId",
+          });
+        },
+      ),
     }).catch((error: unknown) => {
       // Behind a placeholder the box is gone, and home is given the words back; here they never left it.
       startFailed(startId, reasonOf(error), { inBox: pendingId === undefined });
@@ -254,11 +275,11 @@ export function useStartChannel() {
     return startGroupWith({
       agentIds,
       text,
-      create: async (ids) => {
+      create: asTheirs(startId, async (ids: string[]) => {
         const channel = await createGroup.mutateAsync(ids);
         queryClient.setQueryData(channelKeys.detail(channel.id), channel);
         return channel;
-      },
+      }),
       // The group's id only exists once it is made, so the send's factory is bound here, per
       // group, and run through an observer rather than a hook created ahead of time.
       /*
@@ -266,7 +287,7 @@ export function useStartChannel() {
        * is discarded. Nobody heard the answer, or the account was cut: the group stays and is opened,
        * with the message in it saying so, because discarding it could take away work already begun.
        */
-      send: async (channelId, message) => {
+      send: asTheirs(startId, async (channelId: string, message: string) => {
         const post = (id: string) =>
           new MutationObserver(
             queryClient,
@@ -280,24 +301,32 @@ export function useStartChannel() {
             { accountId, channelId },
             [kept],
             ({ id }) => post(id),
-            { box: () => kept.id, sameId: true },
+            {
+              // Refused after its person has signed out, it stays on their list: the box is gone.
+              box: () => (stillTheirs(startId) ? kept.id : undefined),
+              sameId: true,
+            },
           );
         } catch (error) {
           keepStart(startId, { text, agentId, to: agentIds });
           throw error;
         }
-      },
-      discard: async (group) => {
-        if (group.wakerGroupId)
-          await retireCrew.mutateAsync(group.wakerGroupId);
-        else await deleteChannel.mutateAsync(group.id);
-      },
-      open: (channelId) =>
+      }),
+      discard: asTheirs(
+        startId,
+        async (group: { id: string; wakerGroupId?: string }) => {
+          if (group.wakerGroupId)
+            await retireCrew.mutateAsync(group.wakerGroupId);
+          else await deleteChannel.mutateAsync(group.id);
+        },
+      ),
+      open: asTheirs(startId, (channelId: string) =>
         navigate({
           params: { channelId },
           replace: true,
           to: "/group/$channelId",
         }),
+      ),
     }).catch((error: unknown) => {
       startFailed(startId, reasonOf(error), { inBox: true });
       throw error;

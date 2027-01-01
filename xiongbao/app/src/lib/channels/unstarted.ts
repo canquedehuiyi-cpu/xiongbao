@@ -2,6 +2,7 @@ import type { Attachment } from "@copilotkit/react-core/v2";
 import { useEffect } from "react";
 import { currentPageUserId } from "@/lib/auth/session-watch";
 import { newId } from "@/lib/new-id";
+import { rememberForSession } from "@/lib/session-memory";
 import { dropFiles, keepFiles, readFiles } from "./kept-files";
 import {
   forgetUnsent,
@@ -38,12 +39,16 @@ export type FirstWords = {
 
 export const AWAY_REASON = "对话建好的时候你已经离开，这句话还没有发出去。";
 const TAKEN_AWAY_REASON = "页面离开的时候它还在输入框里，没有发送。";
+const SIGNED_OUT_REASON = "还没开始对话就退出登录了，这句话没有发出去。";
 
-/** 正在开始的，和它记在谁名下：页面开着的这一会儿里换不了人。 */
+/** 正在开始的，和它记在谁名下。 */
 const starting = new Map<
   string,
   { place: UnsentPlace; message: UnsentMessage }
 >();
+/** 每一句按下发送的时候是谁、是这一页上的第几次登录。 */
+const asked = new Map<string, { place: UnsentPlace; session: number }>();
+let session = 0;
 /** 回到这一页输入框里的那几条。 */
 const box = {
   ids: new Map<string, UnsentPlace>(),
@@ -51,6 +56,25 @@ const box = {
   files: 0,
   full: false,
 };
+
+/*
+ * 在这一页退出登录不重新加载页面，挑员工、建对话、传附件这几步却还在往下走，再走就算到下一个登录的人头上了。到此为止，
+ * 话记在原来那个人名下。
+ */
+rememberForSession(() => {
+  for (const id of [...starting.keys()]) startFailed(id, SIGNED_OUT_REASON);
+  leaveBox();
+  session += 1;
+});
+
+/** 按下发送的那个人还在不在：开始对话的每一步之前都要问。 */
+export const stillTheirs = (id: string): boolean =>
+  (asked.get(id)?.session ?? session) === session;
+
+/** 同上，不在了就不往下走。 */
+export function mustBeTheirs(id: string): void {
+  if (!stillTheirs(id)) throw new Error(SIGNED_OUT_REASON);
+}
 
 function placeFor(accountId = currentPageUserId()): UnsentPlace {
   return accountId
@@ -63,7 +87,8 @@ const fileKey = (place: UnsentPlace, id: string) => `${place.accountId}:${id}`;
 /** 按了发送。同一条说两遍只记一遍：首页一按就记，真正开始时又说一次。 */
 export function keepStart(id: string, words: FirstWords): void {
   if (starting.has(id)) return;
-  const place = placeFor();
+  const place = asked.get(id)?.place ?? placeFor();
+  if (!asked.has(id)) asked.set(id, { place, session });
   const files = words.files ?? [];
   const message = newUnsent({
     id,
@@ -92,7 +117,7 @@ export function startFailed(
     status: "unsent",
     reason,
   });
-  if (inBox) putInBox(id, start.place);
+  if (inBox && stillTheirs(id)) putInBox(id, start.place);
 }
 
 /**

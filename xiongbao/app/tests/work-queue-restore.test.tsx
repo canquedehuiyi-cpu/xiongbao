@@ -22,6 +22,7 @@ import userEvent from "@testing-library/user-event";
 import { ChannelChat } from "@/components/channels/channel-chat";
 import type { ComposerDraft } from "@/components/channels/composer/draft";
 import { ConversationView } from "@/components/channels/conversation-view";
+import { forgetPerson } from "@/lib/auth/mutations";
 import { authKeys } from "@/lib/auth/queries";
 import { checkSession, SessionWatch } from "@/lib/auth/session-watch";
 import { attachmentUrl } from "@/lib/channels/attachments";
@@ -722,3 +723,61 @@ test("手动重试失败时保留条目和最新原因；同账号重试不会�
     }),
   ).toEqual([]);
 });
+
+/** 写了一半没发：有字、有传好的附件。 */
+async function halfWritten(view: RenderResult, text: string, file: string) {
+  const user = userEvent.setup({ document: view.container.ownerDocument });
+  const form = view.container.querySelector("form") as HTMLFormElement;
+  drop(form, [new File([text], file, { type: "text/plain" })]);
+  await uploaded(view, [file]);
+  await user.type(view.getByRole("textbox", { name: "消息" }), text);
+}
+
+test.each([
+  ["在这一页退出登录", () => forgetPerson(queryClient)],
+  ["别的标签页退出了登录，这一页才发现", () => checkSession(() => {})],
+  [
+    "这一页发现已经换了人登录",
+    () => {
+      meAnswer = () =>
+        NativeResponse.json({
+          user: {
+            id: "user-b",
+            email: "b@example.test",
+            role: "user",
+            onboarding: null,
+          },
+        });
+      return checkSession(() => {});
+    },
+  ],
+])(
+  "写了一半没发，%s：字和附件留给本人，不删附件，别人登录看不到",
+  async (_how, leaves) => {
+    const view = await mountChannel();
+    await halfWritten(view, "halfdraft", "half.txt");
+    meAnswer = () => new NativeResponse("no", { status: 401 });
+    await leaves();
+    view.unmount();
+    await settleReactWork();
+    expect(deletes).toEqual([]);
+
+    const signsIn = (id: string) => {
+      queryClient.clear();
+      meAnswer = () =>
+        NativeResponse.json({
+          user: { id, email: "x@example.test", role: "user", onboarding: null },
+        });
+      return mountChannel(id);
+    };
+    const other = await signsIn("user-b");
+    expect(other.container.textContent).not.toContain("halfdraft");
+    expect(other.queryByLabelText("移除 half.txt")).toBeNull();
+    other.unmount();
+
+    const back = await signsIn("user-a");
+    expect(back.container.textContent).toContain("halfdraft");
+    expect(back.queryByLabelText("移除 half.txt")).not.toBeNull();
+    expect(deletes).toEqual([]);
+  },
+);

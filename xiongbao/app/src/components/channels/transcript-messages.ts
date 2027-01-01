@@ -1,6 +1,7 @@
 import type { Message } from "@ag-ui/core";
 import type { Attachment } from "@copilotkit/react-core/v2";
 import type { UnsentMessage } from "@/lib/channels/unsent";
+import { rememberForSession } from "@/lib/session-memory";
 
 /**
  * What a transcript shows while a brand-new channel is still joining.
@@ -56,6 +57,7 @@ export type FirstMessage = {
 };
 
 const firstMessages = new Map<string, FirstMessage>();
+rememberForSession(() => firstMessages.clear());
 
 export function stashFirstMessage(
   channelId: string,
