@@ -13,6 +13,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { cleanup, render } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { SharedUseRequests } from "../src/components/approvals/shared-use-requests";
+import { networkOf } from "./network";
 
 beforeAll(() => GlobalRegistrator.register());
 afterEach(cleanup);
@@ -107,6 +108,26 @@ describe("Shared account requests", () => {
       await view.findByText("That request has already been decided."),
     ).toBeTruthy();
   });
+
+  for (const press of ["批准", "拒绝"])
+    test(`${press} with no network says so, and is not sent once there is one`, async () => {
+      role = "admin";
+      const network = networkOf(global.fetch);
+      global.fetch = network.fetch;
+      try {
+        const view = draw();
+        const button = await view.findByRole("button", { name: press });
+        await network.goes();
+        await userEvent.click(button);
+        await view.findByText(
+          "没有连上服务器，什么都没有改。请看一下网络，再试一次。",
+        );
+        await network.isBack();
+        expect(posted).toEqual([]);
+      } finally {
+        await network.restore();
+      }
+    });
 
   test("is not drawn for someone who is not an administrator", async () => {
     role = "user";

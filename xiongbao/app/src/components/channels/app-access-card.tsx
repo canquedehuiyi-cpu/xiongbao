@@ -1,6 +1,11 @@
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import {
+  useIsMutating,
+  useMutation,
+  useQuery,
+  useQueryClient,
+} from "@tanstack/react-query";
 import type { ConnectPrompt } from "@xiongbao/shared/connect-prompt";
-import { useState } from "react";
+import { useRef, useState } from "react";
 import {
   AppAccessAction,
   appAccessScope,
@@ -10,6 +15,7 @@ import { PluginLogo } from "@/components/plugins/plugin-logo";
 import { Button } from "@/components/ui/button";
 import { agentQueryOptions } from "@/lib/agents/queries";
 import { type AppAccess, botAppQueryOptions } from "@/lib/app-access/queries";
+import { ALLOWING, atOnce } from "@/lib/at-once";
 import { useDeclaredBotId } from "@/lib/copilot/active-bot";
 import {
   actedOnCard,
@@ -68,7 +74,7 @@ export function AppAccessRequestCard({ card }: { card: Card }) {
   const cache = useQueryClient();
   const live = useQuery(accessRequestQueryOptions(card.requestId));
   const cancel = useMutation({
-    mutationFn: () => cancelAccessRequest(card.requestId),
+    ...atOnce(() => cancelAccessRequest(card.requestId)),
     onSettled: () =>
       cache.invalidateQueries({
         queryKey: accessRequestKeys.one(card.requestId),
@@ -189,15 +195,23 @@ function LiveAppAccessCard({
   const edition =
     useQuery(deploymentCapabilitiesQueryOptions()).data?.edition ?? "team";
   const conversation = useConversation();
-  /** 「暂不」：这张卡先收起按钮，随时能再打开。没有给出任何权限，也不用记到服务器上。 */
+  /** 「暂不」：这张卡先收起按钮，随时能再打开，不用记到服务器上。以前给过什么，这张卡说不准，所以不说。 */
   const [declined, setDeclined] = useState(false);
+  /** 「暂不」以后替他说过的那一句：只有确定没发出去才允许重试，避免点「重新选择」再点「暂不」或连点时重复发送。 */
+  const toldWithout = useRef(false);
+  /** 「允许」还在路上时先不让选「暂不」：等它有了结果再选。 */
+  const allowing = useIsMutating({ mutationKey: ALLOWING }) > 0;
   const scope = access ? appAccessScope(access, edition) : null;
   const decline = () => {
     setDeclined(true);
     // 说了不用，以后它在别处变成可用了，也由他按「继续」；在这张卡上再动手才重新算。
     if (place) leaveToThem(place.toolCallId);
     // 这张卡还是对话里最新的一件事时，替他说一句，员工就换个办法接着做，不停在这里。
-    if (place?.latest) conversation?.ask(goWithoutMessage(name));
+    if (!place?.latest || toldWithout.current || !conversation) return;
+    toldWithout.current = true;
+    conversation.ask(goWithoutMessage(name), (how) => {
+      if (how === "unsent") toldWithout.current = false;
+    });
   };
   const { carried, unsure, offer, byItself, busy } = useCarryOn({
     place,
@@ -252,13 +266,18 @@ function LiveAppAccessCard({
         </div>
       </div>
       {access && access.state !== "ready" && declined ? (
-        <div className="flex flex-wrap items-center justify-end gap-2">
-          <p className="text-muted-foreground text-sm" role="status">
-            先不用 {name}，没有给出任何权限。
-          </p>
-          <Button onClick={() => setDeclined(false)} size="sm" variant="ghost">
+        // 「重新选择」在最左边：点开以后「允许」在最右边，连点两下不会点到它。
+        <div className="flex flex-wrap items-center gap-2">
+          <Button
+            onClick={() => setDeclined(false)}
+            size="sm"
+            variant="outline"
+          >
             重新选择
           </Button>
+          <p className="text-muted-foreground text-sm" role="status">
+            先不用 {name}。
+          </p>
         </div>
       ) : access && access.state !== "ready" ? (
         <div className="flex flex-wrap items-center justify-end gap-2">
@@ -266,6 +285,7 @@ function LiveAppAccessCard({
           {scope ? (
             <Button
               aria-label={`暂不使用 ${name}`}
+              disabled={allowing}
               onClick={decline}
               size="sm"
               variant="ghost"
@@ -278,7 +298,9 @@ function LiveAppAccessCard({
             access={access}
             account={prompt.account}
             agentId={agentId}
-            onAct={() => place && actedOnCard(place.toolCallId)}
+            onAct={() => {
+              if (place) actedOnCard(place.toolCallId);
+            }}
           />
         </div>
       ) : offer ? (

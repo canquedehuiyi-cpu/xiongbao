@@ -34,6 +34,8 @@ export const CALLED_OFF = {
   stopped: "你就按了停止",
   declined: "你就选了先不连接电脑",
   moved: "你就改用了另一台电脑",
+  /** They went on with a computer, and since when it has been the one in use is not known, or only since. */
+  unsure: "批准时用的不一定是现在这台电脑",
   ended: "这件活就取消或换人接手了",
   run: "这次流程就被中止了",
   goal: "这个长期目标就暂停或结束了",
@@ -72,7 +74,7 @@ export type Work = {
    * then, and what had arranged it switched off before then, are not about what they came back for.
    */
   cameBackAt?: Moment | undefined;
-  /** The computer it would run on. */
+  /** The computer it would run on, where that is known. */
   deviceId?: string | undefined;
 };
 
@@ -101,12 +103,22 @@ type Handle = Pick<Database, "execute">;
  * the work queue: nobody claims it.
  */
 const TAKEN_BACK = "work.taken-back";
-/** What an entry counts for: an employee, a conversation, a turn, what a computer is for in one, or what arranges work. */
+/**
+ * What an entry counts for: an employee, a conversation, a turn, or what arranges work; and, from a
+ * conversation's card, what was last said of a computer there (`computer`), and when they last said 「暂不」 or
+ * left the one it had used for another (`left`), which going on with the same one again does not hide: once
+ * for the conversation, and once for each computer that was not the one they went on with (`/<deviceId>`).
+ * `removed`: a computer, which may be paired again ({@link removedSince}).
+ * `handed`: a computer that was another account's in between ({@link handedOnSince}).
+ */
 type Scope =
   | `bot:${string}`
   | `thread:${string}`
   | `turn:${string}`
   | `computer:${string}`
+  | `left:${string}`
+  | `removed:${string}`
+  | `handed:${string}`
   | `goal:${string}`
   | `routine:${string}`
   | `automation:${string}`
@@ -160,6 +172,52 @@ export async function writeTakenBack(
         payload = case when ${workItems.finishedAt} < excluded.finished_at then excluded.payload
           else ${workItems.payload} - 'again' end,
         updated_at = now()`);
+}
+
+/** Whether they removed this computer since then. Paired again since or not, it is not what they had approved. */
+export async function removedSince(
+  handle: Handle,
+  tenantId: string,
+  deviceId: string,
+  since: Moment,
+): Promise<boolean> {
+  const [mark] = await handle.execute(sql`
+    select 1 from ${workItems}
+    where tenant_id = ${tenantId} and kind = ${TAKEN_BACK}
+      and key = ${keyOf(tenantId, `removed:${deviceId}`)} and finished_at >= ${moment(since)}`);
+  return mark !== undefined;
+}
+
+/**
+ * Whether this computer was connected to another account since then, and came back. Where the approval does
+ * not say which computer it was for: whether any of theirs was, as it may have been that one.
+ */
+export async function handedOnSince(
+  handle: Handle,
+  tenantId: string,
+  deviceId: string | undefined,
+  since: Moment,
+): Promise<boolean> {
+  const handed = keyOf(tenantId, `handed:${deviceId ?? ""}`);
+  const [mark] = await handle.execute(sql`
+    select 1 from ${workItems}
+    where tenant_id = ${tenantId} and kind = ${TAKEN_BACK}
+      and ${deviceId ? sql`key = ${handed}` : sql`starts_with(key, ${handed}::text)`}
+      and finished_at >= ${moment(since)}
+    limit 1`);
+  return mark !== undefined;
+}
+
+/** The computers they ever removed: one may be paired again, and what was approved for it is still there. */
+export async function removedComputers(
+  handle: Handle,
+  tenantId: string,
+): Promise<string[]> {
+  const removed = keyOf(tenantId, "removed:");
+  const marks = await handle.execute<{ id: string }>(sql`
+    select substr(key, length(${removed}::text) + 1) as id from ${workItems}
+    where tenant_id = ${tenantId} and kind = ${TAKEN_BACK} and starts_with(key, ${removed}::text)`);
+  return marks.map(({ id }) => id);
 }
 
 /**
@@ -260,7 +318,7 @@ function arrangement(
   if (kind === "heartbeat")
     return {
       tables: sql`beat as (select agent_id from ${heartbeatRuns} where id = ${named}::uuid)`,
-      key: sql`${keyOf(tenantId, "heartbeat:")}::text || (select agent_id from beat)`,
+      key: sql`(select ${keyOf(tenantId, "heartbeat:")}::text || agent_id from beat)`,
       on: sql`exists (select 1 from ${agents} where id = (select agent_id from beat)
         and configuration->${HEARTBEAT_KEY}::text->>'enabled' = 'true')`,
     };
@@ -285,7 +343,7 @@ function arrangement(
               on inner_run.tenant_id = ${tenantId} and inner_run.parent_run_id = tree.id), `
         : sql``
     }firing as (${firing})`,
-    key: sql`${keyOf(tenantId, "automation:")}::text || (select automation_id::text from firing)`,
+    key: sql`(select ${keyOf(tenantId, "automation:")}::text || automation_id from firing)`,
     began: sql`(select created_at from firing)`,
     on: sql`exists (select 1 from ${automations}
       where id = (select automation_id from firing) and enabled and deleted_at is null)`,
@@ -335,8 +393,15 @@ export async function calledOff(
   const scopes: Scope[] = [`bot:${agentId}`, `thread:${threadId}`];
   for (const id of [runId, turn]) if (id) scopes.push(`turn:${id}`);
   // What they said on the computer's card a card asks about itself (`goesOn` in `devices/store.ts`).
+  // Going on with the one an approval was given for takes nothing of it back. Not every approval says which.
   if (about !== "speaking" && !work.noComputer)
-    scopes.push(`computer:${threadId}`);
+    scopes.push(
+      about !== "approved"
+        ? `computer:${threadId}`
+        : deviceId
+          ? `left:${threadId}/${deviceId}`
+          : `left:${threadId}`,
+    );
   const keys = scopes.map((scope) => sql`${keyOf(tenantId, scope)}`);
   const arranged =
     by && (about === "waiting" || about === "approved")
@@ -359,16 +424,18 @@ export async function calledOff(
   const sinceBack = cameBackAt
     ? sql` and mark.finished_at >= ${moment(cameBackAt)}`
     : sql``;
-  // Going on with another computer takes back what was for the others: asked once it is known which this is.
+  // Going on with another computer takes back what was for the others, and approvals not pinned to one.
   const elsewhere = sql`mark.payload->>'deviceId' is null
-    or mark.payload->>'deviceId' <> ${deviceId ?? null}::text`;
+    or mark.payload->>'deviceId' is distinct from ${deviceId ?? null}::text`;
   // Asked for as the turn after the stopped one began, which may have been while the stop was on its way.
   const next = sql`exists (select 1 from ${threadRuns} mine join ${threadRuns} stopped using (thread_id)
     where mine.id = ${runId ?? ""} and stopped.id = mark.payload->>'runId' and mine.created_at > stopped.created_at
       and date_trunc('milliseconds', mine.created_at) <= ${moment(marksSince)})`;
   const mark = sql`(${arranged?.tables ? sql`with recursive ${arranged.tables}` : sql``}
     select mark.payload->>'why' from ${workItems} mark
-    where mark.tenant_id = ${tenantId} and mark.kind = ${TAKEN_BACK} and (
+    where mark.tenant_id = ${tenantId} and mark.kind = ${TAKEN_BACK}
+      -- Everybody's are in this table: by their keys, each a value or a whole query, or the index goes unused.
+      and mark.key in (${sql.join(arranged ? [...keys, arranged.key] : keys, sql`, `)}) and (
       (mark.key in (${sql.join(keys, sql`, `)}) and mark.finished_at >= ${moment(marksSince)} and (${elsewhere})
         and not ${next} ${pauseOver})
       ${
