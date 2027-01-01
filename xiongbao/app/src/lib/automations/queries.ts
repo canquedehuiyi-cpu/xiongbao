@@ -64,6 +64,7 @@ export type AutomationFiringStatus =
   | "failed"
   | "skipped"
   | "waiting"
+  | "aborted"
   | "circuit_breaker"
   | "circuit_breaker_resumed";
 
@@ -128,6 +129,7 @@ export const FIRING_STATUS_LABEL: Record<AutomationFiringStatus, string> = {
   failed: "失败",
   skipped: "跳过",
   waiting: "等待中",
+  aborted: "已中止",
   queued: "排队中",
   running: "运行中",
   circuit_breaker: "熔断停用",

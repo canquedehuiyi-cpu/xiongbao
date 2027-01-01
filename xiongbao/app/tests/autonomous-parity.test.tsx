@@ -22,6 +22,7 @@ import { type AgentProfile, agentKeys } from "@/lib/agents/queries";
 import {
   type Automation,
   type AutomationFiring,
+  type AutomationFiringStatus,
   type AutomationTrigger,
   automationKeys,
 } from "@/lib/automations/queries";
@@ -899,6 +900,61 @@ test("an automation's row says when it last ran and how; one that never ran says
   expect(view.container.textContent).not.toContain("暂未开放查询");
 });
 
+test("a WakerFlow's run reads as what it is: still going, stopped for its person, or stopped by them", async () => {
+  const AT = at(-2 * HOUR);
+  const flow = (id: string, name: string, status: AutomationFiringStatus) =>
+    automation({
+      id,
+      name,
+      target: {
+        kind: "wakerflow",
+        flowId: "11111111-1111-4111-8111-111111111111",
+      },
+      lastRun: { at: AT, status },
+    });
+  const reason = "这次 WakerFlow 被中止了，后面的步骤没有做。";
+  serve((path) =>
+    path.startsWith("/api/automations/auto-3/firings")
+      ? Response.json({
+          firings: [
+            {
+              id: "firing-9",
+              triggerKind: "schedule",
+              status: "aborted",
+              error: reason,
+              at: AT,
+              finishedAt: AT,
+            },
+          ],
+        })
+      : readFixtures(path),
+  );
+  const { view, user } = draw({
+    automations: [
+      flow("auto-1", "Going", "running"),
+      flow("auto-2", "Asking", "waiting"),
+      flow("auto-3", "Stopped", "aborted"),
+    ],
+  });
+  await view.findByText("Going");
+  const row = (name: string) =>
+    view.getByRole("listitem", { name }) as HTMLElement;
+  const said = (name: string) =>
+    within(row(name)).getByText(/^最近/).textContent;
+  expect(said("Going")).toBe("最近 2小时前（运行中）");
+  expect(said("Asking")).toBe("最近 2小时前（等待中）");
+  expect(said("Stopped")).toBe("最近 2小时前（已中止）");
+  for (const name of ["Going", "Asking", "Stopped"])
+    expect(within(row(name)).queryByText("需要关注")).toBeNull();
+
+  await user.click(
+    within(row("Stopped")).getByRole("button", { name: /^详情/ }),
+  );
+  const why = await within(row("Stopped")).findByText(`原因：${reason}`);
+  // Nothing went wrong: it does not read as an alarm.
+  expect(why.classList.contains("text-signal-ink")).toBe(false);
+});
+
 test("an automation's newest firing decides 运行中 and 需要关注, in the firing's own words", () => {
   const ranAt = at(-HOUR);
   const entriesFor = (lastRun: Automation["lastRun"]) =>
@@ -928,6 +984,13 @@ test("an automation's newest firing decides 运行中 and 需要关注, in the f
   expect(entriesFor({ at: ranAt, status: "circuit_breaker" })).toMatchObject({
     failed: true,
   });
+  // A WakerFlow that stopped for its person, or that they stopped: neither under way nor gone wrong.
+  for (const status of ["waiting", "aborted"] as const)
+    expect(entriesFor({ at: ranAt, status })).toMatchObject({
+      running: false,
+      failed: false,
+      lastStatus: status,
+    });
   // From a server that does not carry it, or one that never fired: nothing invented.
   expect(entriesFor(undefined)).toMatchObject({
     running: false,

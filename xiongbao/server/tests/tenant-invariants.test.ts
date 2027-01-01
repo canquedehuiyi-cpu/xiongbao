@@ -183,8 +183,10 @@ const SRC_DOORS: Record<string, Record<string, number>> = {
   // The signed-out automation hook's trigger lookup by id (see the header); the rest is the owner's.
   "src/automations/ingress-routes.ts": { 'runAsTenant("platform"': 1 },
   // The scheduler's background statements across every tenant: `dueTriggers` (which triggers are
-  // due) and `reapAbandonedFirings` (firings a dead server left running are marked failed).
-  "src/automations/store.ts": { 'runAsTenant("platform"': 2 },
+  // due), `flowFirings` (which open firings' WakerFlow runs have ended or stopped for their person; each
+  // is then written in its own tenant's frame) and `reapAbandonedFirings` (firings a dead server left
+  // running are marked failed).
+  "src/automations/store.ts": { 'runAsTenant("platform"': 3 },
   "src/auth/admin-scope.ts": { "asPlatform(": 3, "withCapability(": 1 },
   "src/auth/dev-actor.ts": { 'runAsTenant("platform"': 2 },
   "src/auth/guards.ts": { 'runAsTenant("platform"': 2 },
