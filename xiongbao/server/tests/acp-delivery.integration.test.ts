@@ -1961,6 +1961,41 @@ describe("在群里请他做事的同事断开了熊宝", () => {
     expect(await queued()).toEqual(["cancelled"]);
   }, 30_000);
 
+  test("招聘人催的一轮做完了没交，同事刚在群里改了要求、还没排上就断开：卡停住，不照旧要求自己开工", async () => {
+    const h = await inGroup();
+    await h.says("把工资表发给财务");
+    await h.sweep();
+    const [card] = await h.cards();
+    if (!card?.threadRef) throw new Error("no card");
+    const threadId = card.threadRef;
+    const round = async (from: number, says: string) => {
+      const { turnId } = await h.open(threadId, from);
+      await h.said(threadId, turnId, says);
+      await h.end(threadId, turnId);
+      await until(
+        async () => (await h.cards())[0]?.activeRunRef === null,
+        "the round to be over",
+      );
+    };
+    await round(0, "已接下，预计 10 分钟。");
+    const from = h.down.length;
+    await h.nudgeRuns.nudgeNow(h.tenantId, card.id, {
+      actor: `user:${h.tenantId}`,
+      now: new Date(),
+      timeZone: "Asia/Shanghai",
+    });
+    await round(from, "还在核对，晚点发。");
+    await h.says("收件人改成财务二部，不要发给财务");
+    await h.colleague.cut();
+    await endAskedElsewhere(database, h.colleague.id, { keepOwn: true });
+    await h.sweep();
+    expect((await h.cards()).map(({ lastError }) => lastError)).toEqual([
+      expect.stringContaining("先停在这里，不催员工接着做"),
+    ]);
+    await h.check(NEXT_YEAR());
+    expect(h.nudges).toEqual([]);
+  }, 30_000);
+
   test("招聘人自己在飞书上催的一轮还排着，同事的下一句没排上：招聘人的那一轮留着，卡上什么都不写", async () => {
     const h = await inGroup();
     h.state.reachable = false;
@@ -2056,11 +2091,11 @@ describe("在群里请他做事的同事断开了熊宝", () => {
   }, 30_000);
 
   /** 招聘人催他交代的头一件。 */
-  const urges = (h: Awaited<ReturnType<typeof asked>>) =>
+  const urges = (h: Awaited<ReturnType<typeof asked>>, now = new Date()) =>
     h.hirer(() =>
       h.nudgeRuns.nudgeNow(h.tenantId, h.cardId, {
         actor: `user:${h.tenantId}`,
-        now: new Date(),
+        now,
         timeZone: "Asia/Shanghai",
       }),
     );
@@ -2116,6 +2151,49 @@ describe("在群里请他做事的同事断开了熊宝", () => {
       const nudged = h.nudges.length;
       await h.check(new Date(Date.now() + 10 * 60_000));
       expect(h.nudges).toHaveLength(nudged);
+    },
+    30_000,
+  );
+
+  test.each(["做完了没交", "正做着", "还排着"])(
+    "招聘人催的一轮%s，同事又改了要求、排在后面，这时断开：改的那一句作废，以后不照旧要求自己开工；招聘人再催才接着做",
+    async (stage) => {
+      const h = await asked();
+      h.turnOn();
+      await nextRound(h, 0, "已接下，预计 10 分钟。");
+      let from = h.down.length;
+      if (stage === "还排着") h.state.reachable = false;
+      await urges(h);
+      const going = stage === "正做着" && (await h.open(h.threadId, from));
+      if (stage === "做完了没交") {
+        await nextRound(h, from, "还在改，晚点交。");
+        h.state.reachable = false;
+      }
+      await h.ask(`acpdl-run-${randomUUID().slice(0, 8)}`);
+      await h.cut();
+      if (going) await ends(h, going.turnId, "还在改，晚点交。");
+      if (stage === "还排着") {
+        expect(await h.waiting()).toEqual(["queued"]);
+        from = h.down.length;
+        h.turnOn();
+        await nextRound(h, from, "还在改，晚点交。");
+      }
+      expect(await h.waiting()).toEqual([]);
+      expect((await h.card()).lastError).toContain(
+        "先停在这里，不催员工接着做",
+      );
+      expect(await stopsHere(h)).toBe(true);
+      h.state.reachable = true;
+      await h.check(NEXT_YEAR());
+      expect(h.nudges).toEqual([]);
+
+      from = h.down.length;
+      // 一分钟里催过的不再催。
+      const again = await urges(h, new Date(Date.now() + 5 * 60_000));
+      expect(again.ok).toBe(true);
+      await nextRound(h, from, "还在改，晚点交。");
+      expect((await h.card()).lastError).toBeNull();
+      expect(await stopsHere(h)).toBe(false);
     },
     30_000,
   );
@@ -2232,6 +2310,36 @@ describe("在群里请他做事的同事断开了熊宝", () => {
     expect(h.nudges).toEqual([]);
     expect(await h.waiting()).toEqual([]);
   }, 30_000);
+
+  test.each(["grant", "deny"] as const)(
+    "停住以后招聘人处理了员工早先申请的延期（%s）：不算叫员工接着做，照样停着",
+    async (decision) => {
+      const h = await asked();
+      h.turnOn();
+      await nextRound(
+        h,
+        0,
+        "已接下，预计 10 分钟。\n这件活要延到 18:00，数据还没齐。",
+      );
+      await h.cut();
+      const decided = await h.hirer(() =>
+        delivery.decideExtension(h.tenantId, h.cardId, {
+          decision,
+          actor: `user:${h.tenantId}`,
+          now: NOW,
+          timeZone: "Asia/Shanghai",
+        }),
+      );
+      expect(decided.ok).toBe(true);
+      expect((await h.card()).lastError).toContain(
+        "先停在这里，不催员工接着做",
+      );
+      expect(await stopsHere(h)).toBe(true);
+      await h.check(NEXT_YEAR());
+      expect(h.nudges).toEqual([]);
+    },
+    30_000,
+  );
 
   test("恢复以后他重新交代、还排着：卡上不再叫招聘人去催；没开始又断开，那一句写回去", async () => {
     const h = await asked();

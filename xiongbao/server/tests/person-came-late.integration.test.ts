@@ -1559,34 +1559,52 @@ describe("请他来以前已经动过手，他来了以后一动手模型就限�
     30_000,
   );
 
-  test("邮件发了还没说完就被他下一句顶掉，那一轮不在对话里；接着停下来请他来，后来一直限流：叫他先看看，不说还没开始", async () => {
-    const s = await start(
-      "自动任务",
-      [
-        "说发好了",
-        "发邮件",
-        "说发好了",
-        "请他来",
-        ...breaks(MAX_RESUME_ATTEMPTS),
-      ],
-      false,
-      undefined,
-      {},
-    );
-    const over = Promise.withResolvers<void>();
-    s.script.onMail = () => {
-      s.script.pause = over.promise;
-    };
-    const first = s.says("给客户发报价").catch(() => undefined);
-    await until(() => s.script.played === 3, "邮件发了，正在说");
-    s.script.pause = undefined;
-    await s.says("快一点");
-    over.resolve();
-    await first;
-    await comes(s);
-    expect(s.did.发邮件).toBe(1);
-    expect(s.told.at(-1)).toBe(actedMeanwhile(limited, false));
-  }, 30_000);
+  // 内存里只留最近一百轮：再往后，每一轮都把更早的话整段再带一遍。
+  test.each([
+    ["以前只有一轮", 1, false],
+    ["以前有一百多轮", 105, false],
+    ["以前有一百多轮，他来了刚接下活就限流，那张卡也照实说", 105, true],
+  ])(
+    "邮件发了还没说完就被他下一句顶掉，那一轮不在对话里；接着停下来请他来，后来一直限流：叫他先看看，不说还没开始（%s）",
+    async (_, rounds, taken) => {
+      const s = await start(
+        "自动任务",
+        [
+          ...Array.from({ length: rounds }, () => "说发好了" as const),
+          "发邮件",
+          "说发好了",
+          "请他来",
+          ...(taken
+            ? (["接下活", "模型断了"] as const)
+            : breaks(MAX_RESUME_ATTEMPTS)),
+        ],
+        false,
+        undefined,
+        {},
+      );
+      for (let round = 1; round < rounds; round += 1)
+        await s.says(`看看第 ${round} 天的天气`);
+      const over = Promise.withResolvers<void>();
+      s.script.onMail = () => {
+        s.script.pause = over.promise;
+      };
+      const first = s.says("给客户发报价").catch(() => undefined);
+      await until(() => s.script.played === rounds + 2, "邮件发了，正在说");
+      s.script.pause = undefined;
+      await s.says("快一点");
+      over.resolve();
+      await first;
+      if (taken) {
+        await s.carriesOn(s.answers("completed"));
+        await Bun.sleep(100);
+        const [card] = await s.takenOn();
+        expect(card?.写着).toContain("请先看看做到哪了");
+      } else await comes(s);
+      expect(s.did.发邮件).toBe(1);
+      expect(s.told.at(-1)).toBe(actedMeanwhile(limited, false));
+    },
+    60_000,
+  );
 
   test("在别处运行的员工，编号每一轮都从头编起：头一轮自己发了邮件，他又说一句，这一轮请他来，后来一直限流：叫他先看看，不说还没开始", async () => {
     const s = await start(

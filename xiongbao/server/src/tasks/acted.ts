@@ -358,10 +358,18 @@ function beganAt(
   let first = runs.findIndex(({ brought }) =>
     brought.some((id) => work.has(id)),
   );
+  // 内存里只留最近一百轮：再早的话，往后每一轮都整段再带一遍。以前哪一轮带过的，不算这一轮说的；前面没有记全的，看最后一句。
+  const before = new Set<string>();
+  const last = runs.slice(0, Math.max(first, 0)).map(({ brought, said }) => {
+    const own = said.findLast((id) => !before.has(id));
+    for (const id of brought) before.add(id);
+    return own;
+  });
   for (let at = first - 1; at >= 0; at -= 1) {
-    const { said } = runs[at] as Round;
-    if (said.some((id) => known.has(id))) break;
-    if (said.length > 0) first = at;
+    const said = last[at];
+    if (said === undefined) continue;
+    if (known.has(said)) break;
+    first = at;
   }
   return runs[first]?.at;
 }
@@ -372,8 +380,9 @@ async function callsIn(
   threadId: string,
   which: SQL | undefined,
 ): Promise<{ runs: Round[]; calls: Reported[] }> {
-  // 有的一行把事件存成了一整段字。
-  const event = sql`(CASE WHEN jsonb_typeof(${threadRunEvents.event}) = 'string' THEN (${threadRunEvents.event} #>> '{}')::jsonb ELSE ${threadRunEvents.event} END)`;
+  // 有的一行把事件存成了一整段字。每一行只拆一次（`OFFSET 0` 不让它并回外面）：对话长了，开跑的那一行有好几兆，一样一样各拆一遍要十几秒。
+  const parsed = sql`LATERAL (SELECT CASE WHEN jsonb_typeof(${threadRunEvents.event}) = 'string' THEN (${threadRunEvents.event} #>> '{}')::jsonb ELSE ${threadRunEvents.event} END AS event OFFSET 0) parsed`;
+  const event = sql`parsed.event`;
   const field = (name: string) => sql<string | null>`${event}->>${name}`;
   const ids = (of: SQL) =>
     sql<
@@ -394,6 +403,7 @@ async function callsIn(
     })
     .from(threadRunEvents)
     .innerJoin(threadRuns, eq(threadRuns.id, threadRunEvents.runId))
+    .innerJoin(parsed, sql`true`)
     .where(
       and(
         which,
