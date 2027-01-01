@@ -323,7 +323,7 @@ function arrangement(
   if (kind === "heartbeat")
     return {
       tables: sql`beat as (select agent_id from ${heartbeatRuns} where id = ${named}::uuid)`,
-      key: sql`${keyOf(tenantId, "heartbeat:")}::text || (select agent_id from beat)`,
+      key: sql`(select ${keyOf(tenantId, "heartbeat:")}::text || agent_id from beat)`,
       on: sql`exists (select 1 from ${agents} where id = (select agent_id from beat)
         and configuration->${HEARTBEAT_KEY}::text->>'enabled' = 'true')`,
     };
@@ -348,7 +348,7 @@ function arrangement(
               on inner_run.tenant_id = ${tenantId} and inner_run.parent_run_id = tree.id), `
         : sql``
     }firing as (${firing})`,
-    key: sql`${keyOf(tenantId, "automation:")}::text || (select automation_id::text from firing)`,
+    key: sql`(select ${keyOf(tenantId, "automation:")}::text || automation_id from firing)`,
     began: sql`(select created_at from firing)`,
     on: sql`exists (select 1 from ${automations}
       where id = (select automation_id from firing) and enabled and deleted_at is null)`,
@@ -453,7 +453,9 @@ export async function calledOff(
       and date_trunc('milliseconds', mine.created_at) <= ${moment(marksSince)})`;
   const mark = sql`(${arranged?.tables ? sql`with recursive ${arranged.tables}` : sql``}
     select mark.payload->>'why' from ${workItems} mark
-    where mark.tenant_id = ${tenantId} and mark.kind = ${TAKEN_BACK} and (
+    where mark.tenant_id = ${tenantId} and mark.kind = ${TAKEN_BACK}
+      -- Everybody's are in this table: by their keys, each a value or a whole query, or the index goes unused.
+      and mark.key in (${sql.join(arranged ? [...keys, arranged.key] : keys, sql`, `)}) and (
       (mark.key in (${sql.join(keys, sql`, `)}) and mark.finished_at >= ${moment(marksSince)} and (${elsewhere})
         and not ${next} ${pauseOver})
       ${

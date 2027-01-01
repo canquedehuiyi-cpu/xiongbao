@@ -384,7 +384,11 @@ test("an older card, and one in a group, never speak for the person", async () =
  * 接着做，只能是因为他选的那台连上了：选了别的、或者点了「暂不」以后，旧电脑上线不替他接着做。
  */
 
-const old = { ...laptop, pairedAt: "2026-12-01T00:00:00.000Z" };
+/** Of this year: the card leaves the year out then. */
+const old = {
+  ...laptop,
+  pairedAt: `${new Date().getFullYear()}-12-01T00:00:00.000Z`,
+};
 const fresh = {
   id: "d2",
   deviceId: "desktop-2",
