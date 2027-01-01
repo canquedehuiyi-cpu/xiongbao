@@ -304,7 +304,7 @@ export async function readHandoff(
   if (current.status === "waiting" || current.status === "taken")
     return { open: true };
   if (current.status === "completed") {
-    const snapshot = await gateway.snapshot(seat, signal);
+    const snapshot = await gateway.snapshot(seat, signal, request.id);
     return {
       open: false,
       result: {

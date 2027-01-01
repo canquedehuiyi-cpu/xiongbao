@@ -1035,6 +1035,7 @@ await startupLifecycle.run(async (startup) => {
     onRemoved: async (target) => {
       const gone = deviceChannel.letGo(target);
       tellGivenUp([target]);
+      deviceTakeovers.removed(target);
       await gone;
     },
     onGivenUp: (computers) => tellGivenUp(computers),
