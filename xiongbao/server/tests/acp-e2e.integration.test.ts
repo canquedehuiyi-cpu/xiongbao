@@ -22,6 +22,7 @@ import type {
 import { TURN_LIMIT_EVENT } from "../../shared/turn-notices";
 import {
   createDroppedTurnNotices,
+  TURN_OF_REMOVED_COMPUTER,
   takeBackAcpTurns,
 } from "../src/agents/acp/account-cut";
 import {
@@ -35,7 +36,11 @@ import {
 } from "../src/agents/acp/agent";
 import { createAcpContextLoader } from "../src/agents/acp/context";
 import { createAcpDelivery } from "../src/agents/acp/delivery";
-import { createLeftWork, LEFT_WORK } from "../src/agents/acp/left-work";
+import {
+  createLeftWork,
+  endOnCard,
+  LEFT_WORK,
+} from "../src/agents/acp/left-work";
 import {
   type AcpPermissionBridge,
   createAcpApprovalHirer,
@@ -447,16 +452,23 @@ async function deployment(
   let startAcpTurn: AcpTurnStarter | undefined;
   let bridgeLate: AcpPermissionBridge | undefined;
   const post = createThreadResultPoster({ database, runner });
+  const postLine: Parameters<typeof createLeftWork>[0]["say"] = async ({
+    tenantId,
+    agentId,
+    threadId,
+    id,
+    text,
+  }) =>
+    (await post({
+      tenantId,
+      origin: { botId: agentId, actorId: tenantId, threadId },
+      runId: id,
+      text,
+    })) !== "busy";
   const leftWork = createLeftWork({
     database,
     delivery: createDelivery(database),
-    say: async ({ tenantId, agentId, threadId, id, text }) =>
-      (await post({
-        tenantId,
-        origin: { botId: agentId, actorId: tenantId, threadId },
-        runId: id,
-        text,
-      })) !== "busy",
+    say: postLine,
     sayAgainMs: 50,
   });
   // As index.ts wires it.
@@ -868,7 +880,14 @@ async function deployment(
         await createDroppedTurnNotices({
           database,
           closeCard,
-          tell: async () => true,
+          tell: ({ turnId, ...turn }) =>
+            postLine({ ...turn, id: `acp-dropped-${turnId}` }),
+          endOnCard: (turn, error) =>
+            endOnCard(
+              { database, delivery: createDelivery(database) },
+              turn,
+              error,
+            ),
         })(where.tenantId);
         await gone;
       },
@@ -2720,11 +2739,11 @@ describe("an external employee, end to end", () => {
     const job = await d.dispatch(agentId, threadId, "修一下登录页");
     await job.ran;
     await d.remove();
-    await stored({ d, threadId }, LEFT_WORK.unstarted);
+    await stored({ d, threadId }, TURN_OF_REMOVED_COMPUTER);
     expect((await d.turnRows(agentId))[0]?.status).toBe("cancelled");
     expect(await cardOf(hirer, job.runId)).toMatchObject({
       tracked: true,
-      lastError: LEFT_WORK.unstarted,
+      lastError: TURN_OF_REMOVED_COMPUTER,
     });
   }, 60_000);
 

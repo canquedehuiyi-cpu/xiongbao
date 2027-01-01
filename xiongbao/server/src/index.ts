@@ -49,7 +49,7 @@ import {
   externalHirerOf,
   isExternalEmployee,
 } from "./agents/acp/external";
-import { createLeftWork } from "./agents/acp/left-work";
+import { createLeftWork, endOnCard } from "./agents/acp/left-work";
 import {
   type AcpPermissionBridge,
   type AcpPermissionBridgeDeps,
@@ -4156,6 +4156,8 @@ await startupLifecycle.run(async (startup) => {
         id: `acp-dropped-${turnId}`,
         text,
       }),
+    endOnCard: (turn, error) =>
+      endOnCard({ database, delivery: deliveryLoop }, turn, error),
   });
   closeLeftWork = createLeftWork({
     database,

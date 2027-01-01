@@ -97,6 +97,11 @@ const TELL_AGAIN_TIMES = 30;
 export function createDroppedTurnNotices(deps: {
   database: Database;
   closeCard: (tenantId: string, runRef: string) => Promise<void>;
+  /** 电脑移除而作废的，在跟的卡上也写明（`left-work.ts` 的 `endOnCard`）：`closeCard` 不动在跟的卡。 */
+  endOnCard?: (
+    turn: DroppedTurn & { runRef: string },
+    error: string,
+  ) => Promise<void>;
   /** 答说没说成。 */
   tell: (turn: DroppedTurn) => Promise<boolean>;
   tellAgainMs?: number;
@@ -148,6 +153,8 @@ export function createDroppedTurnNotices(deps: {
           : voided === "acted"
             ? VOIDED_QUEUED_ACTED
             : VOIDED_QUEUED;
+        if (runRef && computerRemoved)
+          await deps.endOnCard?.({ ...row, text, runRef }, text);
         if (await deps.tell({ ...row, text })) continue;
       } catch (error) {
         console.error(
