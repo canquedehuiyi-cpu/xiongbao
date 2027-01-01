@@ -888,6 +888,7 @@ async function deployment(
               { database, delivery: createDelivery(database) },
               turn,
               error,
+              { begun: false },
             ),
         })(where.tenantId);
         await gone;
@@ -2875,7 +2876,7 @@ describe("an external employee, end to end", () => {
     });
     await until(() => more.state.done, "it to wait");
     await d.remove();
-    await job.said(LEFT_WORK.unstarted);
+    await job.said(TURN_OF_REMOVED_COMPUTER);
     await Bun.sleep(200);
     expect(await cardOf(hirer, runId)).toMatchObject({
       status: "awaiting_review",

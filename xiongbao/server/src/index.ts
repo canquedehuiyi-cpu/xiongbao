@@ -4157,7 +4157,9 @@ await startupLifecycle.run(async (startup) => {
         text,
       }),
     endOnCard: (turn, error) =>
-      endOnCard({ database, delivery: deliveryLoop }, turn, error),
+      endOnCard({ database, delivery: deliveryLoop }, turn, error, {
+        begun: false,
+      }),
   });
   closeLeftWork = createLeftWork({
     database,
