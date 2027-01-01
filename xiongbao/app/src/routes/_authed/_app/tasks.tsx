@@ -1189,7 +1189,9 @@ function TaskCard({
             </span>
           ) : null}
           <span>{relative(task.updatedAt)}</span>
-          {cardLinkOf(task) === "gone" ? (
+          {/* What a WakerFlow automation does is in no conversation, so none is gone; its breaker card
+              leads to 自主工作 below. */}
+          {cardLinkOf(task) === "gone" && !(breaker && !task.channelRef) ? (
             <span className="text-faint">对话已不在</span>
           ) : null}
         </div>

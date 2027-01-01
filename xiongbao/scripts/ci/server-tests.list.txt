@@ -207,6 +207,7 @@ tests/auth-audit-tenant.integration.test.ts
 tests/auth-mobile-scheme.integration.test.ts
 tests/auto-delivery-files.integration.test.ts
 tests/automation-channel.integration.test.ts
+tests/automation-flow-result.integration.test.ts
 tests/automation-ingress.integration.test.ts
 tests/automation-ingress.test.ts
 tests/automation-routes.test.ts

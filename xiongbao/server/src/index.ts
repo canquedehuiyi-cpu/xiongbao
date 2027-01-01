@@ -6221,6 +6221,18 @@ await startupLifecycle.run(async (startup) => {
   startup.acquireSync(
     () =>
       repeatAfterEach(async () => {
+        // First, so an automation whose WakerFlow runs keep failing is switched off before it fires again.
+        try {
+          await wakerAutomationExecutor.settleFlows();
+        } catch (error) {
+          console.error(
+            JSON.stringify({
+              type: "automation-flow-settle-error",
+              error: error instanceof Error ? error.name : "UnknownError",
+              timestamp: new Date().toISOString(),
+            }),
+          );
+        }
         try {
           await offerDueAutomations(automationSweep);
           const report = await dispatchClaimedAutomations(automationSweep);

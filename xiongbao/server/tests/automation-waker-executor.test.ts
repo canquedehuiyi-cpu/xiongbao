@@ -1062,7 +1062,7 @@ describe("a WakerFlow target (AUT3)", () => {
     expect(automation.target).toEqual({ kind: "wakerflow", flowId });
   });
 
-  test("a firing starts one run as the owner, keyed by the firing, and succeeds", async () => {
+  test("a firing starts one run as the owner, keyed by the firing, and runs for as long as it does", async () => {
     const { automation, trigger } = await newFlowAutomation();
     const firing = await begin(automation.id, trigger.id);
     await fireFlow(firing);
@@ -1077,7 +1077,8 @@ describe("a WakerFlow target (AUT3)", () => {
         input: { requestId: firing.id, revision: 3, inputs: {} },
       },
     ]);
-    expect((await firingRow(firing.id))?.status).toBe("succeeded");
+    // Started is not done: how the run ends is written later (`automation-flow-result.integration.test.ts`).
+    expect((await firingRow(firing.id))?.status).toBe("running");
     // No Waker turn, and no card of the executor's own: the run's card is the pipeline's.
     expect(turns).toHaveLength(0);
     expect(await cardFor(firing.id)).toHaveLength(0);
@@ -1163,7 +1164,8 @@ describe("a WakerFlow target (AUT3)", () => {
     agree();
     const next = await begin(automation.id, trigger.id);
     await fireFlow(next);
-    expect((await firingRow(next.id))?.status).toBe("succeeded");
+    expect(starts).toHaveLength(1);
+    expect((await firingRow(next.id))?.status).toBe("running");
     expect(starts.map((start) => start.input)).toMatchObject([
       { requestId: next.id },
     ]);
@@ -1292,7 +1294,7 @@ describe("a WakerFlow target (AUT3)", () => {
       expect(starts.map((start) => start.input)).toEqual([
         { requestId: firing.id, revision: 3, inputs: saved },
       ]);
-      expect((await firingRow(firing.id))?.status).toBe("succeeded");
+      expect((await firingRow(firing.id))?.status).toBe("running");
     });
 
     test("a Flow whose inputs changed since the save fails the firing with the reason and starts nothing", async () => {

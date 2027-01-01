@@ -423,6 +423,25 @@ test("an automation's breaker card reads as an automation, with its count", asyn
   );
 });
 
+test("a WakerFlow automation's breaker card never had a conversation, and does not say one is gone", async () => {
+  const breaker = {
+    kind: "circuit_breaker",
+    failures: 10,
+    automationId: "automation-1",
+  };
+  const view = drawRouted([
+    { ...failedCard("flow", breaker), open: null, channelRef: null },
+    { ...failedCard("waker", breaker), open: null, channelRef: "channel_old" },
+  ]);
+  const said = (await view.findByText("flow card")).closest("li")?.textContent;
+  expect(said).toContain("去自主工作页处理");
+  expect(said).not.toContain("对话已不在");
+  // One whose conversation was deleted since still says so.
+  expect(view.getByText("waker card").closest("li")?.textContent).toContain(
+    "对话已不在",
+  );
+});
+
 test("a breaker-closed failure stays in 需要关注 until archived, then moves to 已结束", async () => {
   const open = failedCard("tripped", BREAKER);
   const archived = failedCard("tripped", BREAKER, new Date().toISOString());
