@@ -60,7 +60,7 @@ import { noteOnParkedStep, runAborted } from "../pipeline/parked";
 import { isProjectWikiThread } from "../project-wiki/turn-scope";
 import type { QuotaService } from "../quota/limits";
 import { HELD_EVENT_COUNT, RUN_STALE_MS } from "../recovery/interrupted-runs";
-import { gotTo, mayHaveActed } from "../tasks/acted";
+import { askedInOtherTurns, gotTo, mayHaveActed } from "../tasks/acted";
 import {
   answerHandedIn,
   leftFiles,
@@ -1946,13 +1946,22 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
         failed && carried?.atComputer === true && !wasStopped(runId);
       // As `passwords/resume.ts` tells it in the conversation: of this work, and of all before it.
       const got = (ever: boolean) =>
-        runAsTenant(tenant, () =>
+        runAsTenant(tenant, async () =>
           gotTo(this.database, [
             ...askedBeforeWait(
               request.input.messages,
               request.input.context,
               ever,
             ),
+            // And while it waited, told to by its person in the meantime.
+            ...(ever && carried?.stopped
+              ? await askedInOtherTurns(this.database, {
+                  threadId,
+                  stopped: carried.stopped,
+                  runId,
+                  stored: () => this.peekMessages(threadId),
+                })
+              : []),
             ...toolsAsked(events),
           ]),
         );

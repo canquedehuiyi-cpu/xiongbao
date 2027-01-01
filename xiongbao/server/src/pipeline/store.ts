@@ -746,7 +746,7 @@ export function createPipelineStore(options: {
         runRef,
         failed,
         ...(pipelineRunId ? { pipelineRunId } : {}),
-        ...(sameTurn ? { sameTurn } : {}),
+        ...(sameTurn ? { sameTurn, keepFailed: true } : {}),
       })
       .catch(() => undefined);
   }

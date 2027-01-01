@@ -433,7 +433,8 @@ const SRC_DOORS: Record<string, Record<string, number>> = {
   // 会话和登录用的一次性码是部署的身份表，没有 tenant；认会话时还没有人的帧。只按会话 id、一次性码或用户 id
   // 查登录方式和有没有绑熊宝账号，不读任何人的内容。轮到一项排队的活时还多查一次：它是不是断开前就排着的，只取这一笔。
   "src/xiongbao-account/desktop-sign-in.ts": { "asPlatform(": 2 },
-  "src/xiongbao-account/sign-in.ts": { "asPlatform(": 6 },
+  // 往同事那边排队的那笔事务里，换到交代的人的帧问一次断开过没有，再换回来。
+  "src/xiongbao-account/sign-in.ts": { "actAs(": 2, "asPlatform(": 6 },
   // 公司目录踢出时在同一笔事务里切进这个人的帧停掉他的活，再切回 platform。
   "src/xiongbao-account/unbound.ts": { "actAs(": 2 },
   // 切换到只留熊宝账号登录前，在全部署里找会进不来的人，只取用户 id、邮箱和绑着的账号 id；切换过的记录是部署设置。

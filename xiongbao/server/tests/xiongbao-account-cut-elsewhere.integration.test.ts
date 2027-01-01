@@ -42,7 +42,12 @@ const runner = new PostgresAgentRunner(database);
 const turns = createAcpTurnStore(database);
 
 /** 同事 `owner` 的电脑，现在没开；`asker` 用他的员工，和这位员工说话的对话是 `asker` 自己的。 */
-async function away(asker: Person, owner: Person) {
+async function away(
+  asker: Person,
+  owner: Person,
+  /** 问过断没断以后、排进去以前，先等它。 */
+  beforeQueueing?: () => Promise<void>,
+) {
   const target = { tenantId: owner.id, deviceId: `laptop-${randomUUID()}` };
   const threadId = randomUUID();
   await runAsTenant(asker.id, () =>
@@ -58,7 +63,13 @@ async function away(asker: Person, owner: Person) {
     post: createThreadResultPoster({ database, runner }),
   });
   const channel = createDeviceChannel({
-    queue,
+    queue: {
+      ...queue,
+      enqueue: async (...item) => {
+        await beforeQueueing?.();
+        return queue.enqueue(...item);
+      },
+    },
     afterFlush: (which) => results.announce(which),
   });
   const ran: string[] = [];
@@ -237,6 +248,29 @@ test.each([
     } finally {
       setUp();
     }
+  },
+);
+
+test.each([
+  ["凭熊宝登录的", "xiongbao", false],
+  ["看不出凭什么登录的", "unknown", false],
+  ["凭原来的登录的", "own", true],
+] as const)(
+  "问的时候还没断、排到同事电脑上以前断开了，收也收过两遍，%s：%p，照做：%p",
+  async (_who, via, done) => {
+    const [asker, owner] = [
+      await person({ bound: true }),
+      await person({ bound: true }),
+    ];
+    const at = await away(asker, owner, async () => {
+      await asker.cut();
+      await endAskedElsewhere(database, asker.id, { keepOwn: true });
+    });
+    const asked = at.ask("echo late", via);
+    if (done) expect(await asked).toMatchObject({ queued: true });
+    else await expect(asked).rejects.toThrow(ASKED_ACTION_CUT);
+    await at.open();
+    expect(at.ran).toEqual(done ? ["echo late"] : []);
   },
 );
 
