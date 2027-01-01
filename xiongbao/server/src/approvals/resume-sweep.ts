@@ -183,7 +183,9 @@ async function computerChanged(
   ]);
   if (!removed && !handed) return undefined;
   if (whose !== actorId)
-    return "批准以后，这位员工用的电脑变过，这个批准不再算数。";
+    return machine
+      ? "批准以后，这位员工用的电脑变过，这个批准不再算数。"
+      : "批准以后，这位员工能用的电脑变过，不能确定是不是批准时用的那台，这个批准不再算数。";
   if (machine)
     return removed
       ? "批准以后，本人移除了批准时用的那台电脑，这个批准不再算数。"

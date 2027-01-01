@@ -8,6 +8,7 @@ import {
   DEVICE_PAUSED,
   DeviceDeliveryError,
   type DeviceQueue,
+  notDone,
 } from "./queue";
 
 /**
@@ -489,6 +490,9 @@ export function createDeviceChannel(options?: {
            */
           if (queue && (await queue.uncertain(target)) > 0)
             throw new DeviceDeliveryError(DEVICE_PAUSED, false);
+          const asked = computerActionOrigin.getStore();
+          if (queue && asked && (await queue.outlived(target, asked)))
+            throw new DeviceDeliveryError(notDone("unsure"), false);
           // `sendDirect` asks `authorize` itself before writing the frame.
           return sendDirect<T>(target, action, payload, timeoutMs, key, caller);
         })();

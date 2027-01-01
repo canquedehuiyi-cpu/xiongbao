@@ -778,6 +778,7 @@ import {
   loadTenantPackage,
   synchronizeTenantPackage,
 } from "./tenant-package";
+import { computerChangedSince } from "./threads/called-off";
 import { createChatServerTools } from "./threads/chat-server-tools";
 import {
   advisoryThreadLock,
@@ -2673,6 +2674,10 @@ await startupLifecycle.run(async (startup) => {
       ).includes(toBotId),
     // The same grants, listed, so a name that matches no Bot is answered with the ones it may ask.
     addressable: (fromBotId) => pluginStore.botsReachableFrom(fromBotId),
+    computerChanged: (userId, deviceId, since) =>
+      runAsTenant(userId, () =>
+        computerChangedSince(database, userId, deviceId, since),
+      ),
     /*
      * Deferred rather than passed directly, because `actorFor` is defined further down with the rest
      * of the run-building collaborators. It is only ever called during a hop, long after this module
