@@ -44,6 +44,7 @@ import {
 } from "../../threads/postgres-runner";
 import { withRunSideEvents } from "../../threads/run-side-events";
 import {
+  linesUpItself,
   saidInTime,
   saidItsLast,
   stoppedOnItsOwn,
@@ -738,6 +739,7 @@ class AcpRun {
       threadId: this.input.threadId,
       runId: this.input.runId,
     } as BaseEvent);
+    linesUpItself(this.input.runId);
     timesItself(this.input.runId);
     this.setClock(this.timeLeft());
     const waitingMs = this.config.waitingMs ?? ACP_WAITING_MS;

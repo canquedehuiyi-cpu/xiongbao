@@ -267,6 +267,8 @@ function resumeLoop(
   const goals: unknown[][] = [];
   const lines: { text: string; id: string | undefined }[] = [];
   const notified: { id: string; text: string }[] = [];
+  /** Which turn each of those was said to carry on. */
+  const carriedOn: (string | undefined)[] = [];
   const crew: unknown[] = [];
   /** The rest of the crew's plan being driven, and how often the decision had been finished by then. */
   const droveOn: { run: unknown; finished: number }[] = [];
@@ -300,6 +302,7 @@ function resumeLoop(
     actorFor: async (id) => ({ id, role: "user" }),
     notify: async (_scope, input) => {
       notified.push({ id: input.id, text: input.text });
+      carriedOn.push(input.turn);
     },
     pipeline: {
       actionHoldingApproval: async () =>
@@ -344,6 +347,7 @@ function resumeLoop(
     runOut,
     lines,
     notified,
+    carriedOn,
     crew,
     droveOn,
     firings,
@@ -578,6 +582,8 @@ test("开始之后才失败的续跑不重跑：单聊里写一条失败说明�
   expect(loop.notified).toEqual([
     { id: failedLine, text: CONTINUATION_FAILED },
   ]);
+  // Of the turn that asked: whatever else was said there since, it goes back to where that one came from.
+  expect(loop.carriedOn).toEqual(["original-run"]);
   // Everything that waited ends as the failure it was, with the error.
   const error = "The model provider is having problems right now.";
   expect(loop.routineUpdates()).toMatchObject([{ status: "failed", error }]);
@@ -607,6 +613,7 @@ test("续跑答完之后写会话出错：照样收尾，例行任务、自动�
       text: "I ran the check and handed the card in.",
     },
   ]);
+  expect(loop.carriedOn).toEqual(["original-run"]);
   expect(loop.routineUpdates()).toMatchObject([
     { status: "succeeded", error: null },
   ]);

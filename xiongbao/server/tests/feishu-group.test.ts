@@ -90,6 +90,8 @@ function harness(
   options: {
     identity?: ChatIdentity | null;
     converse?: (input: { text: string }) => ConverseResult;
+    /** 员工手上还有一件。 */
+    busy?: boolean;
     botOpenId?: string | null;
     /** The Bot this person last worked with in a thread, by its key. */
     threadAgents?: Record<string, string>;
@@ -225,6 +227,9 @@ function harness(
       converse: async (input) => {
         tenants.push(currentTenant());
         conversed.push(input as unknown as Record<string, unknown>);
+        // 群里的「停下」不算叫停，不教他怎么说。
+        expect(input.called).toBeUndefined();
+        if (options.busy) await input.acknowledge?.("收到，做完手上这件就做。");
         return (
           options.converse?.(input) ?? {
             kind: "replied",
@@ -498,6 +503,21 @@ describe("飞书群聊准入", () => {
     );
     expect(again).toEqual({ handled: true, duplicate: true });
     expect(h.conversed).toHaveLength(1);
+  });
+
+  test("员工手上还有一件：先在话题里回一句，不私聊", async () => {
+    const h = harness({ busy: true });
+    await h.inbound.handleMessageEvent(
+      groupEvent({ messageId: "om_1", text: "@_user_1 @代码熊 查下报错" }),
+    );
+    expect(h.replies).toEqual(
+      ["收到，做完手上这件就做。", "查到了，是空指针。"].map((text) => ({
+        messageId: "om_1",
+        text: `【代码熊】${text}`,
+        inThread: true,
+      })),
+    );
+    expect(h.texts).toEqual([]);
   });
 
   test("话题里的追问回到同一段对话", async () => {

@@ -13,7 +13,11 @@
  * Everything that is asked as work starts (paused, disabled, cancelled, cut off) is asked again then,
  * which is what lets a person call off work that is only waiting.
  *
- * A PERSON'S OWN MESSAGE DOES NOT WAIT. It goes ahead of whatever runs, as it always has.
+ * A PERSON'S OWN MESSAGE DOES NOT WAIT FOR SUCH WORK. It goes ahead of it, as it always has; what the turn
+ * that made way was asked and had said stays in the conversation. It does wait for work they asked for
+ * themselves, whether that is going on or has yet to begin (`PostgresAgentRunner.waitsBehind`): a page is told
+ * so ({@link stillAtWork}), and what came from a chat app or as a text is kept until it is over
+ * (`delivery/router.ts`).
  */
 import { createHash, randomUUID } from "node:crypto";
 import { isThreadBusy } from "@xiongbao/toolkit/lease";
@@ -99,6 +103,29 @@ export function backToWaiting(
 /** What the person reads on work that was called off because its conversation never came free. */
 export const NEVER_FREE_REASON =
   "这段对话一直有别的任务在进行，等了两个小时还没轮到，这次没有开始。";
+
+const OPENING_CHARS = 20;
+/** The first words of what somebody said, enough to know it by in a sentence of our own. */
+export function opening(text: string): string {
+  const chars = Array.from(text.replace(/\s+/g, " ").trim());
+  return chars.length > OPENING_CHARS
+    ? `${chars.slice(0, OPENING_CHARS).join("")}…`
+    : chars.join("");
+}
+
+/**
+ * What the page answers the message `said` with that came while the person's earlier work was still to be
+ * done. It names the message: a page that was sent several draws them all and the answer once. A page that sat
+ * open through the other work has no stop button for it until it is loaded again.
+ */
+export function stillAtWork(said?: string): string {
+  const words = said && opening(said);
+  return `${words ? `「${words}」` : "这句话"}没有交给它：你前面交代的它还没做完。等它做完再发；要让它停下，请刷新页面，再按停止。`;
+}
+
+/** What the page answers with when that earlier work is the very message it sends again. */
+export const ALREADY_AT_IT =
+  "这件事它正在做，不用再发。做完以后刷新页面，就能看到结果。";
 
 /** A turn that is over without having taken its conversation: nothing of it was done, and nothing will be. */
 export class NeverBeganError extends Error {

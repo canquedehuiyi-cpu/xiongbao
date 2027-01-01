@@ -107,6 +107,7 @@ import {
   createLightModelRoutes,
   createLightModelStore,
 } from "./agents/light-model-routes";
+import { textOf } from "./agents/message-text";
 import {
   readAgentModelComputerUrl,
   readAgentModelProxyConfig,
@@ -392,6 +393,7 @@ import {
   createWeComXmlEventHandler,
   INBOUND_DRAIN_GRACE_MS,
 } from "./delivery/inbound-tasks";
+import { createInboundLine } from "./delivery/line";
 import { deliveryMessageId } from "./delivery/message-id";
 import { createDeliveryRouter, DELIVERY_WORK_KINDS } from "./delivery/router";
 import { configuredDeliveryProviders } from "./delivery/routes";
@@ -839,7 +841,11 @@ import {
   createLocalThreadReader,
   type ThreadPlatform,
 } from "./threads/local-platform";
-import { type HoldConversation, oneAtATime } from "./threads/one-at-a-time";
+import {
+  conversationBusy,
+  type HoldConversation,
+  oneAtATime,
+} from "./threads/one-at-a-time";
 import {
   latestRunOf,
   PostgresAgentRunner,
@@ -855,6 +861,7 @@ import {
   oneToOneConversation,
   type TurnNotifier,
 } from "./threads/turn-notice";
+import { asPersonsMessage } from "./threads/unattended-card";
 import { lazyWorkspaceOutputSink } from "./tool-output";
 import { createTranslationRoutes } from "./translations/routes";
 import { createTranslationStore } from "./translations/store";
@@ -1755,6 +1762,7 @@ await startupLifecycle.run(async (startup) => {
       text: string;
       kind: "reply" | "question" | "approval";
       requestId?: string;
+      turn?: string;
     },
   ) => Promise<void> = async () => {
     throw new Error("Delivery is not initialized.");
@@ -4119,7 +4127,8 @@ await startupLifecycle.run(async (startup) => {
   );
   /*
    * What the server starts by itself takes its conversation first and waits when it is in use
-   * (`threads/one-at-a-time.ts`). A person's own message does not go through here.
+   * (`threads/one-at-a-time.ts`). A person's own message does not go through here: the runner lets it ahead of
+   * such work, and keeps it from cutting short what they asked for before.
    */
   const holdConversation: HoldConversation = (turn) =>
     localThreadRunner.hold(turn);
@@ -5410,7 +5419,8 @@ await startupLifecycle.run(async (startup) => {
   });
   /**
    * The same, for a decision or an answer that carries a turn on by itself: it waits for its
-   * conversation. Not for a chat app's message, which is a person's own and goes ahead.
+   * conversation. Not for a chat app's message, which is a person's own: it goes ahead of what came up by
+   * itself, and waits only for work they asked for (`deliveryRouter`).
    */
   const waitingContinuationRunner = oneAtATime(
     holdConversation,
@@ -5654,6 +5664,19 @@ await startupLifecycle.run(async (startup) => {
     authoriseScope: authoriseDeliveryScope,
     accessLost: (userId) => accessLost(database, userId),
     scopeFor: deliveryScopeFor,
+    // What a person sends while work they asked for is still to be done waits for it (delivery/router.ts).
+    waiting: {
+      line: createInboundLine(database),
+      goingOn: async ({ threadId }, id) =>
+        (await localThreadRunner.waitsBehind(threadId, id)) !== undefined,
+      stop: async ({ threadId }, runId) => {
+        const asked = textOf(localThreadRunner.atWorkOn(threadId)?.content);
+        const stopped = await (runId
+          ? localThreadRunner.stopWorkOn(threadId, runId)
+          : localThreadRunner.stop({ threadId }));
+        return stopped ? (asked ? { asked } : {}) : undefined;
+      },
+    },
     notifyEvent: (event) => responsibilityEngine.ingest(event),
     runTurn: async (input) => {
       if (!(await authoriseDeliveryScope(input)))
@@ -5674,23 +5697,28 @@ await startupLifecycle.run(async (startup) => {
       // Asked in a chat app's group: run without the person's private context, and told so
       // (`delivery/im-group.ts`). The message is kept as the person wrote it.
       const inGroup = input.audience === "im_group";
+      // Refused, because something came in between: what is at work there goes on, and it is still busy.
+      let refused = false;
       try {
-        const result = await continuationRunner({
-          ownerUserId: input.ownerUserId,
-          tenantId: input.tenantId,
-          routineId: `delivery:${input.runId}`,
-          runId: input.runId,
-          agentId: input.agentId,
-          threadId: input.threadId,
-          instruction: input.text,
-          userMessage: {
-            id: deliveryMessageId(input.source, input.runId),
-            role: "user",
-            content: input.text,
-          },
-          initiator: inGroup ? IM_GROUP_INITIATOR : PERSON_INITIATOR,
-          signal: input.signal,
-        });
+        const result = await asPersonsMessage(input.runId, () =>
+          continuationRunner({
+            ownerUserId: input.ownerUserId,
+            tenantId: input.tenantId,
+            routineId: `delivery:${input.runId}`,
+            runId: input.runId,
+            agentId: input.agentId,
+            threadId: input.threadId,
+            instruction: input.text,
+            userMessage: {
+              id: deliveryMessageId(input.source, input.runId),
+              role: "user",
+              content: input.text,
+            },
+            initiator: inGroup ? IM_GROUP_INITIATOR : PERSON_INITIATOR,
+            signal: input.signal,
+            ...(input.onStarted ? { onStarted: input.onStarted } : {}),
+          }),
+        );
         if (result.replyText)
           await channelStore.recordActivity(
             actor,
@@ -5699,8 +5727,11 @@ await startupLifecycle.run(async (startup) => {
             { id: `delivery-reply:${input.runId}` },
           );
         return result;
+      } catch (error) {
+        refused = conversationBusy(error);
+        throw error;
       } finally {
-        await channelStore.signalBusy(input.threadId, false);
+        if (!refused) await channelStore.signalBusy(input.threadId, false);
       }
     },
     audit: (event) =>

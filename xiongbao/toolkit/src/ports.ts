@@ -111,12 +111,14 @@ export type TurnScope = <T>(
   /**
    * `runRef`: the key the caller's own card is filed under, when it is not the run id. `continuation`:
    * the turn carries on one that stopped for a person, whose run id the snapshot names, with what started
-   * it; the result says so when what it stopped for was not done (`error`, when they declined it).
+   * it; the result says so when what it stopped for was not done (`error`, when they declined it). `initiator`: who started the
+   * turn.
    */
   input: {
     cardOwnedByCaller?: boolean;
     runRef?: string;
     boardCard?: boolean;
+    initiator?: { kind: string };
     continuation?: {
       snapshot: {
         runId: string;

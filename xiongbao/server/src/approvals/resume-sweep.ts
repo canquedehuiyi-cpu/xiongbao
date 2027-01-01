@@ -300,7 +300,7 @@ export function createApprovalResumeTick(deps: {
   actorFor: (ownerUserId: string) => Promise<AgentActor>;
   notify: (
     scope: DeliveryScope,
-    input: { id: string; text: string; kind: "reply" },
+    input: { id: string; text: string; kind: "reply"; turn?: string },
   ) => Promise<void>;
   /**
    * Resolves once the thread's stored history holds a carried-on turn's reply, or gives up.
@@ -804,6 +804,8 @@ export function createApprovalResumeTick(deps: {
                 agentId: request.action.botId,
                 threadId: snapshot.threadId,
               });
+              // The turn that asked, or the first of those carried on one after the other.
+              const askedBy = snapshot.cardRef ?? snapshot.runId;
               const line = (text: string, id: string) => async () => {
                 if (!source) return;
                 await channelStore.recordActivity(
@@ -831,6 +833,7 @@ export function createApprovalResumeTick(deps: {
                       id: messageId,
                       text: shown,
                       kind: "reply",
+                      turn: askedBy,
                     });
                 });
               }
@@ -872,6 +875,7 @@ export function createApprovalResumeTick(deps: {
                       id: failedLine,
                       text,
                       kind: "reply",
+                      turn: askedBy,
                     });
                 });
               }

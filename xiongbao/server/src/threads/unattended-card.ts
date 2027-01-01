@@ -44,6 +44,43 @@ export function boardTurnNow(): boolean {
   return boardTurn.getStore() === true;
 }
 
+const personsWork = new AsyncLocalStorage<true>();
+
+/**
+ * Run `body` as a turn the server starts: work its person asked for (a message from a chat app, the rest of a
+ * turn they approved), or, when `theirs` is false, work that came up by itself (a routine, a goal). What they
+ * say later waits for the first and goes ahead of the second (`PostgresAgentRunner.run`). Either way it is not
+ * their own chat in a page ({@link clearPersonChat}). Set where the turn is accepted (`serverTurnScope`), from
+ * who the entry says started it.
+ */
+export function asPersonsWork<T>(theirs: boolean, body: () => T): T {
+  return clearPersonChat(() =>
+    theirs ? personsWork.run(true, body) : personsWork.exit(body),
+  );
+}
+
+/** Whether the turn being started is work its person asked for. See {@link asPersonsWork}. */
+export function personsWorkNow(): boolean {
+  return personsWork.getStore() === true;
+}
+
+const personsMessage = new AsyncLocalStorage<string>();
+
+/**
+ * Run `body` as the turn `runId` of a message its person sent from elsewhere than a page (a chat app, a text).
+ * Like one sent in a page it goes ahead of work that came up by itself, and is refused while work they asked
+ * for is going on ({@link asPersonsWork}): whoever took the message keeps it until then. By run id, because
+ * a turn started from inside it (a subagent's) is not that message.
+ */
+export function asPersonsMessage<T>(runId: string, body: () => T): T {
+  return personsMessage.run(runId, body);
+}
+
+/** Whether the turn `runId` was accepted as a person's message. See {@link asPersonsMessage}. */
+export function personsMessageRequested(runId: string): boolean {
+  return personsMessage.getStore() === runId;
+}
+
 /**
  * Run `body`, and let the turns it starts write the thread without also filing a card.
  *

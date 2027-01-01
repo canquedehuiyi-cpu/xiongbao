@@ -43,6 +43,8 @@ export type Told = {
   startedAt: number;
   endedAt?: number;
   finish(): void;
+  /** 停在请本人到电脑前帮忙上。 */
+  askForHelp(): void;
 };
 
 export type Workplace = {
@@ -56,7 +58,7 @@ export type Workplace = {
 };
 
 /** 说半句、等放行、说完；被停就半路收住，和内置员工一样只收流、不报错。 */
-class WaitingBot extends AbstractAgent {
+export class WaitingBot extends AbstractAgent {
   private stopNow: (() => void) | undefined;
   constructor(
     agentId: string,
@@ -106,6 +108,12 @@ class WaitingBot extends AbstractAgent {
           });
           subscriber.complete();
         },
+        askForHelp: () =>
+          say({
+            type: EventType.TOOL_CALL_START,
+            toolCallId: `help-${input.runId}`,
+            toolCallName: "computer_request_help",
+          }),
       };
       this.stopNow = () => {
         if (turn.state !== "running" || place.deaf) return;

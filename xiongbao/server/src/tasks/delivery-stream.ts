@@ -150,6 +150,19 @@ const ASKS_PERSON_OVER: ReadonlySet<string> = new Set([
   "computer_request_sign_in",
 ]);
 
+/** 这一轮正等着本人到电脑前或登录网站：请他来的那个工具还没有答复。 */
+export function waitsAtComputer(events: readonly BaseEvent[]): boolean {
+  const open = new Set<string>();
+  for (const event of events as readonly ToolEvent[]) {
+    if (!event.toolCallId) continue;
+    if (ASKS_PERSON_OVER.has(event.toolCallName ?? ""))
+      open.add(event.toolCallId);
+    if (event.type === EventType.TOOL_CALL_RESULT)
+      open.delete(event.toolCallId);
+  }
+  return open.size > 0;
+}
+
 /** 这个工具是不是请本人到电脑前或登录网站。 */
 export const asksPersonOver = (tool: string): boolean =>
   ASKS_PERSON_OVER.has(tool);

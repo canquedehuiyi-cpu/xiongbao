@@ -710,6 +710,13 @@ export function createFeishuInbound(deps: FeishuInboundDeps) {
       text: input.text,
       signal: input.signal,
       sentAt: input.sentAt,
+      called: `@${agent.name}`,
+      acknowledge: (text) =>
+        deps.client.sendText({
+          ...input.creds,
+          openId: input.identity.platformUserId,
+          text: `【${agent.name}】${text}`,
+        }),
     });
     // 并进了前一条的那一轮（连发合并）：那一轮一起回答，这条不再回。
     if (
@@ -969,6 +976,7 @@ export function createFeishuInbound(deps: FeishuInboundDeps) {
       text: input.text,
       signal: input.signal,
       audience: "im_group",
+      acknowledge: (text) => input.reply(`【${agent.name}】${text}`),
     });
     // 群里的不做连发合并（router.ts），这里不会是 merged；写上只为把它排除在外。
     if (

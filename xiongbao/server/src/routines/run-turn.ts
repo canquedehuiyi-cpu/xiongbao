@@ -57,9 +57,9 @@ import {
 import {
   apartFromCarriedOnCard,
   asBoardTurn,
+  asPersonsWork,
   type CarriedOn,
   carryOnRunnerCard,
-  clearPersonChat,
   suppressRunnerCard,
 } from "../threads/unattended-card";
 import { sinceTheStop } from "./since-the-stop";
@@ -127,8 +127,9 @@ const howCarriedOn = ({
  * routine under its firing), so `accept_task` inside the turn can find the turn's own card.
  */
 export const serverTurnScope: TurnScope = (input, run) =>
-  // A turn the server starts is not the person's own chat, even when it starts inside that request.
-  clearPersonChat(() =>
+  // A turn the server starts is not the person's own chat, even when it starts inside that request. It may
+  // still be work they asked for, which what they say later does not cut short.
+  asPersonsWork(input.initiator?.kind === "person", () =>
     asBoardTurn(input.boardCard === true, () =>
       input.cardOwnedByCaller
         ? apartFromCarriedOnCard(() => suppressRunnerCard(run, input.runRef))
