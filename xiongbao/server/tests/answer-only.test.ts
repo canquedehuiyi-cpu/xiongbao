@@ -329,6 +329,17 @@ describe("要的不只是一句答复，写了也不算", () => {
         expect([content, after(["user", content])]).toEqual([content, false]);
   });
 
+  test("流程的一步带着整件活的那一行、前面步骤的产出：都只是在问才算", () => {
+    const step = (rest: string) =>
+      `这是组里一次流程派给你的一个步骤，不是定时例行。做完这一步，直接说结果。\n\n${ASK}\n\n${rest}`;
+    for (const [rest, counts] of [
+      [`任务：${ASK}`, true],
+      ["任务：给客户做一份出行方案", false],
+      [`任务：${ASK}\n\n前面步骤的产出：\n1. 报价单做好了`, false],
+    ] as const)
+      expect([rest, after(["user", step(rest)])]).toEqual([rest, counts]);
+  });
+
   test("自动任务、流程的一步：去掉前后的说明再看", () => {
     for (const before of [
       "自动任务「每日巡店」已触发，请按以下要求执行：\n\n",

@@ -398,7 +398,13 @@ async function whenThreadPersisted(
  */
 const onTheirWay = new Map<
   string,
-  Set<{ tenant: string; ids: ReadonlySet<string>; runId: string }>
+  Set<{
+    tenant: string;
+    ids: ReadonlySet<string>;
+    runId: string;
+    /** The runner has its turn, maybe over by now: nothing a stop could still keep from starting. */
+    here?: boolean;
+  }>
 >();
 
 /** Note them. The caller says when they are on record, or when the turn came to nothing. */
@@ -417,6 +423,12 @@ export function noteOnTheirWay(
     if (notes.size === 0 && onTheirWay.get(threadId) === notes)
       onTheirWay.delete(threadId);
   };
+}
+
+/** The runner has the turn `runId` from here on. */
+function cameIn(threadId: string, runId: string): void {
+  for (const note of onTheirWay.get(threadId) ?? [])
+    if (note.runId === runId) note.here = true;
 }
 
 function entering(threadId: string): boolean {
@@ -1202,6 +1214,7 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
        */
       const threadId = request.threadId;
       const runId = request.input.runId;
+      cameIn(threadId, runId);
       // A held turn is on the list already, and may have been stopped since.
       const arriving: EnteringTurn = enteringRuns.get(threadId)?.get(runId) ?? {
         tenant,
@@ -1248,6 +1261,7 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
         runId,
         request.input.messages.map(({ id }) => id),
       );
+      cameIn(threadId, runId);
       // The turn is over, or never began: gone once what there is to write of it is written.
       const ended = () =>
         void Promise.resolve(persisting.get(runId)).then(settled, settled);
@@ -2823,9 +2837,7 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
     const stoppedOnItsWay =
       !runId && !keepOwn && isTenantFramed()
         ? [...(onTheirWay.get(threadId) ?? [])].filter(
-            (note) =>
-              note.tenant === currentTenant() &&
-              !runIsLive(threadId, note.runId),
+            (note) => note.tenant === currentTenant() && !note.here,
           )
         : [];
     for (const note of stoppedOnItsWay)

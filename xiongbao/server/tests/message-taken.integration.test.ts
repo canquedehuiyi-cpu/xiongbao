@@ -594,6 +594,23 @@ test("话在路上就按了停止：员工不会开始，说没收到，可以�
   }
 }, 15_000);
 
+test("那一轮已经做完，只是回话还没读完：按停止，答的是没有在跑的，不说停下了", async () => {
+  const who = await person();
+  const { called, open, stop, close } = page(who);
+  try {
+    const words = said("把报价发给客户");
+    const unread = await open([words]);
+    await until(async () => (await ask(who, [words.id]))?.taken.length === 1);
+    await until(async () => (await ask(who, []))?.running === false);
+    expect(called).toEqual([words.id]);
+    // 在电脑上做的外部员工，这时可能还在做。答了停下，本人就不会再按了。
+    expect(await stop()).toMatchObject({ stopped: false });
+    await unread.body?.cancel();
+  } finally {
+    close();
+  }
+}, 15_000);
+
 test("派给别的员工的、发在群组里的：按本人发出时的编号认得出", async () => {
   const who = await person();
   await runAsTenant(who.id, async () => {
