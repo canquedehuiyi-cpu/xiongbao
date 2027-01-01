@@ -7,7 +7,7 @@ import {
   type RunAgentInput,
 } from "@ag-ui/client";
 import { TURN_LIMITS } from "@xiongbao/toolkit/limits";
-import { eq } from "drizzle-orm";
+import { and, eq, or, sql } from "drizzle-orm";
 import { Observable, type Subscriber } from "rxjs";
 import type {
   AcpHarness,
@@ -20,7 +20,7 @@ import {
   timeUpNotice,
 } from "../../../../shared/turn-notices";
 import type { Database } from "../../db/client";
-import { threads } from "../../db/schema";
+import { threadRunLiveness, threadRuns, threads } from "../../db/schema";
 import type { DeviceChannel } from "../../devices/channel";
 import { CONSENT_DUE_MESSAGE, consentDue } from "../../legal/gate";
 import { dueSaidIn } from "../../tasks/due-time";
@@ -54,7 +54,7 @@ import { BotPausedError, isBotPaused } from "../lifecycle";
 import type { AcpModelAccess } from "../model-proxy/access";
 import { type AcpContextLoader, messageText } from "./context";
 import type { AcpDelivery, AcpDeliveryTurn } from "./delivery";
-import { type AcpRelay, ConversationTaken } from "./relay";
+import { ACP_SAID, type AcpRelay, ConversationTaken } from "./relay";
 import { createAcpTranslator } from "./translate";
 import {
   type AcpTurnRow,
@@ -1014,6 +1014,11 @@ class AcpRun {
         this.turnError = message;
         return;
       }
+      case ACP_SAID: {
+        const said = str(frame.text);
+        if (said) this.say(said);
+        return;
+      }
       case "acp.update":
         this.track(frame.update);
         for (const event of this.translator.update(frame.update)) {
@@ -1621,7 +1626,7 @@ export type AcpThreadRunner = {
  * follows the turn from now on, finishes the card the turn answers for, and its answer is announced
  * the same way. Resolves true once it follows the turn; false, changing nothing, when the turn has no
  * employee, computer or thread to go on in (the relay then cancels it); throws `ConversationTaken` when
- * the thread is mid-run here (the relay tries again, and keeps what comes of the turn meanwhile).
+ * the thread is mid-run (the relay tries again, and keeps what comes of the turn meanwhile).
  */
 export type AcpTurnStarter = ((row: AcpTurnRow) => Promise<void>) & {
   adopt: (row: AcpTurnRow) => Promise<boolean>;
@@ -1674,6 +1679,26 @@ export function createAcpTurnStarter(options: {
         return stored !== null && acpPromptOf(stored).accountCut === true;
       },
     );
+  /** Whether the run going on in the turn's conversation is one that carries this turn. */
+  const byItsOwnRun = async (row: AcpTurnRow): Promise<boolean> => {
+    const { runRef } = acpPromptOf(row);
+    const [run] = await database
+      .select({ id: threadRuns.id })
+      .from(threadRunLiveness)
+      .innerJoin(threadRuns, eq(threadRuns.id, threadRunLiveness.runId))
+      .where(
+        and(
+          eq(threadRuns.threadId, row.threadId),
+          eq(threadRunLiveness.status, "running"),
+          or(
+            sql`starts_with(${threadRuns.id}, ${`acp-${row.turnId}-`})`,
+            ...(runRef ? [eq(threadRuns.id, runRef)] : []),
+          ),
+        ),
+      )
+      .limit(1);
+    return run !== undefined;
+  };
   /** False: the turn has nowhere to go on (not started, nothing changed). */
   const post = (row: AcpTurnRow, adopted: boolean): Promise<boolean> =>
     inItsSignIn(row, async () => {
@@ -1713,7 +1738,10 @@ export function createAcpTurnStarter(options: {
       if (adopted) markModelFree(agent);
       await runner.hydrate();
       if (await runner.isRunning({ threadId: row.threadId }))
-        throw new ConversationTaken(`thread ${row.threadId} is mid-run`);
+        throw new ConversationTaken(
+          `thread ${row.threadId} is mid-run`,
+          adopted && (await byItsOwnRun(row)),
+        );
       // Stopped since it was claimed: a run of it would wait for a session nobody opens.
       const stored = adopted ? null : await turns.get(row.tenantId, row.turnId);
       if (stored && isFinalAcpTurnStatus(stored.status)) return false;

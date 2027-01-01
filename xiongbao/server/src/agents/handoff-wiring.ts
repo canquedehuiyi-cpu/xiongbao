@@ -543,12 +543,6 @@ const whyNotDone = async (
   return paused ? pausedHalfway(name) : null;
 };
 
-/** Said of work whose computer ended it, or could not go on with it, while no run followed it. */
-const STOPPED_OVER_THERE =
-  "这件活在电脑上停下了，没有做完，不会自己接着做。可能已经做了一部分，请先核对，需要的话再重新交代。";
-/** The same, of work that ended in an error there, which went with the server that was to bring it home. */
-const WENT_WRONG_THERE =
-  "这件活在电脑上出错停下了，没有做完。可能已经做了一部分，请先核对，需要的话再重新交代。";
 /** It was done, and what was said of it went with the server that was to bring it home. */
 const ANSWER_LOST =
   "这件活做完了，做完时说的话没有传回来，结果请到它的电脑上核对。";
@@ -559,9 +553,9 @@ export const endedUnfollowed = ({
   failed,
   why,
 }: Pick<AcpClosedTurn, "status" | "failed" | "why">): string => {
-  if (status === "done") return failed ? WENT_WRONG_THERE : ANSWER_LOST;
+  if (status === "done") return failed ? LEFT_WORK.failed : ANSWER_LOST;
   if (why === "cancelled") return "这件活已取消。";
-  return why ? LEFT_WORK[why] : STOPPED_OVER_THERE;
+  return LEFT_WORK[why ?? "stopped"];
 };
 
 /** How long ago a turn ended whose run may still be handing in, and about to bring its answer home. */
@@ -756,7 +750,7 @@ export const endWorkUnderWay =
         ),
       );
     const ended = await Promise.allSettled(
-      open.map(({ turnId }) => relay.cancelTurn(tenantId, turnId)),
+      open.map(({ turnId }) => relay.cancelTurn(tenantId, turnId, "paused")),
     );
     for (const each of ended)
       if (each.status === "rejected")

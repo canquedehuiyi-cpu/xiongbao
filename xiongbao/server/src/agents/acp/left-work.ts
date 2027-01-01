@@ -14,6 +14,12 @@ export const LEFT_WORK = {
     "这件活还没开始，这台电脑就移除了，已经作废，不会自己开始。需要的话请重新交代一次。",
   lost: "电脑关机，这件活中断了。做没做完请先核对。",
   gone: "这件活还没开始就取消了，不会自己开始。需要的话请重新交代一次。",
+  paused: "这件活没有做完，员工暂停了。可能已经做了一部分，请先核对。",
+  left: "这件活停了，员工已经不在，或者换了电脑。做没做完请先核对。",
+  stopped:
+    "这件活在电脑上停下了，没有做完，不会自己接着做。可能已经做了一部分，请先核对，需要的话再重新交代。",
+  failed:
+    "这件活在电脑上出错停下了，没有做完。可能已经做了一部分，请先核对，需要的话再重新交代。",
 } as const;
 /** 没开始的只是后来补的那一句，这件活本身有人接下做过。 */
 const LATER_GONE =
@@ -163,8 +169,9 @@ const endingOf = (turnId: string) => `acp-ended-${turnId}`;
 
 /**
  * 电脑上的一件活没做完就结束了，这时却没有哪一轮在跟它：到点时电脑不在线，对话里说的是「电脑连回来以后，做完的会补在
- * 这里，没做完的会停下」，随后电脑被移除，或者连回来时活已经断了；也可能轮到它时已经没有地方做了（`gone`）。有一轮在跟的由
- * 那一轮收尾；没有的，在跟的卡在这里记一条没做成和原因，再在原来的对话里说一句。普通的卡由 `TaskProjector.finished` 关。
+ * 这里，没做完的会停下」，随后电脑被移除，或者连回来时活已经断了；员工暂停了（`paused`）、不在了（`left`），轮到它时已经没有地方
+ * 做了（`gone`）；它在电脑上停下或出错的那一刻，跟它的那一轮正好给后一句话让开了（`stopped`、`failed`）。有一轮在跟的由那一轮
+ * 收尾；没有的，在跟的卡在这里记一条没做成和原因，再在原来的对话里说一句。普通的卡由 `TaskProjector.finished` 关。
  */
 export function createLeftWork(deps: {
   database: Pick<Database, "select">;
@@ -204,7 +211,8 @@ export function createLeftWork(deps: {
   };
 
   return async (turn) => {
-    const { tenantId, agentId, threadId, why } = turn;
+    const { tenantId, agentId, threadId } = turn;
+    const why = turn.why ?? (turn.failed ? "failed" : undefined);
     if (turn.handedIn) return;
     const home = await deps.bringBack?.(turn).catch((error: unknown) => {
       // 带不回去的，卡上照样要记；对话里也说，不悄悄没了。

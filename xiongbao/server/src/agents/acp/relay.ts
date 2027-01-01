@@ -1,6 +1,7 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import type { DeviceChannel, DispatchTarget } from "../../devices/channel";
 import { consentDue } from "../../legal/gate";
+import { RUN_STALE_MS } from "../../recovery/interrupted-runs";
 import {
   type AcpTurnRow,
   type AcpTurnStore,
@@ -60,7 +61,13 @@ import {
  * conversation, and that one may be answering there for minutes (`ConversationTaken`). Nothing is wrong
  * with the connection then, and it is not closed over it: other employees' commands run on it. The turn's
  * frames are kept (`held`), in order, and taken in as soon as a run can follow it; only what it asks its
- * person goes to them at once (`permission`).
+ * person goes to them at once (`permission`), and what is said of that is kept in its place.
+ * Where it is the turn's own run that has the conversation, on another server, nothing is kept: the computer
+ * dials again, until it reaches that one.
+ *
+ * DONE THERE, NOT TOLD YET. A turn whose end is among the kept frames is over: the computer has let go of
+ * it. No stop, pause, removal or inventory ends it another way then; what it said comes once the
+ * conversation is free.
  *
  * NOR IS A SILENT ONE LEFT WITHOUT A RUN. A Stop, a cut and its time limit reach a turn only through the
  * run that follows it, and a turn can work for minutes without a frame. One whose run made way for a later
@@ -159,9 +166,14 @@ export type AcpRelay = {
   /**
    * Stops one of the tenant's turns: a queued one never runs, a running one is cancelled on its
    * device (`acp.cancel`, when connected here) and ended `cancelled` here at once, so its lane goes
-   * on. Whoever follows it gets an `acp.turn.end` with `stopReason: "cancelled"`; `closed` is told.
+   * on. Whoever follows it gets an `acp.turn.end` with `stopReason: "cancelled"`; `closed` is told, and
+   * why (`paused`: not its person's own stop of this piece of work).
    */
-  cancelTurn(tenantId: string, turnId: string): Promise<AcpCancelOutcome>;
+  cancelTurn(
+    tenantId: string,
+    turnId: string,
+    why?: "cancelled" | "paused",
+  ): Promise<AcpCancelOutcome>;
 };
 
 /** `cancelTurn`: stopped now, already over, or no such turn of this tenant. */
@@ -178,11 +190,20 @@ export type AcpClosedTurn = {
   runRef?: string;
   status: AcpTurnRow["status"];
   /**
-   * What ended it, where the computer did not: its person cancelled it, its computer was taken away while it
-   * was at work (`removed`) or still waiting (`unstarted`), or is back without it (`lost`); or its turn had come
-   * and there was nowhere to do it any more (`gone`).
+   * What ended it, where the computer did not: its person cancelled it or paused the employee (`paused`), its
+   * computer was taken away while it was at work (`removed`) or still waiting (`unstarted`), or is back without
+   * it (`lost`); its turn had come and there was nowhere to do it any more (`gone`), or nobody to go on with it
+   * once it was at work (`left`). `stopped`: the computer did, before it was done.
    */
-  why?: "cancelled" | "removed" | "unstarted" | "lost" | "gone";
+  why?:
+    | "cancelled"
+    | "paused"
+    | "removed"
+    | "unstarted"
+    | "lost"
+    | "gone"
+    | "left"
+    | "stopped";
   /** It was done, and ended in an error (`AcpTurnPrompt.failed`). */
   failed?: true;
   /** A run followed it until it knew that the work was done, and left before that was written: it says what it was told. */
@@ -206,8 +227,15 @@ export type AcpRelayDeps = {
    * it). A throw takes the frame not in. Absent: frames are taken in for whoever listens, as before.
    */
   adoptTurn?: (row: AcpTurnRow) => Promise<boolean>;
-  /** A permission request taken in with no run to carry it: straight to the permission bridge. */
-  permission?: (row: AcpTurnRow, frame: Record<string, unknown>) => void;
+  /**
+   * A permission request taken in with no run to carry it: straight to the permission bridge. `say`: where
+   * what the bridge says of it goes, until a run follows the turn.
+   */
+  permission?: (
+    row: AcpTurnRow,
+    frame: Record<string, unknown>,
+    say?: (text: string) => void,
+  ) => void;
   /**
    * A turn ended here: `followed` says whether a run of this process was following it (that run
    * closes its card; nobody else does otherwise). Never throws into the relay.
@@ -219,6 +247,8 @@ export type AcpRelayDeps = {
   removed?: (target: DispatchTarget) => Promise<boolean>;
   /** `ACP_RELAY_JOB_TIMEOUT_MS` unless set. */
   jobTimeoutMs?: number;
+  /** How long a run passes for going on once its server is gone: `RUN_STALE_MS` unless set. */
+  runStaleMs?: number;
   log?: (message: string) => void;
 };
 
@@ -228,6 +258,13 @@ type Ending = Pick<AcpClosedTurn, "why" | "failed" | "handedIn">;
 /** Why a turn is not followed yet: another run has its conversation. It is not the frame's fault. */
 export class ConversationTaken extends Error {
   override name = "ConversationTaken";
+  constructor(
+    message: string,
+    /** It is the turn's own run that has it. */
+    readonly byItsOwnRun = false,
+  ) {
+    super(message);
+  }
 }
 
 /** What the relay holds about a turn that is not over. */
@@ -268,8 +305,12 @@ const FOLLOW_AGAIN_MS = [100, 200, 400, 800, 1_600, 3_200, 6_400];
 const FOLLOW_SOON_MS = [25, 50, 100, 200, 400, 800];
 /** How often a turn whose frames are held is tried again. */
 const HELD_AGAIN_MS = 1_000;
-/** Frames held for one turn at most: after that it is not taken in, and the device sends it all again. */
+/** What is held for one turn at most: past either, its oldest updates go (the device keeps fewer). */
 const HELD_KEPT = 10_000;
+const HELD_BYTES_KEPT = 32 * 1024 * 1024;
+const HELD_CUT = "这中间说的太多，前面一部分没有留下来。";
+/** A run that left its turn may still have the conversation this long, to hand in what it had. */
+const LEAVING_MS = 60_000;
 /** Heartbeats after an inventory before a turn it listed as ended, with no end since, is gone. */
 const ENDED_GRACE_BEATS = 2;
 /** Frames of no turn remembered per lane, to drop their replays. */
@@ -339,6 +380,22 @@ const TURN_FRAMES = new Set([
   "acp.turn.end",
 ]);
 
+/** What was said of a turn while no run followed it, among the frames held for it. */
+export const ACP_SAID = "acp.said";
+
+/** A turn's frames while another run has its conversation (see the header), in the order they came. */
+type Held = {
+  from: AcpFrameSource;
+  frames: { frame: Frame; bytes: number }[];
+  bytes: number;
+  /** The last update's `seq`: the device sends them again on every connection. */
+  lastSeq: number;
+  /** Its end is among them. */
+  ended: boolean;
+  /** Its oldest updates had to go. */
+  cut: boolean;
+};
+
 export function createAcpRelay(deps: AcpRelayDeps): AcpRelay {
   const { channel, startQueuedTurn } = deps;
   /**
@@ -380,7 +437,9 @@ export function createAcpRelay(deps: AcpRelayDeps): AcpRelay {
   /** turnId → its adoption still under way, shared by every frame that waits for it. */
   const adopting = new Map<string, Promise<boolean>>();
   const log = deps.log ?? ((message: string) => console.warn(message));
-  const jobTimeoutMs = deps.jobTimeoutMs ?? ACP_RELAY_JOB_TIMEOUT_MS;
+  const { jobTimeoutMs = ACP_RELAY_JOB_TIMEOUT_MS, runStaleMs = RUN_STALE_MS } =
+    deps;
+  const startedAt = Date.now();
 
   const chains = new Map<string, Promise<void>>();
   /**
@@ -409,10 +468,9 @@ export function createAcpRelay(deps: AcpRelayDeps): AcpRelay {
   const starting = new Set<string>();
   /** turnId → the connection a frame of it was last not taken in on: nothing after it is, there. */
   const missedOn = new Map<string, string>();
-  /** turnId → its frames while another run has its conversation (see the header), in the order they came. */
-  const held = new Map<string, { from: AcpFrameSource; frames: Frame[] }>();
-  /** Turns whose held frames are being handed to their run. */
-  const releasing = new Set<string>();
+  const held = new Map<string, Held>();
+  /** turnId → when the last run of this process that carried it let go of it. */
+  const leftAt = new Map<string, number>();
   /** device → when its last inventory came. */
   const back = new Map<string, number>();
   /** device → turnId → heartbeats left before a turn listed `ended` with no end is gone. */
@@ -587,10 +645,11 @@ export function createAcpRelay(deps: AcpRelayDeps): AcpRelay {
   ): Promise<void> {
     // The run a stop ended closes its own card, as one still following would.
     const carried = followed(turn.turnId) || stopping.has(turn.turnId);
-    // Its run knows at once: one that makes way while this is written hands in what was done.
-    const hears = status === "done" ? whenDone.get(turn.turnId) : undefined;
-    hears?.();
     const wentWrong = frame.stopReason === "error";
+    // Its run knows at once: one that makes way while this is written hands in what was done.
+    const hears =
+      status === "done" && !wentWrong ? whenDone.get(turn.turnId) : undefined;
+    hears?.();
     if (!(await setStatus(turn, status, wentWrong))) return;
     // Its run may have made way for a later message meanwhile: then nobody closes its card.
     const kept =
@@ -701,7 +760,11 @@ export function createAcpRelay(deps: AcpRelayDeps): AcpRelay {
       `acp: turn ${turn.turnId} has no run, employee or thread to go on in any more; cancelled on its device`,
     );
     cancelOnDevice(from, turn, true);
-    await interrupt(turn);
+    // Of one that an account's cut ended, that says why.
+    await interrupt(
+      turn,
+      acpPromptOf(row).accountCut === true ? {} : { why: "left" },
+    );
     return false;
   }
 
@@ -725,20 +788,70 @@ export function createAcpRelay(deps: AcpRelayDeps): AcpRelay {
   /** Keeps a frame of this turn until a run can follow it. What it asks its person does not wait. */
   async function hold(from: AcpFrameSource, turn: Turn, frame: Frame) {
     const { turnId } = turn;
-    const waiting = held.get(turnId);
-    const frames = waiting?.frames ?? [];
-    if (frames.length >= HELD_KEPT)
-      throw new Error(`turn ${turnId}: too much came while it waits`);
-    frames.push(frame);
-    held.set(turnId, { from, frames });
-    if (!waiting) void catchUp(from, turnId);
+    const before = held.get(turnId);
+    const waiting: Held = before ?? {
+      from,
+      frames: [],
+      bytes: 0,
+      lastSeq: 0,
+      ended: false,
+      cut: false,
+    };
+    const { seq } = frame;
+    if (frame.type === "acp.update" && typeof seq === "number") {
+      if (seq <= waiting.lastSeq) return;
+      waiting.lastSeq = seq;
+    }
+    waiting.from = from;
+    keep(waiting, frame);
+    if (!before) {
+      held.set(turnId, waiting);
+      void catchUp(from, turnId);
+    }
     const requestId = text(frame.requestId);
     if (frame.type !== "acp.permission.request" || !requestId) return;
     turn.requests.add(requestId);
     requestTurn.set(requestKey(turn, requestId), turnId);
     if (turn.status === "awaiting" || (await setStatus(turn, "awaiting")))
-      deps.permission?.(turn.row, frame);
+      deps.permission?.(turn.row, frame, (said) => {
+        const note = { type: ACP_SAID, text: said };
+        if (held.get(turnId) === waiting) keep(waiting, note);
+        else deliver(turnId, note);
+      });
   }
+
+  function keep(waiting: Held, frame: Frame) {
+    const { frames } = waiting;
+    const end = frame.type === "acp.turn.end";
+    if (end && waiting.ended) return;
+    const bytes = JSON.stringify(frame).length;
+    // Nothing comes after the end.
+    frames.splice(waiting.ended ? -1 : frames.length, 0, { frame, bytes });
+    waiting.bytes += bytes;
+    if (end) waiting.ended = true;
+    while (frames.length > HELD_KEPT || waiting.bytes > HELD_BYTES_KEPT) {
+      const oldest = frames.findIndex(
+        (each) => each.frame.type === "acp.update",
+      );
+      if (oldest === -1) return;
+      waiting.bytes -= frames.splice(oldest, 1)[0]?.bytes ?? 0;
+      if (waiting.cut) continue;
+      waiting.cut = true;
+      frames.unshift({ frame: { type: ACP_SAID, text: HELD_CUT }, bytes: 0 });
+    }
+  }
+
+  /** The computer is done with it, and what it said waits for the conversation (see the header). */
+  const doneThere = (turnId: string) => held.get(turnId)?.ended === true;
+
+  /**
+   * Another server's run follows it: that one is to have its frames, so the computer is to dial again. Not
+   * soon after this server started: then it may as well be a run of the one before it, which is gone.
+   */
+  const followedElsewhere = (turnId: string, error: ConversationTaken) =>
+    error.byItsOwnRun &&
+    Date.now() - startedAt > runStaleMs &&
+    Date.now() - (leftAt.get(turnId) ?? 0) > LEAVING_MS;
 
   /** Tries until nothing is held for this turn any more: a run follows it, or it is over. */
   async function catchUp(from: DispatchTarget, turnId: string) {
@@ -750,31 +863,26 @@ export function createAcpRelay(deps: AcpRelayDeps): AcpRelay {
     }
   }
 
-  /** A run follows the turn: it gets what was held for it, as if it came now. */
+  /**
+   * A run follows the turn: it gets what was held for it, as if it came now. What cannot be taken in stays
+   * held, with all that came after it, and is tried again (`catchUp`): the device may have let go of it.
+   */
   async function release(turnId: string) {
     const waiting = held.get(turnId);
     if (!waiting) return;
-    releasing.add(turnId);
-    held.delete(turnId);
-    try {
-      for (const frame of waiting.frames) {
-        // Asked and answered meanwhile.
-        if (
-          frame.type === "acp.permission.request" &&
-          !known.get(turnId)?.requests.has(text(frame.requestId) ?? "")
-        )
-          continue;
-        await onTurnFrame(waiting.from, frame);
-      }
-    } catch (error) {
-      // As if it had come now: the device sends it again, and nothing that came after it is taken in.
-      const { connectionId } = waiting.from;
-      if (connectionId) remember(missedOn, turnId, connectionId, CANCELS_KEPT);
-      notTakenIn(waiting.from);
-      throw error;
-    } finally {
-      releasing.delete(turnId);
+    for (let next = waiting.frames[0]; next; next = waiting.frames[0]) {
+      const { frame, bytes } = next;
+      if (frame.type === ACP_SAID) deliver(turnId, frame);
+      // Not one that was asked and answered meanwhile.
+      else if (
+        frame.type !== "acp.permission.request" ||
+        known.get(turnId)?.requests.has(text(frame.requestId) ?? "")
+      )
+        await onTurnFrame(waiting.from, frame, true);
+      waiting.frames.shift();
+      waiting.bytes -= bytes;
     }
+    if (held.get(turnId) === waiting) held.delete(turnId);
   }
 
   /**
@@ -852,7 +960,12 @@ export function createAcpRelay(deps: AcpRelayDeps): AcpRelay {
   const arrived = (turn: Turn) =>
     turn.status === "queued" || turn.status === "sent";
 
-  async function onTurnFrame(from: AcpFrameSource, frame: Frame) {
+  /** `released`: it was held, and it is its turn now. */
+  async function onTurnFrame(
+    from: AcpFrameSource,
+    frame: Frame,
+    released = false,
+  ) {
     const type = frame.type as string;
     const agentId = text(frame.agentId);
     const threadId = text(frame.threadId);
@@ -887,11 +1000,16 @@ export function createAcpRelay(deps: AcpRelayDeps): AcpRelay {
     if (replay && followed(turnId) && !replayWanted(turn, frame.seq as number))
       return;
     // Behind those that came before it.
-    if (held.has(turnId)) return hold(from, turn, frame);
+    if (!released && held.has(turnId)) return hold(from, turn, frame);
     try {
       if (!(await followSoon(from, turn))) return;
     } catch (error) {
-      if (!(error instanceof ConversationTaken)) throw error;
+      if (
+        released ||
+        !(error instanceof ConversationTaken) ||
+        followedElsewhere(turnId, error)
+      )
+        throw error;
       return hold(from, turn, frame);
     }
     if (replay) {
@@ -959,7 +1077,12 @@ export function createAcpRelay(deps: AcpRelayDeps): AcpRelay {
         : frame.stopReason === "cancelled"
           ? "cancelled"
           : "done";
-    await finish(turn, status, frame);
+    await finish(
+      turn,
+      status,
+      frame,
+      status === "interrupted" ? { why: "stopped" } : {},
+    );
   }
 
   /** `acp.session`, or an `acp.error` of an open: to the lane's turns that are not over. */
@@ -1024,18 +1147,27 @@ export function createAcpRelay(deps: AcpRelayDeps): AcpRelay {
         // Still working on the device: somebody here follows it from now on, or it is stopped.
         try {
           await follow(from, turn);
-          await release(row.turnId);
         } catch (error) {
           // The heartbeats and its own frames try again.
-          if (!(error instanceof ConversationTaken)) throw error;
+          if (
+            !(error instanceof ConversationTaken) ||
+            followedElsewhere(row.turnId, error)
+          )
+            throw error;
+          continue;
         }
+        await release(row.turnId).catch((error: unknown) => {
+          // Given up on: the job stops here. Otherwise `catchUp` tries again.
+          if (error instanceof RelayJobTimeout) throw error;
+        });
         continue;
       }
       if (state === "ended") {
         pending.set(row.turnId, ENDED_GRACE_BEATS);
         continue;
       }
-      if (truncated || starting.has(row.turnId)) continue;
+      if (truncated || starting.has(row.turnId) || doneThere(row.turnId))
+        continue;
       const prompted = promptedOn.get(row.turnId);
       if (from.connectionId !== undefined && prompted === from.connectionId)
         continue;
@@ -1170,13 +1302,14 @@ export function createAcpRelay(deps: AcpRelayDeps): AcpRelay {
   }
 
   /**
-   * `cancelTurn`. `again`: the device is told whatever it was told before on this connection. `leaving`:
+   * `cancelTurn`. `again`: the device is told whatever it was told before on this connection. `removed`:
    * because its computer was taken away.
    */
   async function cancelRow(
     tenantId: string,
     turnId: string,
-    { again = false, leaving = false }: { again?: boolean; leaving?: boolean },
+    why: "cancelled" | "paused" | "removed",
+    again = false,
   ): Promise<AcpCancelOutcome> {
     const found = await turns.get(tenantId, turnId);
     if (!found) return "missing";
@@ -1186,13 +1319,15 @@ export function createAcpRelay(deps: AcpRelayDeps): AcpRelay {
       async (): Promise<AcpCancelOutcome> => {
         const row = await turns.get(tenantId, turnId);
         if (!row) return "missing";
-        if (isFinalAcpTurnStatus(row.status)) return "over";
+        if (isFinalAcpTurnStatus(row.status) || doneThere(turnId))
+          return "over";
         const turn = known.get(turnId) ?? fromRow(row);
         // On the device already (or being started there): it is told to stop.
         if (row.status !== "queued")
           cancelOnDevice(target, turn, again && !stopping.has(turnId));
-        const gone = row.status === "queued" ? "unstarted" : "removed";
-        await endCancelled(turn, { why: leaving ? gone : "cancelled" });
+        await endCancelled(turn, {
+          why: why === "removed" && row.status === "queued" ? "unstarted" : why,
+        });
         return turn.status === "cancelled" ? "cancelled" : "over";
       },
       false,
@@ -1252,6 +1387,7 @@ export function createAcpRelay(deps: AcpRelayDeps): AcpRelay {
           const left = (runs.get(turnId) ?? 1) - 1;
           if (left > 0) runs.set(turnId, left);
           else runs.delete(turnId);
+          remember(leftAt, turnId, Date.now(), FINALS_KEPT);
         }
       };
     },
@@ -1310,7 +1446,7 @@ export function createAcpRelay(deps: AcpRelayDeps): AcpRelay {
 
     backAt: (target) => back.get(keyOf(target)),
 
-    holds: (turnId) => held.has(turnId) || releasing.has(turnId),
+    holds: (turnId) => held.has(turnId),
 
     async followAgain(target, turnId) {
       // The message it made way for only says that it waits: the conversation is free in a moment.
@@ -1336,13 +1472,15 @@ export function createAcpRelay(deps: AcpRelayDeps): AcpRelay {
         const active = await store.activeForDevice(tenantId, deviceId);
         // Too late: the connection there is now may be another one.
         if (Date.now() < until) {
-          for (const row of active) cancelOnDevice(target, row);
+          for (const row of active)
+            if (!doneThere(row.turnId)) cancelOnDevice(target, row);
           // The rows may be over already: another server took the device away.
           for (const turn of known.values())
             if (
               turn.tenantId === tenantId &&
               turn.deviceId === deviceId &&
-              turn.status !== "queued"
+              turn.status !== "queued" &&
+              !doneThere(turn.turnId)
             )
               cancelOnDevice(target, turn);
         }
@@ -1353,10 +1491,10 @@ export function createAcpRelay(deps: AcpRelayDeps): AcpRelay {
           const open = [
             ...(await store.queuedForDevice(tenantId, deviceId)),
             ...(await store.activeForDevice(tenantId, deviceId)),
-          ];
+          ].filter((row) => !doneThere(row.turnId));
           if (open.length === 0) return;
           for (const row of open)
-            await cancelRow(tenantId, row.turnId, { leaving: true });
+            await cancelRow(tenantId, row.turnId, "removed");
         } while (Date.now() < until);
       };
       // It is not let back in to hear it later, so one failed read is not the end of it.
@@ -1382,8 +1520,8 @@ export function createAcpRelay(deps: AcpRelayDeps): AcpRelay {
       return resume(target, true);
     },
 
-    cancelTurn(tenantId, turnId) {
-      return cancelRow(tenantId, turnId, { again: true });
+    cancelTurn(tenantId, turnId, why = "cancelled") {
+      return cancelRow(tenantId, turnId, why, true);
     },
 
     async drain(target) {

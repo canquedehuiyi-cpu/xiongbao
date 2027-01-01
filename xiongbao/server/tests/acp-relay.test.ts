@@ -1028,10 +1028,17 @@ describe("acp relay: turns nobody here follows", () => {
   function orphans(
     adopt: "run" | "impossible" | "throws" | "taken" | "none" = "run",
     jobTimeoutMs?: number,
+    runStaleMs?: number,
   ) {
     const adopted: AcpTurnRow[] = [];
     const runFrames: Frame[] = [];
-    const permissions: { row: AcpTurnRow; frame: Frame }[] = [];
+    const permissions: {
+      row: AcpTurnRow;
+      frame: Frame;
+      say?: (text: string) => void;
+    }[] = [];
+    /** What ended each of `closed`, where the computer did not. */
+    const whys: (string | undefined)[] = [];
     const closed: {
       turnId: string;
       runRef?: string;
@@ -1047,7 +1054,9 @@ describe("acp relay: turns nobody here follows", () => {
       suspended: "no" | "yes" | "unknown" | "never";
       /** Whether its owner took the device away. */
       removed: boolean;
-    } = { adopt, gate: null, suspended: "no", removed: false };
+      /** Whether it is the turn's own run that has the conversation (`taken`). */
+      own: boolean;
+    } = { adopt, gate: null, suspended: "no", removed: false, own: false };
     const t = setup({
       deps: () => ({
         ...(mode.adopt === "none"
@@ -1058,7 +1067,7 @@ describe("acp relay: turns nobody here follows", () => {
                 if (mode.gate) await mode.gate;
                 if (mode.adopt === "throws") throw new Error("thread mid-run");
                 if (mode.adopt === "taken")
-                  throw new ConversationTaken("thread mid-run");
+                  throw new ConversationTaken("thread mid-run", mode.own);
                 if (mode.adopt === "impossible") return false;
                 t.relay.subscribe(
                   row.turnId,
@@ -1070,9 +1079,10 @@ describe("acp relay: turns nobody here follows", () => {
                 return true;
               },
             }),
-        permission: (row: AcpTurnRow, frame: Frame) =>
-          permissions.push({ row, frame }),
+        permission: (row, frame, say) =>
+          permissions.push({ row, frame, ...(say ? { say } : {}) }),
         closed: async (turn, info) => {
+          whys.push(turn.why);
           closed.push({
             turnId: turn.turnId,
             ...(turn.runRef ? { runRef: turn.runRef } : {}),
@@ -1094,6 +1104,7 @@ describe("acp relay: turns nobody here follows", () => {
           return mode.removed;
         },
         ...(jobTimeoutMs ? { jobTimeoutMs } : {}),
+        ...(runStaleMs ? { runStaleMs } : {}),
       }),
     });
     const running = async (
@@ -1114,7 +1125,16 @@ describe("acp relay: turns nobody here follows", () => {
       if (status !== "queued")
         await t.turns.setStatus(target.tenantId, turnId, status);
     };
-    return { ...t, adopted, runFrames, permissions, closed, mode, running };
+    return {
+      ...t,
+      adopted,
+      runFrames,
+      permissions,
+      closed,
+      whys,
+      mode,
+      running,
+    };
   }
   const cancels = (down: Frame[]) =>
     down.filter((frame) => frame.type === "acp.cancel");
@@ -1769,6 +1789,18 @@ describe("acp relay: turns nobody here follows", () => {
     expect(cancels(t.down)).toEqual([]);
   });
 
+  test("the conversation is free by the time the next word comes: it does not overtake the one that is kept", async () => {
+    const t = orphans("taken");
+    await t.running("turn-1");
+    t.relay.fromRunner(t.from(), update("turn-1", 1));
+    expect(await t.relay.drain(t.from())).toBeTrue();
+    t.mode.adopt = "run";
+    t.relay.fromRunner(t.from(), update("turn-1", 2));
+    expect(await t.relay.drain(t.from())).toBeTrue();
+    await t.relay.followAgain(target, "turn-1");
+    expect(seqs(t.runFrames)).toEqual([1, 2]);
+  });
+
   test("nobody asks for what is kept: its run gets it on its own once the conversation is free, also an end listed by the inventory", async () => {
     const t = orphans("taken");
     await t.running("turn-1");
@@ -1793,6 +1825,204 @@ describe("acp relay: turns nobody here follows", () => {
       "acp.turn.end",
     ]);
     expect(t.statusOf("turn-1")).toBe("done");
+  });
+
+  /** A turn that is done on its computer, which has let go of it, while another run has its conversation. */
+  async function doneThere() {
+    const t = orphans("taken");
+    await t.running("turn-1");
+    t.relay.fromRunner(t.from(), update("turn-1", 1));
+    t.relay.fromRunner(t.from(), end("turn-1"));
+    expect(await t.relay.drain(t.from())).toBeTrue();
+    return t;
+  }
+  for (const [what, happens] of [
+    [
+      "its employee is paused",
+      async (t) =>
+        expect(
+          await t.relay.cancelTurn(target.tenantId, "turn-1", "paused"),
+        ).toBe("over"),
+    ],
+    [
+      "its person stops it",
+      async (t) =>
+        expect(await t.relay.cancelTurn(target.tenantId, "turn-1")).toBe(
+          "over",
+        ),
+    ],
+    [
+      "its computer's program starts again without it",
+      async (t) => {
+        t.relay.fromRunner(t.from("conn-2"), inventory([]));
+        expect(await t.relay.drain(t.from("conn-2"))).toBeTrue();
+      },
+    ],
+    [
+      "its computer is taken away",
+      async (t) => {
+        t.mode.removed = true;
+        const began = Date.now();
+        await t.relay.leave(target);
+        // Nothing to wait for: the connection is not kept open over it.
+        expect(Date.now() - began).toBeLessThan(1_500);
+      },
+    ],
+  ] as [string, (t: Awaited<ReturnType<typeof doneThere>>) => Promise<void>][])
+    test(`done there, and ${what} before its conversation is free: what it said comes all the same`, async () => {
+      const t = await doneThere();
+      await happens(t);
+      expect(t.closed).toEqual([]);
+      t.mode.adopt = "run";
+      await t.relay.followAgain(target, "turn-1");
+      expect(t.runFrames.map(({ type, seq }) => seq ?? type)).toEqual([
+        1,
+        "acp.turn.end",
+      ]);
+      expect(t.statusOf("turn-1")).toBe("done");
+      expect(cancels(t.down)).toEqual([]);
+    });
+
+  test("the database fails as what was kept is handed over: nothing of it is lost, and the connection stays", async () => {
+    const t = await doneThere();
+    t.mode.adopt = "run";
+    const setStatus = t.turns.setStatus.bind(t.turns);
+    let failures = 1;
+    t.turns.setStatus = async (...args) => {
+      if (args[2] === "done" && failures-- > 0)
+        throw new Error("the database is away");
+      return setStatus(...args);
+    };
+    while (t.relay.holds("turn-1")) await Bun.sleep(20);
+    expect(failures).toBeLessThan(1);
+    expect(t.runFrames.map(({ type, seq }) => seq ?? type)).toEqual([
+      1,
+      "acp.turn.end",
+    ]);
+    expect(t.statusOf("turn-1")).toBe("done");
+    expect(await t.relay.drain(t.from())).toBeTrue();
+  });
+
+  test("the computer connects again while its words are kept: they are kept once, and past the limit the oldest go and that is said, not the connection", async () => {
+    const t = orphans("taken");
+    await t.running("turn-1");
+    const words = 10_001;
+    for (const connection of ["conn-1", "conn-2"]) {
+      for (let seq = 1; seq <= words; seq += 1)
+        t.relay.fromRunner(t.from(connection), update("turn-1", seq));
+      expect(await t.relay.drain(t.from(connection))).toBeTrue();
+    }
+    t.relay.fromRunner(t.from("conn-2"), end("turn-1"));
+    expect(await t.relay.drain(t.from("conn-2"))).toBeTrue();
+    t.mode.adopt = "run";
+    await t.relay.followAgain(target, "turn-1");
+    // The end is one of them, and what is said of those that went.
+    expect(seqs(t.runFrames)).toEqual(
+      Array.from({ length: words - 3 }, (_, at) => at + 4),
+    );
+    expect(t.runFrames[0]?.type).toBe("acp.said");
+    expect(t.runFrames.filter(({ type }) => type === "acp.said")).toHaveLength(
+      1,
+    );
+    expect(t.statusOf("turn-1")).toBe("done");
+  });
+
+  test("so large that few of them are kept: the newest are", async () => {
+    const t = orphans("taken");
+    await t.running("turn-1");
+    const large = "x".repeat(5 * 1024 * 1024);
+    for (let seq = 1; seq <= 8; seq += 1)
+      t.relay.fromRunner(t.from(), { ...update("turn-1", seq), large });
+    expect(await t.relay.drain(t.from())).toBeTrue();
+    t.mode.adopt = "run";
+    await t.relay.followAgain(target, "turn-1");
+    expect(seqs(t.runFrames)).toEqual([3, 4, 5, 6, 7, 8]);
+  });
+
+  test("its own run has the conversation on another server: that one is to have its frames, so the computer dials again", async () => {
+    const t = orphans("taken", undefined, 50);
+    t.mode.own = true;
+    await t.running("turn-1");
+    await Bun.sleep(60);
+    t.relay.fromRunner(t.from(), update("turn-1", 1));
+    expect(await t.relay.drain(t.from())).toBeFalse();
+    expect(t.relay.holds("turn-1")).toBeFalse();
+    t.relay.fromRunner(
+      t.from("conn-2"),
+      inventory([{ turnId: "turn-1", state: "running" }]),
+    );
+    expect(await t.relay.drain(t.from("conn-2"))).toBeFalse();
+    // The run here has just let go of it, and is handing in what it had.
+    t.relay.subscribe("turn-1", () => undefined, { run: true })();
+    t.relay.fromRunner(t.from("conn-3"), update("turn-1", 1));
+    expect(await t.relay.drain(t.from("conn-3"))).toBeTrue();
+    expect(t.relay.holds("turn-1")).toBeTrue();
+  });
+
+  test("its own run seems to have the conversation just after this server started: that is the one before it, and its words are kept", async () => {
+    const t = orphans("taken");
+    t.mode.own = true;
+    await t.running("turn-1");
+    t.relay.fromRunner(t.from(), update("turn-1", 1));
+    expect(await t.relay.drain(t.from())).toBeTrue();
+    expect(t.relay.holds("turn-1")).toBeTrue();
+  });
+
+  test("what is said of what it asks while its words are kept comes before its end, and straight to its run once one follows it", async () => {
+    const t = orphans("taken");
+    await t.running("turn-1");
+    t.relay.fromRunner(t.from(), update("turn-1", 1));
+    t.relay.fromRunner(t.from(), permissionRequest("turn-1"));
+    t.relay.fromRunner(t.from(), end("turn-1"));
+    expect(await t.relay.drain(t.from())).toBeTrue();
+    const say = t.permissions[0]?.say;
+    say?.("refused");
+    t.mode.adopt = "run";
+    await t.relay.followAgain(target, "turn-1");
+    expect(
+      t.runFrames
+        .map(({ type, seq, text }) => text ?? seq ?? type)
+        .filter((each) => each !== "acp.permission.request"),
+    ).toEqual([1, "refused", "acp.turn.end"]);
+    say?.("and again");
+    expect(t.runFrames.at(-1)?.text).toBe("and again");
+  });
+
+  test("nobody here can go on with it, its account was cut, its employee was paused, it stopped over there: whoever closes its card is told which", async () => {
+    const t = orphans("impossible");
+    for (const turnId of ["left", "cut", "paused"]) await t.running(turnId);
+    const cut = t.turns.rows.find(({ turnId }) => turnId === "cut");
+    Object.assign(cut?.prompt ?? {}, { accountCut: true });
+    for (const turnId of ["left", "cut"])
+      t.relay.fromRunner(t.from(), update(turnId, 1));
+    await t.relay.cancelTurn(target.tenantId, "paused", "paused");
+    expect(await t.settle()).toBeTrue();
+    expect(t.closed.map(({ turnId }, at) => [turnId, t.whys[at]])).toEqual([
+      ["left", "left"],
+      ["cut", undefined],
+      ["paused", "paused"],
+    ]);
+    const alone = orphans("none");
+    await alone.running("turn-1");
+    alone.relay.fromRunner(alone.from(), end("turn-1", { interrupted: true }));
+    expect(await alone.settle()).toBeTrue();
+    expect(alone.whys).toEqual(["stopped"]);
+  });
+
+  test("ended in an error over there: its run is not told that it is done", async () => {
+    const t = orphans();
+    await t.running("turn-1");
+    let told = false;
+    t.relay.subscribe("turn-1", () => undefined, {
+      run: true,
+      done: () => {
+        told = true;
+      },
+    });
+    t.relay.fromRunner(t.from(), end("turn-1", { stopReason: "error" }));
+    expect(await t.settle()).toBeTrue();
+    expect(t.statusOf("turn-1")).toBe("done");
+    expect(told).toBeFalse();
   });
 
   test("ended in an error over there: whoever closes its card is told, and the turn says so afterwards", async () => {

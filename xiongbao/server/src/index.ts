@@ -1164,8 +1164,11 @@ await startupLifecycle.run(async (startup) => {
     suspended: (tenantId) => isAccessRevoked(database, tenantId),
     removed: async (target) => !(await deviceStore.isRegistered(target)),
     // A permission request no run carries still reaches its hirer.
-    permission: (row, frame) => {
-      void acpPermissionBridge?.onRequest(acpPermissionRequestOf(row, frame));
+    permission: (row, frame, say) => {
+      void acpPermissionBridge?.onRequest({
+        ...acpPermissionRequestOf(row, frame),
+        ...(say ? { say } : {}),
+      });
     },
     closed: externalTurnClosed,
   });
