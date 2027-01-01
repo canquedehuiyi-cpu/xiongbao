@@ -3,22 +3,33 @@ import { randomUUID } from "node:crypto";
 import { ɵGLOBAL_STORE } from "@copilotkit/runtime/v2";
 import { and, asc, eq, isNull, sql } from "drizzle-orm";
 import { createActivityStore } from "../src/activity/activity";
-import { createDroppedTurnNotices } from "../src/agents/acp/account-cut";
+import {
+  createDroppedTurnNotices,
+  takeBackAcpTurns,
+} from "../src/agents/acp/account-cut";
 import {
   createAcpSessionHints,
   createAcpTurnStarter,
   deviceAcpAgentFor,
   useDeviceAcp,
 } from "../src/agents/acp/agent";
-import { createLeftWork, endOnCard } from "../src/agents/acp/left-work";
+import { cancelExternalTurns } from "../src/agents/acp/delivery";
+import {
+  closeInterruptedCard,
+  closesAbandoned,
+  closesTurns,
+  createLeftWork,
+  endOnCard,
+  LEFT_WORK,
+} from "../src/agents/acp/left-work";
 import { type AcpRelay, createAcpRelay } from "../src/agents/acp/relay";
-import { createAcpTurnStore } from "../src/agents/acp/turns";
+import { type AcpTurnStore, createAcpTurnStore } from "../src/agents/acp/turns";
 import { createHandoffDesk } from "../src/agents/handoff";
 import {
+  bringHomeWhatIsOwed,
   endedUnfollowed,
-  endHandedWork,
+  endWorkUnderWay,
   handedWorkComesBack,
-  NEVER_BEGUN,
   sayWhereTurnWasAsked,
   startHandoffDelivery,
 } from "../src/agents/handoff-wiring";
@@ -45,11 +56,15 @@ import { createDeviceChannel } from "../src/devices/channel";
 import { createDeviceQueue } from "../src/devices/queue";
 import { createThreadResultPoster } from "../src/devices/queued-results";
 import { createDeviceStore } from "../src/devices/store";
+import { interruptStaleRuns } from "../src/recovery/interrupted-runs";
+import { createCardTurns } from "../src/tasks/card-turns";
 import { createDelivery } from "../src/tasks/delivery";
+import { createNudgeRuns } from "../src/tasks/nudge-run";
 import { createTaskProjector } from "../src/tasks/projector";
 import { runAsTenant } from "../src/tenant/context";
 import { PostgresAgentRunner } from "../src/threads/postgres-runner";
 import { createWorkQueue, WORK_OFFERED_TOPIC } from "../src/work/queue";
+import { QUEUED_CUT_REASON } from "../src/xiongbao-account/sign-in";
 import { TEST_POOL, testDatabaseUrl } from "./support/database";
 
 /**
@@ -109,51 +124,93 @@ const clear = () =>
 await clear();
 /** Conversations whose person is in a run there just now. */
 const busy = new Set<string>();
+/** What a test puts in the way, until it takes it out again: none of it is there for the next test. */
+const inTheWay: {
+  /** Before a hop's work is given out. */
+  history?: () => Promise<unknown>;
+  /** While what a run was told at its end is handed in. */
+  handIn?: () => Promise<unknown>;
+  /** Instead of the turns the employee's run asks for its turn. */
+  turns?: Partial<AcpTurnStore>;
+  /** Around a transaction of the delivery. */
+  transaction?: (run: () => Promise<unknown>) => Promise<unknown>;
+  /** As the delivery writes down that a hop is over. */
+  finish?: () => void;
+} = {};
+const lost = () => {
+  throw new Error("the connection to the database was lost");
+};
+/** The delivery's own database. */
+const delivering = new Proxy(database, {
+  get(target, key) {
+    const value = Reflect.get(target, key);
+    if (key === "transaction" && inTheWay.transaction) {
+      const around = inTheWay.transaction;
+      return (...work: Parameters<typeof database.transaction>) =>
+        around(() => target.transaction(...work));
+    }
+    if (key === "update" && inTheWay.finish) {
+      const { finish } = inTheWay;
+      return (table: typeof workItems) => ({
+        set: (row: Record<string, unknown>) => {
+          if (table === workItems && "finishedAt" in row) finish();
+          return target.update(table).set(row);
+        },
+      });
+    }
+    return typeof value === "function" ? value.bind(target) : value;
+  },
+});
 /** What a group was told: a conversation that maps to no channel of its own is a group's. */
 const toldGroups: { threadId: string; agentId: string; text: string }[] = [];
-await startHandoffDelivery({
-  config: {
-    databaseUrl: testDatabaseUrl(),
-    keyEncryptionKey: Buffer.alloc(32, 7).toString("base64"),
-  },
-  database,
-  bootAuditStore: { insert: async () => undefined },
-  actorFor: async (id: string) => ({ id, role: "user" }),
-  copilotRuntime: {
-    agentFor: async ({
-      actor,
-      botId,
-    }: {
-      actor: { id: string };
-      botId: string;
-    }) => {
-      const employee = await loadDeviceAcpEmployee(database, botId);
-      return employee && deviceAcpAgentFor(employee, { tenantId: actor.id });
+const delivers = (at: typeof startup) =>
+  startHandoffDelivery({
+    config: {
+      databaseUrl: testDatabaseUrl(),
+      keyEncryptionKey: Buffer.alloc(32, 7).toString("base64"),
     },
-    history: async () => [],
-    threadLock: {
-      acquire: async (run: { runId: string; threadId: string }) =>
-        busy.has(run.threadId) ? null : { runId: run.runId },
-      renew: async () => undefined,
-      release: async () => undefined,
+    database: delivering,
+    bootAuditStore: { insert: async () => undefined },
+    actorFor: async (id: string) => ({ id, role: "user" }),
+    copilotRuntime: {
+      agentFor: async ({
+        actor,
+        botId,
+      }: {
+        actor: { id: string };
+        botId: string;
+      }) => {
+        const employee = await loadDeviceAcpEmployee(database, botId);
+        return employee && deviceAcpAgentFor(employee, { tenantId: actor.id });
+      },
+      history: async () => {
+        await inTheWay.history?.();
+        return [];
+      },
+      threadLock: {
+        acquire: async (run: { runId: string; threadId: string }) =>
+          busy.has(run.threadId) ? null : { runId: run.runId },
+        renew: async () => undefined,
+        release: async () => undefined,
+      },
+      threadRunner: () => threadRunner,
     },
-    threadRunner: () => threadRunner,
-  },
-  board,
-  threadIdentity: { mint: () => randomUUID() },
-  groupConversations: {
-    announceHandoff: async (line: (typeof toldGroups)[number]) =>
-      void toldGroups.push(line),
-  },
-  channelStore: {
-    signalWork: async () => undefined,
-    signalBusy: async () => undefined,
-    recordActivity: async () => undefined,
-  },
-  say: (line: Parameters<typeof sayAsBot>[0]) => sayAsBot(line),
-  hopWaitsMs: HOP_WAITS_MS,
-  startup,
-} as unknown as Parameters<typeof startHandoffDelivery>[0]);
+    board,
+    threadIdentity: { mint: () => randomUUID() },
+    groupConversations: {
+      announceHandoff: async (line: (typeof toldGroups)[number]) =>
+        void toldGroups.push(line),
+    },
+    channelStore: {
+      signalWork: async () => undefined,
+      signalBusy: async () => undefined,
+      recordActivity: async () => undefined,
+    },
+    say: (line: Parameters<typeof sayAsBot>[0]) => sayAsBot(line),
+    hopWaitsMs: HOP_WAITS_MS,
+    startup: at,
+  } as unknown as Parameters<typeof startHandoffDelivery>[0]);
+await delivers(startup);
 const turns = createAcpTurnStore(database);
 const comesBack = handedWorkComesBack(database);
 const starterOn = (runner: PostgresAgentRunner) =>
@@ -162,17 +219,7 @@ const starterOn = (runner: PostgresAgentRunner) =>
     turns,
     runner,
     employeeFor: (row) => loadDeviceAcpEmployee(database, row.agentId),
-    abandoned: async (row, runRef) => {
-      if (runRef)
-        await board.finished({
-          tenantId: row.tenantId,
-          runRef,
-          failed: true,
-          onlyUnsettled: true,
-        });
-      if (runRef)
-        await comesBack({ tenantId: row.tenantId, runRef, text: NEVER_BEGUN });
-    },
+    abandoned: (row, runRef) => closesAbandoned(closed)(row, runRef),
     announce: async (answer) => void (await comesBack(answer)),
   });
 let startAcpTurn = starterOn(threadRunner);
@@ -215,10 +262,17 @@ const closeLeftWork = createLeftWork({
   say: sayAsBot,
   sayAgainMs: 50,
 });
+const closed = closesTurns({
+  board,
+  expire: () => undefined,
+  leftWork: closeLeftWork,
+});
 
 const hired: string[] = [];
 beforeEach(async () => {
   toldGroups.length = 0;
+  for (const what of Object.keys(inTheWay))
+    delete inTheWay[what as keyof typeof inTheWay];
   await clear();
 });
 afterAll(async () => {
@@ -281,26 +335,27 @@ async function scene(name: string, turnTimeoutMs?: number) {
       startQueuedTurn: (row) => startAcpTurn(row),
       adoptTurn: (row) => startAcpTurn.adopt(row),
       removed: async (to) => !(await store.isRegistered(to)),
-      closed: async (turn, { followed }) => {
-        if (!followed && turn.runRef)
-          await board.finished({
-            tenantId: turn.tenantId,
-            runRef: turn.runRef,
-            failed: turn.status !== "done",
-            onlyUnsettled: true,
-          });
-        if (!followed) await closeLeftWork(turn);
-      },
+      closed,
       log: () => undefined,
     });
   let relay: AcpRelay = newRelay();
   const installs = () =>
     useDeviceAcp({
       relay,
-      turns,
+      turns: new Proxy(turns, {
+        get: (target, key) =>
+          Reflect.get(inTheWay.turns ?? {}, key) ?? Reflect.get(target, key),
+      }),
       channel,
       sessions: createAcpSessionHints(),
       turnTimeoutMs,
+      delivery: {
+        queued: async () => undefined,
+        opening: async () => undefined,
+        started: async () => undefined,
+        reported: async () => undefined,
+        ended: async () => void (await inTheWay.handIn?.()),
+      },
     } as never);
   installs();
   const activity = createActivityStore(database, {
@@ -430,12 +485,6 @@ async function scene(name: string, turnTimeoutMs?: number) {
     /** The server is another process now: it knows nothing of the runs of the one before. */
     serverRestarts: async () => {
       computer.goesAway();
-      // The runs of the one before are nobody's: their heartbeat is old.
-      await runAsTenant("platform", () =>
-        database.execute(
-          sql`update thread_run_liveness set heartbeat_at = now() - interval '1 hour', status = 'interrupted' where run_id in (select r.id from thread_runs r join threads t on t.id = r.thread_id where t.agent_id = ${codex.id})`,
-        ),
-      );
       const held = ɵGLOBAL_STORE as unknown as {
         peek(threadId: string): object | undefined;
         removeThread(threadId: string, entry: object): void;
@@ -444,6 +493,18 @@ async function scene(name: string, turnTimeoutMs?: number) {
       const entry = held.peek(lane);
       if (entry) held.removeThread(lane, entry);
       const next = new PostgresAgentRunner(database, board);
+      // The runs of the one before are nobody's: their heartbeat is old. Closed as index.ts closes them.
+      await runAsTenant("platform", () =>
+        database.execute(
+          sql`update thread_run_liveness set heartbeat_at = now() - interval '1 hour' where status = 'running' and run_id in (select r.id from thread_runs r join threads t on t.id = r.thread_id where t.agent_id = ${codex.id})`,
+        ),
+      );
+      await interruptStaleRuns({
+        database,
+        closeCard: closeInterruptedCard({ turns, board }),
+        closed: (run) =>
+          next.adoptClosedRun(run.tenantId, run.threadId, run.runId),
+      });
       startAcpTurn = starterOn(next);
       post = createThreadResultPoster({ database, runner: next });
       relay = newRelay();
@@ -493,7 +554,7 @@ async function scene(name: string, turnTimeoutMs?: number) {
       up({ type: "acp.turn.end", ...at(), stopReason });
     },
   };
-  return {
+  const one = {
     id,
     codex,
     threadId,
@@ -539,7 +600,15 @@ async function scene(name: string, turnTimeoutMs?: number) {
       runAsTenant(id, () =>
         database
           .update(acpTurns)
-          .set({ status })
+          .set({ status, updatedAt: sql`now()` })
+          .where(eq(acpTurns.tenantId, id)),
+      ),
+    /** That was a while ago, and whoever was to say it has not. */
+    wasAWhileAgo: () =>
+      runAsTenant(id, () =>
+        database
+          .update(acpTurns)
+          .set({ updatedAt: sql`now() - interval '2 minutes'` })
           .where(eq(acpTurns.tenantId, id)),
       ),
     /** The board's cards for the work, in the order they were filed. */
@@ -555,6 +624,74 @@ async function scene(name: string, turnTimeoutMs?: number) {
             .orderBy(asc(tasks.createdAt))
         ).map(({ status }) => status),
       ),
+    /** The card of the work, as the board and whoever follows it have it. */
+    card: () =>
+      runAsTenant(id, async () => {
+        const [card] = await database
+          .select()
+          .from(tasks)
+          .where(and(eq(tasks.tenantId, id), eq(tasks.source, "handoff")));
+        if (!card) throw new Error("no card was filed");
+        return card;
+      }),
+    /** Its person has the card followed up (跟进). */
+    follows: async () => {
+      const { id: card } = await one.card();
+      const followed = await delivery.track(id, card, `user:${id}`);
+      expect(followed.ok).toBe(true);
+    },
+    /** Another employee of this person's, in a conversation of its own. */
+    another: () =>
+      runAsTenant(id, async () => {
+        const other = { agentId: `${id}-other`, threadId: randomUUID() };
+        await database.insert(agents).values({
+          id: other.agentId,
+          name: "另一位",
+          type: "built_in",
+          configuration: {},
+        });
+        await database.insert(threads).values({
+          id: other.threadId,
+          agentId: other.agentId,
+          messagesSnapshot: [],
+        });
+        await database.insert(threadRuns).values({
+          id: `${other.threadId}-r1`,
+          threadId: other.threadId,
+          agentId: other.agentId,
+        });
+        return other;
+      }),
+    /** Its person gives the card to another employee, through what the page and the chat apps call. */
+    reassigns: async (to: { agentId: string; threadId: string }) => {
+      const runTurn = async () => {
+        throw new Error("no model here");
+      };
+      const deps = { database, runner: threadRunner, runTurn };
+      const rounds = createNudgeRuns({
+        ...deps,
+        turns: createCardTurns({
+          ...deps,
+          cancelExternalTurn: cancelExternalTurns({ turns, relay }),
+        } as unknown as Parameters<typeof createCardTurns>[0]),
+        delivery,
+        coworkerThread: async () => to.threadId,
+      } as unknown as Parameters<typeof createNudgeRuns>[0]);
+      const { id: card } = await one.card();
+      await rounds.reassignTask(id, card, to.agentId, `user:${id}`, {});
+    },
+    /** The hop, as the activity of the employee that does the work shows it. */
+    hop: () =>
+      runAsTenant(id, async () => {
+        const hop = Object.values(await activity.forBot(id, codex.id))
+          .flat()
+          .find(({ kind }) => kind === "handoff");
+        if (!hop) throw new Error("no hop is shown");
+        return hop;
+      }),
+    /** Stop is pressed, from a page that may be old. What it answers. */
+    isToldToStop: (key: string) =>
+      runAsTenant(id, () => activity.stopHandoff(id, codex.id, key)),
     /** What the activity of both employees says of the work. */
     shown: () =>
       runAsTenant(id, async () => {
@@ -584,7 +721,7 @@ async function scene(name: string, turnTimeoutMs?: number) {
         createBotLifecycleStore(
           database,
           undefined,
-          endHandedWork(database, relay),
+          endWorkUnderWay(database, relay),
         ).pause(id, codex.id),
       ),
     /** What of it is still on its way to the conversation, by which try or run. */
@@ -625,6 +762,18 @@ async function scene(name: string, turnTimeoutMs?: number) {
           sql`select pg_notify(${WORK_OFFERED_TOPIC}, 'bot.message')`,
         );
       }),
+    /** A delivery has it, or is about to. */
+    hopIsHeld: () =>
+      runAsTenant(id, async () =>
+        (
+          await database
+            .select({
+              held: sql<boolean>`${workItems.claimedBy} is not null or ${workItems.runAt} <= now()`,
+            })
+            .from(workItems)
+            .where(mine)
+        ).some(({ held }) => held),
+      ),
     hopIsOver: () =>
       runAsTenant(id, async () =>
         (
@@ -643,6 +792,7 @@ async function scene(name: string, turnTimeoutMs?: number) {
         );
       }),
   };
+  return one;
 }
 
 const QUEUED = "小码的电脑现在离线，这件活已排队，电脑回来后自动继续。";
@@ -961,7 +1111,7 @@ test("the employee is dismissed while the work waits for its computer: that it n
   );
   await here.computer.connects();
   await until(async () => (await here.reads()).length > 1);
-  expect(await here.reads()).toEqual([QUEUED, NEVER_BEGUN]);
+  expect(await here.reads()).toEqual([QUEUED, LEFT_WORK.gone]);
   expect(await here.cards()).toEqual(["failed"]);
 }, 30_000);
 
@@ -1067,9 +1217,454 @@ for (const status of ["done", "cancelled"] as const)
     await here.computer.serverRestarts();
     await here.isOver(status);
     await here.hopIsTakenUpAgain();
+    // It may be said any moment by whoever was told.
+    await until(async () => !(await here.hopIsHeld()));
+    await settle(300);
+    expect(await here.hopIsOver()).toBeFalse();
+    expect(await here.reads()).toEqual([]);
+    await here.wasAWhileAgo();
+    await here.minuteLater();
     await until(here.hopIsOver);
     await until(async () => (await here.reads()).length > 0);
     await settle(300);
     expect(here.computer.begun()).toBe(1);
     expect(await here.reads()).toEqual([endedUnfollowed({ status })]);
+    expect(await here.cards()).toEqual([
+      status === "done" ? "awaiting_review" : "failed",
+    ]);
   }, 30_000);
+
+const DONE = "旧项目整理好了";
+/** Work the computer is at, and the hop still waits for it. */
+async function atWork(name: string, turnTimeoutMs?: number) {
+  const here = await scene(name, turnTimeoutMs);
+  await here.computer.connects();
+  await here.handsOver();
+  await until(() => here.computer.begun() === 1);
+  return here;
+}
+
+test("a first try went wrong, and the server goes as the second is at it: done and said, it is not given out a third time", async () => {
+  const here = await atWork("third");
+  here.computer.ends("", "error");
+  await until(async () => (await here.cards())[0] === "failed");
+  await until(async () => !(await here.hopIsHeld()));
+  await here.minuteLater();
+  await until(() => here.computer.begun() === 2);
+  await here.hopIsLeft();
+  await here.computer.serverRestarts();
+  await here.computer.isBack("running");
+  here.computer.ends(DONE);
+  await until(async () => (await here.reads()).length > 0);
+  await here.hopIsTakenUpAgain();
+  await until(here.hopIsOver);
+  await settle(300);
+  expect(here.computer.begun()).toBe(2);
+  expect(await here.reads()).toEqual([DONE]);
+  expect(await here.shown()).toEqual({ completed: ["delivered", "delivered"] });
+}, 30_000);
+
+test("the delivery fails once its work is in the computer's queue, and the work is done from there: not given out again", async () => {
+  const here = await scene("read-fails");
+  await here.computer.connects();
+  inTheWay.turns = {
+    nextForThread: async () => {
+      delete inTheWay.turns;
+      return lost();
+    },
+  };
+  await here.handsOver();
+  await until(async () => !inTheWay.turns && !(await here.hopIsHeld()));
+  await here.computer.beats();
+  await until(() => here.computer.begun() === 1);
+  here.computer.ends(DONE);
+  await until(async () => (await here.reads()).length > 0);
+  await here.minuteLater();
+  await until(here.hopIsOver);
+  await settle(300);
+  expect(here.computer.begun()).toBe(1);
+  expect(await here.reads()).toEqual([DONE]);
+}, 30_000);
+
+test("the work is done in time, and that the hop is over cannot be written down: said, and not given out again", async () => {
+  const here = await atWork("finish-fails");
+  inTheWay.finish = () => {
+    delete inTheWay.finish;
+    lost();
+  };
+  here.computer.ends(DONE);
+  await until(async () => !inTheWay.finish && !(await here.hopIsHeld()));
+  await until(async () => (await here.reads()).length > 0);
+  await here.minuteLater();
+  await until(here.hopIsOver);
+  await settle(300);
+  expect(here.computer.begun()).toBe(1);
+  expect(await here.reads()).toEqual([DONE]);
+  expect(await here.cards()).toEqual(["awaiting_review"]);
+}, 30_000);
+
+test("the hop is over and the work is done, and the server goes before it brings that home: said, and its card says the same", async () => {
+  const here = await longWork("owed");
+  inTheWay.handIn = () => new Promise(() => undefined);
+  here.computer.ends(DONE);
+  await until(async () => (await here.turns())[0] === "done");
+  await here.computer.serverRestarts();
+  delete inTheWay.handIn;
+  const brings = bringHomeWhatIsOwed({ database, board });
+  // Whoever was told it may be about to say it.
+  await brings();
+  await settle(300);
+  expect(await here.reads()).toEqual([STILL]);
+  await here.wasAWhileAgo();
+  expect(await brings()).toBe(1);
+  await until(async () => (await here.reads()).length > 1);
+  expect(await brings()).toBe(0);
+  await settle(300);
+  expect(await here.reads()).toEqual([
+    STILL,
+    endedUnfollowed({ status: "done" }),
+  ]);
+  expect(await here.cards()).toEqual(["awaiting_review"]);
+}, 30_000);
+
+for (const [how, times] of [
+  ["for a moment", 1],
+  ["until it gives up", Number.POSITIVE_INFINITY],
+] as const)
+  test(`the database is gone ${how} as what came of work that outlasted its hop is brought home: it comes`, async () => {
+    const here = await longWork(`write-fails-${times}`);
+    let left: number = times;
+    inTheWay.transaction = async (run) => (left-- > 0 ? lost() : run());
+    here.computer.ends(DONE);
+    await until(async () => (await here.turns())[0] === "done");
+    if (times === 1) await until(async () => (await here.reads()).length > 1);
+    else {
+      await settle(2_000);
+      expect(await here.reads()).toEqual([STILL]);
+      delete inTheWay.transaction;
+      await here.wasAWhileAgo();
+      await bringHomeWhatIsOwed({ database, board })();
+      await until(async () => (await here.reads()).length > 1);
+    }
+    await settle(300);
+    expect(await here.reads()).toEqual([
+      STILL,
+      times === 1 ? DONE : endedUnfollowed({ status: "done" }),
+    ]);
+    expect(here.computer.begun()).toBe(1);
+  }, 30_000);
+
+test("the work is done just as it is put on its way that it still goes on: only the answer is said", async () => {
+  const here = await atWork("crossing");
+  inTheWay.transaction = async (run) => {
+    delete inTheWay.transaction;
+    here.computer.ends(DONE);
+    await until(async () => (await here.onItsWay()).length > 0);
+    return run();
+  };
+  await until(async () => (await here.reads()).length > 0);
+  await until(here.hopIsOver);
+  await settle(500);
+  expect(await here.reads()).toEqual([DONE]);
+}, 30_000);
+
+test("the hop is taken up again as the work is done and not yet brought home: what is said is its answer", async () => {
+  const here = await atWork("handing-in");
+  await here.hopIsLeft();
+  let handedIn: () => void = () => undefined;
+  const handingIn = new Promise<void>((done) => {
+    handedIn = done;
+  });
+  inTheWay.handIn = () => handingIn;
+  here.computer.ends(DONE);
+  await until(async () => (await here.turns())[0] === "done");
+  await here.hopIsTakenUpAgain();
+  await until(async () => !(await here.hopIsHeld()));
+  await settle(300);
+  expect(await here.reads()).toEqual([]);
+  handedIn();
+  await until(async () => (await here.reads()).length > 0);
+  await here.minuteLater();
+  await until(here.hopIsOver);
+  await settle(300);
+  expect(await here.reads()).toEqual([DONE]);
+  expect(await here.cards()).toEqual(["awaiting_review"]);
+}, 30_000);
+
+test("the server starts again while the work goes on: neither its card nor the activity says that it failed", async () => {
+  const here = await longWork("restart-at-it");
+  await here.computer.serverRestarts();
+  expect(await here.cards()).toEqual(["running"]);
+  expect(await here.shown()).toEqual({ inProgress: ["running", "running"] });
+  await here.computer.isBack("running");
+  await settle(300);
+  expect(await here.cards()).toEqual(["running"]);
+  here.computer.ends(DONE);
+  await until(async () => (await here.reads()).length > 1);
+  expect(await here.cards()).toEqual(["awaiting_review"]);
+}, 30_000);
+
+for (const state of ["ended", "running"] as const)
+  test(`work that waited for the computer has its time while that is away again, and it comes back (${state}): said once, and as it is`, async () => {
+    const here = await scene(`waited-limit-${state}`, LIMIT_MS);
+    await here.handsOver();
+    await until(async () => (await here.reads()).length > 0);
+    await here.computer.connects();
+    await until(() => here.computer.begun() === 1);
+    here.computer.goesAway();
+    await settle(LIMIT_MS + 500);
+    expect(await here.reads()).toEqual([QUEUED]);
+    await here.computer.isBack(state);
+    if (state === "ended") here.computer.ends(DONE);
+    else here.computer.says("还在整理");
+    await until(async () => (await here.reads()).length > 1);
+    await settle(300);
+    expect(await here.reads()).toEqual([
+      QUEUED,
+      expect.stringContaining(state === "ended" ? DONE : "还在整理"),
+    ]);
+  }, 30_000);
+
+/** The work is being given out, and is held up before it is in the computer's queue (`where`). */
+async function beingGivenOut(name: string, where: "before" | "while") {
+  const here = await scene(name);
+  await here.computer.connects();
+  let go: () => void = () => undefined;
+  const gate = new Promise<void>((done) => {
+    go = done;
+  });
+  let held = false;
+  const wait = () => {
+    held = true;
+    return gate;
+  };
+  if (where === "before") inTheWay.history = wait;
+  else
+    inTheWay.turns = {
+      enqueue: async (turn) => {
+        await wait();
+        return turns.enqueue(turn);
+      },
+    };
+  await here.handsOver();
+  await until(() => held);
+  return { here, go };
+}
+
+for (const where of ["before", "while"] as const)
+  test(`its person stops it ${where} it is put in the computer's queue: it is not begun, and nothing is said`, async () => {
+    const { here, go } = await beingGivenOut(`stopped-${where}`, where);
+    await here.stops();
+    expect(await here.shown()).toEqual({ completed: ["stopped", "stopped"] });
+    go();
+    await settle(HOP_WAITS_MS + 300);
+    await here.computer.beats();
+    await settle(300);
+    expect(here.computer.begun()).toBe(0);
+    expect((await here.turns()).filter((at) => at !== "cancelled")).toEqual([]);
+    expect(await here.reads()).toEqual([]);
+    expect(await here.shown()).toEqual({ completed: ["stopped", "stopped"] });
+  }, 30_000);
+
+test("its person stops it while 「做完会告诉你」 waits for the conversation: that is not said any more", async () => {
+  const here = await atWork("stopped-unsaid");
+  busy.add(here.threadId);
+  await until(async () => (await here.onItsWay()).length > 0);
+  await here.stops();
+  expect(await here.onItsWay()).toEqual([]);
+  busy.delete(here.threadId);
+  await settle(1_000);
+  expect(await here.reads()).toEqual([]);
+}, 30_000);
+
+test("Stop comes from an old page once the work is done: it is not said to have been stopped", async () => {
+  const here = await atWork("stopped-after");
+  const { id: key } = await here.hop();
+  here.computer.ends(DONE);
+  await until(async () => (await here.reads()).length > 0);
+  expect(await here.isToldToStop(key)).toBeNull();
+  expect(await here.shown()).toEqual({ completed: ["delivered", "delivered"] });
+}, 30_000);
+
+test("the employee is paused while the hop still waits: it ends there, that is said, and it does not begin again by itself", async () => {
+  const here = await atWork("paused-soon");
+  here.computer.says("整理到一半");
+  await here.pauses();
+  await until(here.hopIsOver);
+  await until(async () => (await here.reads()).length > 0);
+  await runAsTenant(here.id, () =>
+    createBotLifecycleStore(database).resume(here.id, here.codex.id),
+  );
+  await here.minuteLater();
+  await settle(500);
+  expect(here.computer.begun()).toBe(1);
+  expect(await here.reads()).toEqual(["小码已经暂停，这件活没有做完。"]);
+  expect(await here.cards()).toEqual(["failed"]);
+  expect(await here.shown()).toEqual({ completed: ["stopped", "stopped"] });
+}, 30_000);
+
+test("the employee is paused while the work waits for its computer: it stays in the queue, and begins once it is resumed", async () => {
+  const here = await scene("paused-queued");
+  await here.handsOver();
+  await until(async () => (await here.reads()).length > 0);
+  await here.pauses();
+  await settle(300);
+  expect(await here.turns()).toEqual(["queued"]);
+  await runAsTenant(here.id, () =>
+    createBotLifecycleStore(database).resume(here.id, here.codex.id),
+  );
+  await here.computer.connects();
+  await until(() => here.computer.begun() === 1);
+  here.computer.ends(DONE);
+  await until(async () => (await here.reads()).length > 1);
+  expect(await here.reads()).toEqual([QUEUED, DONE]);
+}, 30_000);
+
+test("work that had waited for the computer is under way as the employee is paused: it stops there too", async () => {
+  const here = await scene("paused-waited");
+  await here.handsOver();
+  await until(async () => (await here.reads()).length > 0);
+  await here.computer.connects();
+  await until(() => here.computer.begun() === 1);
+  await here.pauses();
+  await until(() => here.computer.cancels.length > 0);
+  await until(async () => (await here.reads()).length > 1);
+  expect(await here.turns()).toEqual(["cancelled"]);
+  expect(await here.reads()).toEqual([
+    QUEUED,
+    "小码已经暂停，这件活没有做完。",
+  ]);
+}, 30_000);
+
+for (const restarted of [false, true])
+  test(`the 熊宝 account is cut after the hop is over (the server started again: ${restarted}): why it stopped is said where it was asked`, async () => {
+    const here = await longWork(`cut-${restarted}`);
+    if (restarted) await here.computer.serverRestarts();
+    await runAsTenant(here.id, () =>
+      takeBackAcpTurns(database, here.id, { keepOwn: false }),
+    );
+    if (restarted) await here.computer.isBack("running");
+    else await threadRunner.stopTenant(here.id, { keepOwn: false });
+    await until(async () => (await here.reads()).length > 1);
+    await settle(300);
+    expect(await here.reads()).toEqual([STILL, QUEUED_CUT_REASON]);
+  }, 30_000);
+
+for (const [how, name] of [
+  ["lost", "followed-lost"],
+  ["removed", "followed-removed"],
+] as const)
+  for (const restarted of [false, true])
+    test(`its card is followed, nobody follows the work any more (the server started again: ${restarted}), and it is ${how}: the card says what the conversation says`, async () => {
+      const here = await longWork(`${name}-${restarted}`, LIMIT_MS);
+      await here.follows();
+      if (restarted) await here.computer.serverRestarts();
+      else {
+        here.computer.goesAway();
+        await settle(LIMIT_MS + 500);
+      }
+      if (how === "lost") await here.computer.isBack("lost");
+      else await here.computer.removed();
+      await until(async () => (await here.reads()).length > 1);
+      await settle(300);
+      const said = expect.stringContaining("请先核对");
+      expect(await here.reads()).toEqual([STILL, said]);
+      expect(await here.card()).toMatchObject({
+        tracked: true,
+        activeRunRef: null,
+        lastError: said,
+      });
+      // Over: there is nothing to stop, and it is not offered.
+      const hop = await here.hop();
+      expect(hop.stoppable).toBeFalse();
+      expect(await here.isToldToStop(hop.id)).toBeNull();
+    }, 30_000);
+
+test("its card is followed and the work is over without a hand-in: Stop is not offered for what nothing can stop", async () => {
+  const here = await longWork("followed-over");
+  await here.follows();
+  expect((await here.hop()).stoppable).toBeTrue();
+  here.computer.ends("做了一半，先这样");
+  await until(async () => (await here.reads()).length > 1);
+  expect((await here.hop()).stoppable).toBeFalse();
+}, 30_000);
+
+test("its card is followed and given to another employee: the first one stops, and it is said of that one, where it was asked", async () => {
+  const here = await longWork("reassigned");
+  await here.follows();
+  const other = await here.another();
+  await here.reassigns(other);
+  await until(() => here.computer.cancels.length > 0);
+  expect(await here.turns()).toEqual(["cancelled"]);
+  await until(async () => (await here.reads()).length > 1);
+  await settle(300);
+  expect(await here.reads()).toEqual([
+    STILL,
+    "这件活换人接手了，小码这边已经停下，没有做完。",
+  ]);
+  const [theirs] = await runAsTenant(here.id, () =>
+    database
+      .select({ messages: threads.messagesSnapshot })
+      .from(threads)
+      .where(eq(threads.id, other.threadId)),
+  );
+  expect(JSON.stringify(theirs?.messages)).not.toContain("这边已经停下");
+}, 30_000);
+
+test("the card is another employee's by the time the work is done: the answer is said where it was asked, as the one that did it", async () => {
+  const here = await longWork("moved-card");
+  await here.follows();
+  const other = await here.another();
+  await delivery.reassign(here.id, (await here.card()).id, {
+    agentId: other.agentId,
+    threadRef: other.threadId,
+    actor: `user:${here.id}`,
+  });
+  here.computer.ends(DONE);
+  await until(async () => (await here.reads()).length > 1);
+  expect(await here.reads()).toEqual([STILL, DONE]);
+  expect(toldGroups.at(-1)).toMatchObject({
+    threadId: here.threadId,
+    agentId: here.codex.id,
+  });
+}, 30_000);
+
+test("another server has the hop before the first has put its work in the queue: given out once", async () => {
+  const closes: (() => unknown)[] = [];
+  const open = <T>(opened: T, close: (opened: T) => unknown) => {
+    closes.push(() => close(opened));
+    return opened;
+  };
+  await delivers({
+    acquire: async (opens, close) => open(await opens(), close),
+    acquireSync: (opens, close) => open(opens(), close),
+  });
+  try {
+    const here = await scene("two-servers");
+    await here.computer.connects();
+    let go: () => void = () => undefined;
+    const gate = new Promise<void>((done) => {
+      go = done;
+    });
+    let asked = 0;
+    inTheWay.history = async () => {
+      asked += 1;
+      if (asked === 1) await gate;
+    };
+    await here.handsOver();
+    await until(() => asked === 1);
+    await here.hopIsTakenUpAgain();
+    await until(() => here.computer.begun() === 1);
+    go();
+    await settle(1_000);
+    here.computer.ends(DONE);
+    await until(async () => (await here.reads()).includes(DONE));
+    await settle(500);
+    expect(here.computer.begun()).toBe(1);
+    expect((await here.reads()).filter((line) => line === DONE)).toEqual([
+      DONE,
+    ]);
+  } finally {
+    for (const close of closes) await close();
+  }
+}, 30_000);

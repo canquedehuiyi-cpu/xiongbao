@@ -527,6 +527,11 @@ export const forEveryone = (reason: string): string =>
     .replace(
       /那台电脑就被移除、换了账号或换了服务器地址，|它用的那台电脑就被移除或换了账号，/g,
       "",
+    )
+    // `LEFT_WORK` (agents/acp/left-work.ts), which may name who had the work (`sayWhereHopWasAsked`).
+    .replace(
+      /这台电脑已经移除，(?=(?:交给[^，。]*的)?这件活停了)|这台电脑就移除了，(?=已经作废)/g,
+      "",
     );
 
 /** 一轮是断开时停下的，没有答完。 */

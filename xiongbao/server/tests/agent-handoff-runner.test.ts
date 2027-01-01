@@ -69,7 +69,10 @@ function runner(options?: {
   /** The one asked is an external employee, and what came of its turn. */
   external?: { waiting?: true; error?: Error };
   /** What is said where that one still has the work from an earlier try. */
-  alreadyAtIt?: (work: HandoffWork, runIds: string[]) => Promise<string | null>;
+  alreadyAtIt?: (
+    work: HandoffWork,
+    runIds: string[],
+  ) => Promise<{ runId: string; text: string } | "soon" | null>;
   /** The lease went to another replica while this one delivered. */
   leaseLost?: boolean;
 }) {
@@ -229,7 +232,7 @@ describe("work for an external employee, which is given out once", () => {
       claimed: [claimed("run-1:abc", 3)],
       alreadyAtIt: async (_work, runIds) => {
         asked.push(runIds);
-        return "还没做完";
+        return { runId: "the-try-that-has-it", text: "还没做完" };
       },
     });
     await sweeper.sweep();
@@ -247,7 +250,8 @@ describe("work for an external employee, which is given out once", () => {
     for (const attempts of [1, 2]) {
       const { runner: sweeper, delivered } = runner({
         claimed: [claimed("run-1:abc", attempts)],
-        alreadyAtIt: async () => (attempts === 1 ? "还没做完" : null),
+        alreadyAtIt: async () =>
+          attempts === 1 ? { runId: "another", text: "还没做完" } : null,
       });
       await sweeper.sweep();
       expect(delivered).toHaveLength(1);

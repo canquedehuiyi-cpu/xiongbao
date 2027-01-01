@@ -174,7 +174,10 @@ export async function writeTakenBack(
         updated_at = now()`);
 }
 
-/** Whether they stopped this very turn (`turn:`), as 「动态」 does with work handed on to another employee. */
+/**
+ * Whether they stopped this very turn (`turn:`), as 「动态」 does with work handed on to another employee; or that
+ * work is given out by another server now, and is not to be begun from here any more (`alreadyAtItFrom`).
+ */
 export async function turnTakenBack(
   handle: Handle,
   tenantId: string,
@@ -388,6 +391,24 @@ function arrangement(
   };
 }
 
+/** Whether the employee was deleted, or every conversation this is one. */
+const deleted = (agentId: string, threadId: string) =>
+  sql`exists (select 1 from ${agentProfiles} where agent_id = ${agentId} and deleted_at is not null)
+    or (select bool_and(${channels.deletedAt} is not null) from ${channels} where ${channels.id} in (
+      select channel_id from ${intelligenceChannelMappings} where thread_id = ${threadId}
+      union all select channel_id from ${groupBotThreads} where thread_id = ${threadId}))`;
+
+/** {@link deleted}, for what is left to its queue by everything else that is taken back. */
+export async function conversationDeleted(
+  handle: Handle,
+  { agentId, threadId }: Pick<Work, "agentId" | "threadId">,
+): Promise<boolean> {
+  const [answer] = await handle.execute<{ gone: boolean | null }>(
+    sql`select ${deleted(agentId, threadId)} as gone`,
+  );
+  return answer?.gone === true;
+}
+
 /** Whether the crew's run it was done in was aborted, which is of that run alone. */
 const runAborted = (which: SQL) =>
   // A run inside it may be over already when the outer one is aborted.
@@ -529,13 +550,7 @@ export async function calledOff(
           and mark.payload->>'agentId' in (${agentId}, ${ANY_EMPLOYEE}))`,
     );
   if (about === "waiting" || about === "approved")
-    when(
-      "gone",
-      sql`exists (select 1 from ${agentProfiles} where agent_id = ${agentId} and deleted_at is not null)
-        or (select bool_and(${channels.deletedAt} is not null) from ${channels} where ${channels.id} in (
-          select channel_id from ${intelligenceChannelMappings} where thread_id = ${threadId}
-          union all select channel_id from ${groupBotThreads} where thread_id = ${threadId}))`,
-    );
+    when("gone", deleted(agentId, threadId));
   const [answer] = await handle.execute<{ why: CalledOff | null }>(
     sql`select coalesce(${mark}, case ${sql.join(cases, sql` `)} end) as why`,
   );

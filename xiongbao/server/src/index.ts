@@ -48,7 +48,13 @@ import {
   externalHirerOf,
   isExternalEmployee,
 } from "./agents/acp/external";
-import { createLeftWork, endOnCard } from "./agents/acp/left-work";
+import {
+  closeInterruptedCard,
+  closesAbandoned,
+  closesTurns,
+  createLeftWork,
+  endOnCard,
+} from "./agents/acp/left-work";
 import {
   type AcpPermissionBridge,
   type AcpPermissionBridgeDeps,
@@ -75,9 +81,8 @@ import { createHandoffDesk } from "./agents/handoff";
 import { createHandoffRunner } from "./agents/handoff-runner";
 import {
   endedUnfollowed,
-  endHandedWork,
+  endWorkUnderWay,
   handedWorkComesBack,
-  NEVER_BEGUN,
   rosterLineFrom,
   sayWhereHopWasAsked,
   sayWhereTurnWasAsked,
@@ -1130,6 +1135,12 @@ await startupLifecycle.run(async (startup) => {
   let acpPermissionBridge: AcpPermissionBridge | undefined;
   /** What a computer was at when it was taken away, or had lost when it came back, with no run following it. */
   let closeLeftWork: ReturnType<typeof createLeftWork> | undefined;
+  const externalTurnClosed = closesTurns({
+    // Built further down too.
+    board: { finished: (run) => taskProjector.finished(run) },
+    expire: (turn) => acpPermissionBridge?.expireTurn(turn),
+    leftWork: (turn) => closeLeftWork?.(turn),
+  });
   /** The group service's `acpPermission`, once it is built (below). */
   let acpGroupLine: AcpPermissionBridgeDeps["groupLine"];
   const acpRelay = createAcpRelay({
@@ -1156,21 +1167,7 @@ await startupLifecycle.run(async (startup) => {
     permission: (row, frame) => {
       void acpPermissionBridge?.onRequest(acpPermissionRequestOf(row, frame));
     },
-    /*
-     * A turn ended here: its open approvals expire, and, when no run followed it, the card it answers
-     * for is closed (failed, unless it was done in the moment a later message took its run's place).
-     */
-    closed: async (turn, { followed }) => {
-      await acpPermissionBridge?.expireTurn(turn);
-      if (!followed && turn.runRef)
-        await taskProjector.finished({
-          tenantId: turn.tenantId,
-          runRef: turn.runRef,
-          failed: turn.status !== "done",
-          onlyUnsettled: true,
-        });
-      if (!followed) await closeLeftWork?.(turn);
-    },
+    closed: externalTurnClosed,
   });
   /*
    * Whether a computer not connected to this process is connected to another server of this
@@ -4155,26 +4152,8 @@ await startupLifecycle.run(async (startup) => {
     turns: acpTurnStore,
     runner: localThreadRunner,
     employeeFor: (row) => loadDeviceAcpEmployee(database, row.agentId),
-    // A card the queueing run left open, for a turn that will now never run, is closed failed.
-    abandoned: async ({ tenantId, agentId, threadId, turnId }, runRef) => {
-      if (!runRef) return;
-      await taskProjector.finished({
-        tenantId,
-        runRef,
-        failed: true,
-        onlyUnsettled: true,
-      });
-      const text = NEVER_BEGUN;
-      if (await bringHandedWorkBack({ tenantId, runRef, text })) return;
-      await sayInWhosever({
-        tenantId,
-        agentId,
-        threadId,
-        id: `acp-dropped-${turnId}`,
-        text,
-        handedTo: agentId,
-      });
-    },
+    // A turn that will now never run, whose card the queueing run left open.
+    abandoned: closesAbandoned(externalTurnClosed),
     announce: async ({
       tenantId,
       threadId,
@@ -4687,14 +4666,10 @@ await startupLifecycle.run(async (startup) => {
     try {
       const closed = await interruptStaleRuns({
         database,
-        // Not one the work has settled since: an external employee's goes on without the server.
-        closeCard: ({ tenantId, runId }) =>
-          taskProjector.finished({
-            tenantId,
-            runRef: runId,
-            failed: true,
-            onlyUnsettled: true,
-          }),
+        closeCard: closeInterruptedCard({
+          turns: acpTurnStore,
+          board: taskProjector,
+        }),
         closed: async (run) => {
           try {
             await localThreadRunner.adoptClosedRun(
@@ -7693,7 +7668,7 @@ await startupLifecycle.run(async (startup) => {
         lifecycle: createBotLifecycleStore(
           database,
           tellGivenUp,
-          endHandedWork(database, acpRelay),
+          endWorkUnderWay(database, acpRelay),
         ),
         reset: createBotReset({
           database,

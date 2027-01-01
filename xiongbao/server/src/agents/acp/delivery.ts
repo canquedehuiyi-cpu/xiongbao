@@ -467,23 +467,25 @@ export function createAcpDelivery(options: {
 /**
  * 取消 reaches an external employee's turns too (spec §6: 外部员工排队或进行中的轮次一并取消): every turn of
  * the employee on the card's thread that is not over -- queued, on the computer, waiting for an answer
- * -- is cancelled through the relay's own stop (`cancelTurn`), as its hirer's stop would. What
- * `createCardTurns`'s `cancelExternalTurn` is given.
+ * -- is cancelled through the relay's own stop (`cancelTurn`), as its hirer's stop would. So is the one the
+ * card's round began, wherever it runs: the card of work another employee handed over is followed in the
+ * employee's conversation with its person, and done in one of its own. What `createCardTurns`'s
+ * `cancelExternalTurn` is given.
  */
 export function cancelExternalTurns(deps: {
-  turns: Pick<AcpTurnStore, "openInThread">;
+  turns: Pick<AcpTurnStore, "openInThread" | "openFor">;
   relay: Pick<AcpRelay, "cancelTurn">;
 }): (
   tenantId: string,
-  turn: { threadId: string; agentId: string },
+  turn: { threadId: string; agentId: string; runId: string | null },
 ) => Promise<void> {
-  return async (tenantId, turn) => {
-    const open = await deps.turns.openInThread(
-      tenantId,
-      turn.threadId,
-      turn.agentId,
-    );
-    for (const row of open) await deps.relay.cancelTurn(tenantId, row.turnId);
+  return async (tenantId, { threadId, agentId, runId }) => {
+    const open = [
+      ...(await deps.turns.openInThread(tenantId, threadId, agentId)),
+      ...(runId ? await deps.turns.openFor(tenantId, runId) : []),
+    ];
+    for (const id of new Set(open.map(({ turnId }) => turnId)))
+      await deps.relay.cancelTurn(tenantId, id);
   };
 }
 

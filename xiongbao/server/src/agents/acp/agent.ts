@@ -26,6 +26,7 @@ import { CONSENT_DUE_MESSAGE, consentDue } from "../../legal/gate";
 import { dueSaidIn } from "../../tasks/due-time";
 import { runAsTenant } from "../../tenant/context";
 import { currentSignIn, withWorkSignIn } from "../../tenant/sign-in-frame";
+import { conversationDeleted } from "../../threads/called-off";
 import {
   isMakingWay,
   leaveGoingOn,
@@ -34,7 +35,10 @@ import {
   workGoesOn,
 } from "../../threads/making-way";
 import { markModelFree } from "../../threads/model-free";
-import { adoptRunnerCard } from "../../threads/postgres-runner";
+import {
+  adoptRunnerCard,
+  ThreadBusyError,
+} from "../../threads/postgres-runner";
 import { withRunSideEvents } from "../../threads/run-side-events";
 import {
   saidItsLast,
@@ -50,7 +54,7 @@ import { BotPausedError, isBotPaused } from "../lifecycle";
 import type { AcpModelAccess } from "../model-proxy/access";
 import { type AcpContextLoader, messageText } from "./context";
 import type { AcpDelivery, AcpDeliveryTurn } from "./delivery";
-import type { AcpRelay } from "./relay";
+import { type AcpRelay, ConversationTaken } from "./relay";
 import { createAcpTranslator } from "./translate";
 import {
   type AcpTurnRow,
@@ -129,6 +133,8 @@ export const ACP_DELIVERY_SETTLE_MS = 15_000;
 
 /** How long a computer that is back gets to replay what it kept, a turn that ended meanwhile above all. */
 const ACP_REPLAY_MS = 10_000;
+/** How soon a run whose time is up looks again, while the relay still hands it what it had kept. */
+const ACP_HELD_MS = 100;
 
 /** Said when its time is up and its computer is not connected: what it did there is not known yet. */
 const timeUpAway = (minutes: number) =>
@@ -1274,6 +1280,9 @@ class AcpRun {
   private timeUp() {
     if (this.phase === "over") return;
     if (this.workDone) return this.handIn();
+    // What came before this run could follow it is on its way here: the end may be among it.
+    if (this.turnId && this.config.relay.holds(this.turnId))
+      return this.setClock(ACP_HELD_MS);
     const working = this.turnId !== null && this.phase === "running";
     const away = working && !this.config.reachable();
     if (working && !away) {
@@ -1611,8 +1620,8 @@ export type AcpThreadRunner = {
  * process follows (after a restart, or a reconnect from another server). The run sends nothing: it
  * follows the turn from now on, finishes the card the turn answers for, and its answer is announced
  * the same way. Resolves true once it follows the turn; false, changing nothing, when the turn has no
- * employee, computer or thread to go on in (the relay then cancels it); throws when the thread is
- * mid-run here (tried again on the device's next replay).
+ * employee, computer or thread to go on in (the relay then cancels it); throws `ConversationTaken` when
+ * the thread is mid-run here (the relay tries again, and keeps what comes of the turn meanwhile).
  */
 export type AcpTurnStarter = ((row: AcpTurnRow) => Promise<void>) & {
   adopt: (row: AcpTurnRow) => Promise<boolean>;
@@ -1682,6 +1691,8 @@ export function createAcpTurnStarter(options: {
       if (
         !employee ||
         employee.deviceId !== row.deviceId ||
+        // Deleted while it waited: nobody would see it work, nor what became of it.
+        (!adopted && (await conversationDeleted(database, row))) ||
         (thread && thread.tenantId !== row.tenantId)
       ) {
         if (adopted) return false;
@@ -1702,7 +1713,7 @@ export function createAcpTurnStarter(options: {
       if (adopted) markModelFree(agent);
       await runner.hydrate();
       if (await runner.isRunning({ threadId: row.threadId }))
-        throw new Error(`thread ${row.threadId} is mid-run`);
+        throw new ConversationTaken(`thread ${row.threadId} is mid-run`);
       // Stopped since it was claimed: a run of it would wait for a session nobody opens.
       const stored = adopted ? null : await turns.get(row.tenantId, row.turnId);
       if (stored && isFinalAcpTurnStatus(stored.status)) return false;
@@ -1788,7 +1799,11 @@ export function createAcpTurnStarter(options: {
             queuedAgain = true;
         },
         error: (reason) => {
-          runFailed(reason);
+          runFailed(
+            reason instanceof ThreadBusyError
+              ? new ConversationTaken(reason.message)
+              : reason,
+          );
           // Before its prompt went out it goes back in the queue and is tried again: nothing to say.
           if (prompted) tell(`${employee.name}没能完成这件活。`, true);
         },

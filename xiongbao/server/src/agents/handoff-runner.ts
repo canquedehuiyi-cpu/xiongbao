@@ -36,7 +36,7 @@ import {
 } from "./acp/account-cut";
 import { isEndpointRefusal } from "./endpoint";
 import { HANDOFF_KIND, handoffRunId } from "./handoff";
-import { botPauseReason } from "./lifecycle";
+import { BotPausedError, botPauseReason } from "./lifecycle";
 
 /** What a hop carries, as `handoff.ts` wrote it. */
 export type HandoffWork = {
@@ -152,6 +152,9 @@ const BUSY_RETRY_MAX_MS = 60_000;
  */
 const REAP_OLDER_THAN_MS = 24 * 60 * 60 * 1_000;
 
+/** When a hop is looked at again whose work ended only just now, and is being brought home (`alreadyAtIt`). */
+const SOON_MS = 15_000;
+
 /**
  * The queue's key of a hop's answer going home. Outside the run's fan-out prefix and keyed on the hop, for
  * the same two reasons as the notice of one that failed: a relay is not a Bot this run asked for, and one
@@ -189,14 +192,27 @@ export function createHandoffRunner(options: {
   /**
    * What to say where a hop (`key`) is tried again though the external employee it is for had the work from an
    * earlier try (one of the runs `runIds`), its server having gone in between: the same work is not given
-   * out twice, and its answer comes home from the turn that has it. Empty: it is home already. Null: the
-   * work is to be given out.
+   * out twice, and its answer comes home from the turn that has it (`runId`). No text: it is home already.
+   * `soon`: it ended only just now, and whoever followed it may be about to say how. Null: the work is to be
+   * given out.
    */
   alreadyAtIt?: (
     work: HandoffWork,
     runIds: string[],
     key: string,
-  ) => Promise<string | null>;
+  ) => Promise<{ runId: string; text: string } | "soon" | null>;
+  /**
+   * Ends a hop (`key`) whose work goes on, and puts on its way what is said of that (`text`), in one step: what
+   * comes of it is owed by the run `runId` from then on. False: the hop was not ours any more. Absent: the two
+   * are done one after the other.
+   */
+  endsOwing?: (input: {
+    work: HandoffWork;
+    key: string;
+    owner: string;
+    runId: string;
+    text: string;
+  }) => Promise<boolean>;
   /**
    * Brings home an external employee's answer (to the try `runId`) where the hop went elsewhere, or was
    * stopped by its person, while it was given.
@@ -253,6 +269,7 @@ export function createHandoffRunner(options: {
     answerGone,
     computerChanged,
     alreadyAtIt,
+    endsOwing,
     comesBack,
     onSettled,
     sayStopped,
@@ -682,9 +699,21 @@ export function createHandoffRunner(options: {
 
             /** What an external employee's failed try came to, for whoever still waits for it. */
             let failedWith: string | null = null;
+            /** What it answered: whatever goes wrong here from then on, it does not do the work again for it. */
+            let answered: string | null = null;
+            const bringsHome = (text: string) =>
+              comesBack?.({
+                actorId: work.actorId,
+                runId: handoffRunId(item.key, item.attempts),
+                text,
+              }).catch((failure) =>
+                console.warn(
+                  "Could not bring home what came of a hop.",
+                  failure,
+                ),
+              );
             try {
               const shown = summarise(work);
-              const runId = handoffRunId(item.key, item.attempts);
               const hasIt =
                 item.attempts > 1 && !work.answerIn
                   ? await alreadyAtIt?.(
@@ -695,17 +724,33 @@ export function createHandoffRunner(options: {
                       item.key,
                     )
                   : null;
-              const { answer, external, waiting, cutShort, ...ended } =
-                typeof hasIt === "string"
-                  ? { answer: hasIt || null }
-                  : await delivery.deliver({
-                      work,
-                      message: attribute(work),
-                      ...(shown ? { shown } : {}),
-                      assertion: sign(work, { key: item.key, owner }),
-                      runId,
-                      stillDue,
-                    });
+              if (hasIt === "soon") {
+                ours.delete(item.key);
+                await queue.release({
+                  kind: HANDOFF_KIND,
+                  key: item.key,
+                  owner,
+                  delayMs: SOON_MS,
+                  uncounted: true,
+                });
+                report.skipped.push({
+                  key: item.key,
+                  reason: "its work is over, and is being brought home",
+                });
+                return;
+              }
+              const runId =
+                hasIt?.runId ?? handoffRunId(item.key, item.attempts);
+              const { answer, external, waiting, cutShort, ...ended } = hasIt
+                ? { answer: hasIt.text || null, external: true, waiting: true }
+                : await delivery.deliver({
+                    work,
+                    message: attribute(work),
+                    ...(shown ? { shown } : {}),
+                    assertion: sign(work, { key: item.key, owner }),
+                    runId,
+                    stillDue,
+                  });
               if ("error" in ended) {
                 failedWith = answer;
                 throw ended.error;
@@ -718,11 +763,22 @@ export function createHandoffRunner(options: {
                 ours.delete(item.key);
                 return;
               }
-              const kept = await queue.finish({
-                kind: HANDOFF_KIND,
-                key: item.key,
-                owner,
-              });
+              if (external && !waiting) answered = answer;
+              const owing = waiting && !work.answerIn && answer && endsOwing;
+              const kept = owing
+                ? await owing({
+                    work,
+                    key: item.key,
+                    owner,
+                    runId,
+                    text: answer,
+                  })
+                : await queue.finish({
+                    kind: HANDOFF_KIND,
+                    key: item.key,
+                    owner,
+                    reason: null,
+                  });
               ours.delete(item.key);
               /*
                * `finish` answering false means the lease went elsewhere while this ran, so another
@@ -738,17 +794,7 @@ export function createHandoffRunner(options: {
                 });
                 // Whoever has the hop now found the work still being done (`alreadyAtIt`) and left it to this.
                 // Not that it still is: what comes of it has the same one chance to be said.
-                if (external && answer && !waiting)
-                  await comesBack?.({
-                    actorId: work.actorId,
-                    runId,
-                    text: answer,
-                  }).catch((failure) =>
-                    console.warn(
-                      "Could not queue the relay for a delivered hop.",
-                      failure,
-                    ),
-                  );
+                if (answered) await bringsHome(answered);
                 await recordAuditEvent(auditStore, {
                   eventType: "agent.handoff_retried",
                   targetType: "agent",
@@ -774,7 +820,7 @@ export function createHandoffRunner(options: {
                * ever. Only for a forward hop with words to carry — a relay of a relay is the loop the
                * `answerIn` check exists to stop, and a wordless turn has nothing to say.
                */
-              if (!work.answerIn && answer) {
+              if (!work.answerIn && answer && !owing) {
                 await relay(work, item.key, answer).catch((failure) => {
                   // The turn happened and is on record; a relay that cannot be queued must not undo
                   // that by failing the hop into a retry and a second turn.
@@ -850,6 +896,20 @@ export function createHandoffRunner(options: {
                 await settled(work);
                 return;
               }
+              // Paused while it was at work: that is how it ends, as it does once the hop is over. Tried
+              // again, it would be dropped without a word, or begun anew where its person has it go on.
+              const paused =
+                failedWith && error instanceof BotPausedError
+                  ? await botPauseReason(work.actorId, work.toBotId)
+                  : undefined;
+              if (failedWith && paused && paused !== CONSENT_DUE_MESSAGE) {
+                ours.delete(item.key);
+                await notDelivered(report, work, item, paused, startedAt);
+                await bringsHome(failedWith);
+                return;
+              }
+              // It did the work, and only writing that down went wrong.
+              if (answered) await bringsHome(answered);
               /*
                * The last try, so the person is told rather than left waiting.
                *
@@ -869,7 +929,11 @@ export function createHandoffRunner(options: {
                   (error.name === "CapabilityRefusedError" ||
                     error.name === "ModelNotConnectedError")) ||
                 isEndpointRefusal(error);
-              if ((refused || item.attempts >= maxAttempts) && !work.answerIn) {
+              if (
+                (refused || item.attempts >= maxAttempts) &&
+                !work.answerIn &&
+                !answered
+              ) {
                 await tell(
                   work,
                   item.key,
@@ -902,16 +966,13 @@ export function createHandoffRunner(options: {
                     owner,
                     delayMs: 60_000,
                     reason,
+                    // Which try it was that went wrong (`alreadyAtItFrom` in handoff-wiring.ts).
+                    ...(failedWith
+                      ? { payload: { failedTry: item.attempts } }
+                      : {}),
                   });
               // Whoever has the hop now said that it was still being done, and leaves the end to this.
-              if (!kept && failedWith)
-                await comesBack?.({
-                  actorId: work.actorId,
-                  runId: handoffRunId(item.key, item.attempts),
-                  text: failedWith,
-                }).catch((failure) =>
-                  console.warn("Could not say that a hop failed.", failure),
-                );
+              if (!kept && failedWith) await bringsHome(failedWith);
               ours.delete(item.key);
               report.skipped.push({ key: item.key, reason });
               await settled(work);
@@ -978,6 +1039,8 @@ export const offerAnswerHome = (
   work: HandoffWork,
   key: string,
   answer: string,
+  /** It only says that the work goes on: the run that owes what comes of it. */
+  owes?: string,
 ) =>
   queue.offer({
     kind: HANDOFF_KIND,
@@ -994,6 +1057,7 @@ export const offerAnswerHome = (
       ...(work.fromName ? { toName: work.fromName } : {}),
       answerIn: work.threadId,
       answer: clip(answer),
+      ...(owes ? { owes } : {}),
       task: `You asked ${work.toName ?? work.toBotId} to help with this: ${work.task}\n\nIt answered:\n\n${clip(answer)}\n\nGive the person the outcome. Keep what matters, drop the pleasantries, and say it came from ${work.toName ?? work.toBotId}.`,
     } as unknown as Record<string, unknown>,
   });

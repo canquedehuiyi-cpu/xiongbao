@@ -1,15 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { workOwner } from "@xiongbao/shared/work-owner";
-import {
-  and,
-  desc,
-  eq,
-  inArray,
-  isNotNull,
-  isNull,
-  lt,
-  sql,
-} from "drizzle-orm";
+import { and, desc, eq, inArray, isNotNull, lt, sql } from "drizzle-orm";
 import { type AuditStore, handoffInitiator } from "../audit";
 import type { StartupScope } from "../auth/role-writer-lifecycle";
 import type { GroupConversations } from "../channels/group";
@@ -22,6 +13,7 @@ import {
   acpTurns,
   agentProfiles,
   agents,
+  channelAgents,
   channels,
   groupBotThreads,
   intelligenceChannelMappings,
@@ -32,7 +24,11 @@ import {
 import type { QuotaService } from "../quota/limits";
 import type { TaskProjector } from "../tasks/projector";
 import { runAsTenant } from "../tenant/context";
-import { computerChangedSince, turnTakenBack } from "../threads/called-off";
+import {
+  computerChangedSince,
+  turnTakenBack,
+  writeTakenBack,
+} from "../threads/called-off";
 import { type HoldConversation, heldLock } from "../threads/one-at-a-time";
 import { repeatAfterEach } from "../work/loop";
 import {
@@ -46,11 +42,13 @@ import {
   HOP_OF_CHANGED_COMPUTER,
   TURN_OF_REMOVED_COMPUTER,
 } from "./acp/account-cut";
+import { isExternalEmployee } from "./acp/external";
 import { LEFT_WORK } from "./acp/left-work";
 import type { AcpClosedTurn, AcpRelay } from "./acp/relay";
 import {
   ACTIVE_ACP_TURN_STATUSES,
   acpPromptOf,
+  FINAL_ACP_TURN_STATUSES,
   isFinalAcpTurnStatus,
 } from "./acp/turns";
 import { HANDOFF_KIND, handoffRunId } from "./handoff";
@@ -122,9 +120,9 @@ type Line = {
 };
 
 /**
- * Says where a hop was asked that it was given up, as the Bot that conversation is with: only that one
- * can speak there, and a hop two Bots deep was handed on by another. `handedTo` is named in it, since
- * more than one may be given up at once.
+ * Says where a hop was asked what became of it, as the Bot that conversation is with: only that one can
+ * speak there, and a hop two Bots deep was handed on by another. `handedTo` is named in it, since more
+ * than one may be given up at once, and the Bot that speaks has work of its own.
  */
 export const sayWhereHopWasAsked =
   (database: Database, say: (line: Line) => Promise<boolean>) =>
@@ -148,7 +146,11 @@ export const sayWhereHopWasAsked =
       ...line,
       ...(thread ? { agentId: thread.agentId } : {}),
       text: name
-        ? text.replace(HANDED_OVER, () => `交给${name}的这件活`)
+        ? text.replace(
+            // Named anywhere else in the sentence where that does not begin with the work (`LEFT_WORK`).
+            HANDED_OVER.test(text) ? HANDED_OVER : "这件活",
+            () => `交给${name}的这件活`,
+          )
         : text,
     });
   };
@@ -157,20 +159,31 @@ export const sayWhereHopWasAsked =
 const HANDED_OVER = /^(?:之前排队|转交出去)的这件活/;
 
 /**
- * The card of the hop whose turn ran as `runRef`: where the work was asked, who has it and what it is. It
- * outlives the hop's row. Null: that run was no hop's, or the conversation that asked is gone. Work one
- * employee hands another in a group is filed the same way, but under the group, where its answer goes as
- * every other there. In the person's own frame.
+ * The work an external employee had from the hop whose turn ran as `runRef`: where it was asked, who has it
+ * and what it is, by its turn and its card, which outlive the hop's row. By the turn first: the card goes
+ * with the work where its person gives that to somebody else. Null: that run was no hop's, or the
+ * conversation that asked is gone. Work one employee hands another in a group is filed the same way, but
+ * under the group, where its answer goes as every other there. In the person's own frame.
  */
-const hopCard = async (
+const handedOver = async (
   database: Database,
   tenantId: string,
   runRef: string,
 ) => {
-  const [found] = await database
-    .select({ card: tasks, askedBy: threads.agentId, askedIn: threads.id })
+  const [turn] = await database
+    .select()
+    .from(acpTurns)
+    .where(
+      and(
+        eq(acpTurns.tenantId, tenantId),
+        sql`${acpTurns.prompt}->>'runRef' = ${runRef}`,
+      ),
+    )
+    .orderBy(desc(acpTurns.createdAt))
+    .limit(1);
+  const [card] = await database
+    .select()
     .from(tasks)
-    .innerJoin(threads, eq(threads.id, tasks.channelRef))
     .where(
       and(
         eq(tasks.tenantId, tenantId),
@@ -179,15 +192,27 @@ const hopCard = async (
       ),
     )
     .limit(1);
-  return found ?? null;
+  const askedIn = (turn && acpPromptOf(turn).askedIn) ?? card?.channelRef;
+  const doneBy = turn?.agentId ?? card?.executorAgentId;
+  if (!askedIn || !doneBy) return null;
+  const [asked] = await database
+    .select({ by: threads.agentId })
+    .from(threads)
+    .where(eq(threads.id, askedIn))
+    .limit(1);
+  return asked ? { turn, card, askedIn, askedBy: asked.by, doneBy } : null;
 };
 
-/** The hop `runRef` was a try of, and which one it was (`nth`, from 1). Its row is gone in a day. */
+/**
+ * The hop `runRef` was a try of, and which one it was (`nth`, from 1). Its row is gone in a day. `open`: also
+ * one that is not over yet.
+ */
 const hopOf = async (
   database: Pick<Database, "select">,
   tenantId: string,
   toBotId: string,
   runRef: string,
+  { open = false }: { open?: boolean } = {},
 ) =>
   (
     await database
@@ -197,7 +222,7 @@ const hopOf = async (
         and(
           eq(workItems.tenantId, tenantId),
           eq(workItems.kind, HANDOFF_KIND),
-          isNotNull(workItems.finishedAt),
+          ...(open ? [] : [isNotNull(workItems.finishedAt)]),
           sql`${workItems.payload}->>'toBotId' = ${toBotId}`,
         ),
       )
@@ -213,8 +238,9 @@ const hopOf = async (
     .find(({ nth }) => nth > 0);
 
 /**
- * What a hop said of its work while it went on (「电脑回来后自动继续」, 「做完会告诉你」) is out of date, and is not
- * said any more where it is still on its way: it would be the last word.
+ * What a hop said of its work while it went on (「电脑回来后自动继续」, 「做完会告诉你」) is out of date, and owes
+ * nothing more (`endsOwingFrom`). It is not said any more where it is still on its way: it would be the last
+ * word.
  */
 const interimOver = (
   database: Pick<Database, "update">,
@@ -224,19 +250,56 @@ const interimOver = (
   database
     .update(workItems)
     .set({
-      finishedAt: sql`now()`,
+      finishedAt: sql`coalesce(${workItems.finishedAt}, now())`,
       // Claimed and not begun, its runner asks once more first, and finds that it is not its own.
       claimedBy: null,
       leaseUntil: null,
-      lastError: why,
+      lastError: sql`case when ${workItems.finishedAt} is null then ${why}::text else ${workItems.lastError} end`,
+      payload: sql`${workItems.payload} - 'owes'`,
     })
     .where(
       and(
         eq(workItems.kind, HANDOFF_KIND),
         eq(workItems.key, relayKey(hopKey)),
-        isNull(workItems.finishedAt),
       ),
     );
+
+/**
+ * Ends a hop whose work an external employee goes on with, and puts on its way what is said of that, in one
+ * step: whoever brings home what comes of it (`handedWorkComesBack`) finds the hop open, or both. So that
+ * sentence never follows the answer, and what it promises is known to be owed (`owes`, by which run) until it
+ * is brought home, also where the server goes in between (`bringHomeWhatIsOwed`).
+ */
+const endsOwingFrom =
+  (database: Database) =>
+  ({
+    work,
+    key,
+    owner,
+    runId,
+    text,
+  }: {
+    work: HandoffWork;
+    key: string;
+    owner: string;
+    runId: string;
+    text: string;
+  }): Promise<boolean> =>
+    database.transaction(async (transaction) => {
+      const queue = createWorkQueue(transaction as unknown as Database);
+      const kind = HANDOFF_KIND;
+      if (!(await queue.finish({ kind, key, owner, reason: null })))
+        return false;
+      const [home] = await transaction
+        .select({ key: workItems.key })
+        .from(workItems)
+        .where(
+          and(eq(workItems.kind, kind), eq(workItems.key, relayKey(runId))),
+        )
+        .limit(1);
+      if (!home) await offerAnswerHome(queue, work, key, text, runId);
+      return true;
+    });
 
 /**
  * Says that an external employee's waiting turn was given up, where it was asked: for work handed to
@@ -253,12 +316,13 @@ export const sayWhereTurnWasAsked =
     const asked =
       runRef &&
       (await runAsTenant(tenantId, async () => {
-        const found = await hopCard(database, tenantId, runRef);
+        const found = await handedOver(database, tenantId, runRef);
         if (!found) return null;
         const hop = await hopOf(database, tenantId, agentId, runRef);
         const triedBefore = hop
           ? hop.nth > 1
-          : await failedBefore(database, found.card);
+          : found.card !== undefined &&
+            (await failedBefore(database, found.card));
         const why = !triedBefore
           ? text
           : text === TURN_OF_REMOVED_COMPUTER
@@ -283,8 +347,9 @@ export const sayWhereTurnWasAsked =
 
 /**
  * The roster line of an answer an external employee gave after its turn had waited: said of the channel its
- * conversation is, by the employee that conversation is with. Given the work there with @ (`channels/dispatch.ts`),
- * it is named in the line, as where it answers at once. Null: no channel of its own.
+ * conversation is, by the employee that channel is with (the conversation's first run may have been another's).
+ * Given the work there with @ (`channels/dispatch.ts`), it is named in the line, as where it answers at once.
+ * Null: no channel of its own.
  */
 export const rosterLineFrom =
   (database: Database) =>
@@ -292,11 +357,16 @@ export const rosterLineFrom =
     const [channel] = await database
       .select({
         channelId: intelligenceChannelMappings.channelId,
-        agentId: threads.agentId,
+        agentId: channelAgents.agentId,
       })
       .from(intelligenceChannelMappings)
-      .innerJoin(threads, eq(threads.id, intelligenceChannelMappings.threadId))
+      .innerJoin(
+        channelAgents,
+        eq(channelAgents.channelId, intelligenceChannelMappings.channelId),
+      )
       .where(eq(intelligenceChannelMappings.threadId, answer.threadId))
+      // As itself, where it is one of several there.
+      .orderBy(desc(eq(channelAgents.agentId, answer.agentId)))
       .limit(1);
     if (!channel) return null;
     if (channel.agentId === answer.agentId)
@@ -357,6 +427,10 @@ export const hopComputerChangedFrom =
     );
   };
 
+/** How often what came of handed-over work is tried to be brought home, where the database does not take it. */
+const HOME_TRIES = 3;
+const HOME_AGAIN_MS = 500;
+
 /** What became of work an external employee had from a hop (`runRef`: the run of its try). */
 type HandedBack = {
   tenantId: string;
@@ -370,33 +444,54 @@ type HandedBack = {
 /**
  * Brings home what became of work an external employee had from a hop that is over: its computer was off and
  * the work waited, or it took longer than a hop waits. Through the queue, as an answer in time goes, and read
- * off the hop's card, which outlives the hop's row. False: the run was no hop's. Whoever tells it, and however
- * often, it is said once; and not at all of work its person stopped.
+ * off the work itself ({@link handedOver}), which outlives the hop's row. False: the run was no hop's. Whoever
+ * tells it, and however often, it is said once; and not at all of work its person stopped.
  */
-export const handedWorkComesBack =
+export const handedWorkComesBack = (database: Database) => {
+  const bring = bringsHome(database);
+  return async (back: HandedBack): Promise<boolean> => {
+    for (let left = HOME_TRIES - 1; ; left -= 1)
+      try {
+        return await bring(back);
+      } catch (error) {
+        // Nobody else has these words.
+        if (left === 0) throw error;
+        await Bun.sleep(HOME_AGAIN_MS);
+      }
+  };
+};
+
+const bringsHome =
   (database: Database) =>
   ({ tenantId, runRef, text, goesOn }: HandedBack): Promise<boolean> =>
     runAsTenant(tenantId, async () => {
-      const found = runRef && (await hopCard(database, tenantId, runRef));
+      const found = runRef && (await handedOver(database, tenantId, runRef));
       if (!found) return false;
-      const { askedBy, askedIn } = found;
-      const { executorAgentId: doneBy, title } = found.card;
-      if (
-        goesOn ||
-        !doneBy ||
-        (await turnTakenBack(database, tenantId, runRef))
-      )
+      const { askedBy, askedIn, doneBy } = found;
+      if (goesOn || (await turnTakenBack(database, tenantId, runRef)))
         return true;
       const names = await botNamesFrom(database)([askedBy, doneBy]);
       const [fromName, toName] = [names.get(askedBy), names.get(doneBy)];
       const name = toName ?? doneBy;
       const answer =
-        (await whyNotDone(database, tenantId, runRef, doneBy, name)) ??
+        (await whyNotDone(database, tenantId, found, name)) ??
         (text.replace(GO_ON, "要接着做，请再交代一次。") ||
           doneWithoutAWord(name));
       await database.transaction(async (transaction) => {
-        const hop = await hopOf(transaction, tenantId, doneBy, runRef);
-        if (hop) await interimOver(transaction, hop.key, "its answer came");
+        const hop = await hopOf(transaction, tenantId, doneBy, runRef, {
+          open: true,
+        });
+        if (hop) {
+          // One after the other with the hop's own end (`endsOwingFrom`).
+          await transaction
+            .select({ key: workItems.key })
+            .from(workItems)
+            .where(
+              and(eq(workItems.kind, HANDOFF_KIND), eq(workItems.key, hop.key)),
+            )
+            .for("update");
+          await interimOver(transaction, hop.key, "its answer came");
+        }
         await offerAnswerHome(
           createWorkQueue(transaction as unknown as Database),
           {
@@ -406,7 +501,7 @@ export const handedWorkComesBack =
             threadId: askedIn,
             runId: runRef,
             depth: 1,
-            task: title,
+            task: found.card?.title ?? "",
             ...(fromName ? { fromName } : {}),
             ...(toName ? { toName } : {}),
           },
@@ -427,21 +522,9 @@ const GO_ON = /要接着做，请回复「继续」。/;
 const whyNotDone = async (
   database: Database,
   tenantId: string,
-  runRef: string,
-  doneBy: string,
+  { turn, card, doneBy }: NonNullable<Awaited<ReturnType<typeof handedOver>>>,
   name: string,
 ): Promise<string | null> => {
-  const [turn] = await database
-    .select()
-    .from(acpTurns)
-    .where(
-      and(
-        eq(acpTurns.tenantId, tenantId),
-        sql`${acpTurns.prompt}->>'runRef' = ${runRef}`,
-      ),
-    )
-    .orderBy(desc(acpTurns.createdAt))
-    .limit(1);
   if (!turn || turn.status === "done") return null;
   const { accountCut, claimedAt } = acpPromptOf(turn);
   if (accountCut) return QUEUED_CUT_REASON;
@@ -450,6 +533,9 @@ const whyNotDone = async (
     return (
       claimedAt ? HOP_OF_CHANGED_COMPUTER : TURN_OF_REMOVED_COMPUTER
     ).replace(HANDED_OVER, "这件活");
+  if (card?.executorAgentId && card.executorAgentId !== doneBy)
+    return `这件活换人接手了，${name}这边已经停下，没有做完。`;
+  if (!claimedAt) return null;
   const { paused } = await createBotLifecycleStore(database).get(
     tenantId,
     doneBy,
@@ -460,9 +546,9 @@ const whyNotDone = async (
 /** Said of work whose computer ended it, or could not go on with it, while no run followed it. */
 const STOPPED_OVER_THERE =
   "这件活在电脑上停下了，没有做完，不会自己接着做。可能已经做了一部分，请先核对，需要的话再重新交代。";
-/** The same, of work its computer never had. */
-export const NEVER_BEGUN =
-  "这件活还没开始就取消了，不会自己开始。需要的话请重新交代一次。";
+/** The same, of work that ended in an error there, which went with the server that was to bring it home. */
+const WENT_WRONG_THERE =
+  "这件活在电脑上出错停下了，没有做完。可能已经做了一部分，请先核对，需要的话再重新交代。";
 /** It was done, and what was said of it went with the server that was to bring it home. */
 const ANSWER_LOST =
   "这件活做完了，做完时说的话没有传回来，结果请到它的电脑上核对。";
@@ -470,46 +556,164 @@ const ANSWER_LOST =
 /** What to bring home of a hop's turn that is over and that no run followed to its end (`closed` in relay.ts). */
 export const endedUnfollowed = ({
   status,
+  failed,
   why,
-}: Pick<AcpClosedTurn, "status" | "why">): string => {
-  if (status === "done") return ANSWER_LOST;
+}: Pick<AcpClosedTurn, "status" | "failed" | "why">): string => {
+  if (status === "done") return failed ? WENT_WRONG_THERE : ANSWER_LOST;
   if (why === "cancelled") return "这件活已取消。";
   return why ? LEFT_WORK[why] : STOPPED_OVER_THERE;
 };
 
+/** How long ago a turn ended whose run may still be handing in, and about to bring its answer home. */
+const JUST_OVER = sql`interval '15 seconds'`;
+
+/**
+ * Brings home what came of a hop's turn that is over (`runRef`), where whoever followed it went before it did,
+ * and says the same on its card: that one was closed with the server that went.
+ */
+const closesUnfollowed = ({
+  database,
+  board,
+}: {
+  database: Database;
+  board?: Pick<TaskProjector, "finished"> | undefined;
+}) => {
+  const comesBack = handedWorkComesBack(database);
+  return async ({
+    tenantId,
+    runRef,
+    ...ended
+  }: Pick<AcpClosedTurn, "tenantId" | "status" | "failed"> & {
+    runRef: string;
+  }) => {
+    const [card] = await runAsTenant(tenantId, () =>
+      database
+        .select({ status: tasks.status })
+        .from(tasks)
+        .where(and(eq(tasks.tenantId, tenantId), eq(tasks.runRef, runRef)))
+        .limit(1),
+    );
+    // Handed in already: what was made for it stays.
+    if (card && card.status !== "awaiting_review")
+      await board?.finished({
+        tenantId,
+        runRef,
+        failed: ended.status !== "done" || ended.failed === true,
+      });
+    await comesBack({ tenantId, runRef, text: endedUnfollowed(ended) });
+  };
+};
+
+/**
+ * Brings home what is still owed of handed-over work (`endsOwingFrom`) that has been over for a while: the
+ * server that was to do it went at that moment, or the database did not take it. Nobody else looks at such a
+ * turn again. Returns how many.
+ */
+export const bringHomeWhatIsOwed = (deps: {
+  database: Database;
+  board?: Pick<TaskProjector, "finished"> | undefined;
+}) => {
+  const { database } = deps;
+  const closes = closesUnfollowed(deps);
+  return async (): Promise<number> => {
+    // Everybody's: which work it is and how it ended, no more. What follows is done in each person's own frame.
+    const owed = await runAsTenant("platform", () =>
+      database
+        .select({
+          key: workItems.key,
+          tenantId: acpTurns.tenantId,
+          runRef: sql<string>`${workItems.payload}->>'owes'`,
+          status: acpTurns.status,
+          failed: sql<boolean>`coalesce((${acpTurns.prompt}->>'failed')::boolean, false)`,
+        })
+        .from(workItems)
+        .innerJoin(
+          acpTurns,
+          and(
+            eq(acpTurns.tenantId, workItems.tenantId),
+            sql`${acpTurns.prompt}->>'runRef' = ${workItems.payload}->>'owes'`,
+          ),
+        )
+        .where(
+          and(
+            eq(workItems.kind, HANDOFF_KIND),
+            sql`${workItems.payload}->>'owes' is not null`,
+            inArray(acpTurns.status, [...FINAL_ACP_TURN_STATUSES]),
+            sql`${acpTurns.updatedAt} < now() - interval '1 minute'`,
+          ),
+        )
+        .limit(50),
+    );
+    for (const { key, failed, ...turn } of owed) {
+      const { tenantId } = turn;
+      await closes({ ...turn, ...(failed ? { failed } : {}) });
+      // Also where nothing is said of it, its person having stopped it.
+      await runAsTenant(tenantId, () =>
+        database
+          .update(workItems)
+          .set({ payload: sql`${workItems.payload} - 'owes'` })
+          .where(and(eq(workItems.kind, HANDOFF_KIND), eq(workItems.key, key))),
+      );
+    }
+    return owed.length;
+  };
+};
+
 /**
  * What to say of a hop that is tried again though the external employee it is for had the work from an earlier
- * try (one of the runs `runIds`): it is waiting there or under way still; or it is over, and the server that
- * began it went before the hop was over too. Empty: what came of it is on its way home. Null: nobody had it, or
- * the earlier try went wrong here, which left its reason on the hop and is tried again as ever. In the
- * person's own frame.
+ * try (one of the runs `runIds`): it is waiting there or under way still. No text: it is over, and what came of
+ * it is on its way home, which this sees to where the server that began it went first. `soon`: it ended just
+ * now. Null: nobody had it, or the try that had it last went wrong, and is tried again as ever. In the person's
+ * own frame.
  */
-const alreadyAtItFrom =
-  (database: Database) =>
-  async (
+const alreadyAtItFrom = (deps: {
+  database: Database;
+  board?: Pick<TaskProjector, "finished"> | undefined;
+}) => {
+  const { database } = deps;
+  const closes = closesUnfollowed(deps);
+  return async (
     work: HandoffWork,
     runIds: string[],
     key: string,
-  ): Promise<string | null> => {
+  ): Promise<{ runId: string; text: string } | "soon" | null> => {
+    const { actorId: tenantId, toBotId } = work;
+    if (!(await isExternalEmployee(database, tenantId, toBotId))) return null;
     const runRef = sql<string>`${acpTurns.prompt}->>'runRef'`;
-    const had = await database
-      .select({ name: agents.name, status: acpTurns.status, runRef })
-      .from(acpTurns)
-      .innerJoin(agents, eq(agents.id, acpTurns.agentId))
-      .where(
-        and(
-          eq(acpTurns.tenantId, work.actorId),
-          eq(acpTurns.agentId, work.toBotId),
-          inArray(runRef, runIds),
-        ),
-      )
-      .orderBy(desc(acpTurns.createdAt));
+    const turnsOf = (tries: string[]) =>
+      database
+        .select({
+          name: agents.name,
+          status: acpTurns.status,
+          prompt: acpTurns.prompt,
+          runRef,
+          justOver: sql<boolean>`${acpTurns.updatedAt} > now() - ${JUST_OVER}`,
+        })
+        .from(acpTurns)
+        .innerJoin(agents, eq(agents.id, acpTurns.agentId))
+        .where(
+          and(
+            eq(acpTurns.tenantId, tenantId),
+            eq(acpTurns.agentId, toBotId),
+            inArray(runRef, tries),
+          ),
+        )
+        .orderBy(desc(acpTurns.createdAt));
+    const begun = new Set((await turnsOf(runIds)).map((turn) => turn.runRef));
+    // The server of an earlier try may yet be about to hand its work over: it finds that it is not to
+    // (`enqueue` in acp/turns.ts), or had done so by the time this is written down.
+    for (const runId of runIds)
+      if (!begun.has(runId))
+        await writeTakenBack(database, tenantId, `turn:${runId}`, {
+          why: "stopped",
+        });
+    const had = await turnsOf(runIds);
     const [last] = had;
     if (!last) return null;
-    if (had.some(({ status }) => !isFinalAcpTurnStatus(status)))
-      return stillAtIt(last.name);
+    const open = had.find(({ status }) => !isFinalAcpTurnStatus(status));
+    if (open) return { runId: open.runRef, text: stillAtIt(open.name) };
     const rows = await database
-      .select({ key: workItems.key, lastError: workItems.lastError })
+      .select({ key: workItems.key, payload: workItems.payload })
       .from(workItems)
       .where(
         and(
@@ -517,17 +721,28 @@ const alreadyAtItFrom =
           inArray(workItems.key, [key, relayKey(last.runRef)]),
         ),
       );
-    if (rows.find((row) => row.key === key)?.lastError) return null;
-    if (rows.some((row) => row.key !== key)) return "";
-    return last.status === "done" ? ANSWER_LOST : STOPPED_OVER_THERE;
+    const told = { runId: last.runRef, text: "" };
+    if (rows.some((row) => row.key !== key)) return told;
+    const { failed } = acpPromptOf(last);
+    // Not by the hop's last error, which may be an earlier try's, or of what came after the work was done.
+    const { failedTry } = (rows[0]?.payload ?? {}) as { failedTry?: number };
+    const wentWrong =
+      last.status === "done"
+        ? failed
+        : (failedTry ?? 0) > runIds.indexOf(last.runRef);
+    if (wentWrong) return null;
+    if (last.justOver) return "soon";
+    await closes({ tenantId, runRef: last.runRef, status: last.status });
+    return told;
   };
+};
 
 /**
- * Ends what this external employee still has under way of the work other employees handed to it, however long it
- * has been at it and whichever server began it: for a pause, which reaches only the runs it knows of
- * (`lifecycle.ts`). Returns how many.
+ * Ends what this external employee still has under way, however long it has been at it, whoever gave it the work
+ * and whichever server began it: for a pause, which reaches only the runs it knows of (`lifecycle.ts`), and not
+ * one that follows work that had waited for the computer. Returns how many.
  */
-export const endHandedWork =
+export const endWorkUnderWay =
   (database: Database, relay: Pick<AcpRelay, "cancelTurn">) =>
   async (tenantId: string, agentId: string): Promise<number> => {
     const open = await database
@@ -538,15 +753,6 @@ export const endHandedWork =
           eq(acpTurns.tenantId, tenantId),
           eq(acpTurns.agentId, agentId),
           inArray(acpTurns.status, [...ACTIVE_ACP_TURN_STATUSES]),
-          inArray(
-            sql<string>`${acpTurns.prompt}->>'runRef'`,
-            database
-              .select({ runRef: tasks.runRef })
-              .from(tasks)
-              .where(
-                and(eq(tasks.tenantId, tenantId), eq(tasks.source, "handoff")),
-              ),
-          ),
         ),
       );
     const ended = await Promise.allSettled(
@@ -559,6 +765,9 @@ export const endHandedWork =
       (each) => each.status === "fulfilled" && each.value === "cancelled",
     ).length;
   };
+
+/** How often what is owed of handed-over work is looked for (`bringHomeWhatIsOwed`). */
+const OWED_EVERY_MS = 60_000;
 
 /**
  * The display names of these Bots, by id, read from this deployment's own rows. A Bot that is gone
@@ -640,7 +849,8 @@ export async function startHandoffDelivery(deps: {
     onSettled: (work) => channelStore.signalWork(work.threadId),
     answerGone: answerGoneFrom(database),
     computerChanged: hopComputerChangedFrom(database),
-    alreadyAtIt: alreadyAtItFrom(database),
+    alreadyAtIt: alreadyAtItFrom(deps),
+    endsOwing: endsOwingFrom(database),
     comesBack: ({ actorId, runId, text }) =>
       comesBack({ tenantId: actorId, runRef: runId, text }),
     ...(say ? { sayStopped: sayWhereHopWasAsked(database, say) } : {}),
@@ -783,6 +993,16 @@ export async function startHandoffDelivery(deps: {
    * claiming a different batch, and this replica's concurrent agent runs would grow with the
    * backlog rather than stopping at the limit it was asked for.
    */
+  const owed = bringHomeWhatIsOwed(deps);
+  const bringOwed = () =>
+    owed().then(
+      () => undefined,
+      (error: unknown) =>
+        console.warn(
+          "[handoff] what is owed could not be brought home:",
+          error,
+        ),
+    );
   const listen = () =>
     startWorkOfferedListener(config.databaseUrl, (kind) => {
       if (kind === HANDOFF_KIND) void kick();
@@ -791,11 +1011,16 @@ export async function startHandoffDelivery(deps: {
   if (!startup) {
     const listener = await listen();
     repeatAfterEach(kick, 2_000);
+    repeatAfterEach(bringOwed, OWED_EVERY_MS);
     return listener;
   }
   const listener = await startup.acquire(listen, (opened) => opened.stop());
   startup.acquireSync(
     () => repeatAfterEach(kick, 2_000),
+    (loop) => loop.stop(),
+  );
+  startup.acquireSync(
+    () => repeatAfterEach(bringOwed, OWED_EVERY_MS),
     (loop) => loop.stop(),
   );
   return listener;

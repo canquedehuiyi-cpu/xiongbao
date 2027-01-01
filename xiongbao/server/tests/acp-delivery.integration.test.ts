@@ -37,6 +37,7 @@ import {
   acpTurns,
   agentProfiles,
   agents,
+  channelAgents,
   channels,
   intelligenceChannelMappings,
   tasks,
@@ -1275,10 +1276,19 @@ describe("external employees in the delivery loop", () => {
     const threadId = `acpdl-thread-${randomUUID().slice(0, 8)}`;
     const pinned = `acpdl-pinned-${suite}`;
     await runAsTenant(h.tenantId, async () => {
+      await database.insert(agents).values({
+        id: pinned,
+        name: "小助",
+        type: "built_in",
+        configuration: {},
+      });
       await database.insert(threads).values({ id: threadId, agentId: pinned });
       await database
         .insert(channels)
         .values({ id: channelId, name: "小助", description: "" });
+      await database
+        .insert(channelAgents)
+        .values({ channelId, agentId: pinned });
       await database
         .insert(intelligenceChannelMappings)
         .values({ userId: h.tenantId, channelId, threadId });
@@ -1345,6 +1355,18 @@ describe("external employees in the delivery loop", () => {
       text: "小码：做完了",
     });
     expect(await roster(pinned)).toMatchObject({ text: "做完了" });
+    // Whoever its first run was of: the person may have begun it with the work they gave with @.
+    await runAsTenant(h.tenantId, () =>
+      database
+        .update(threads)
+        .set({ agentId: h.agentId })
+        .where(eq(threads.id, threadId)),
+    );
+    expect(await roster(h.agentId)).toEqual({
+      channelId,
+      agentId: pinned,
+      text: "小码：做完了",
+    });
   });
 
   test("work asked of it in a group is followed; a peer's 转交 is not", async () => {

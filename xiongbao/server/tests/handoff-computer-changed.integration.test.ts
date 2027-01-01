@@ -662,7 +662,9 @@ test("a first try had begun, the computer was off for the second, and their acco
     takeBackAcpTurns(database, here.me.id, { keepOwn: false }),
   );
   await tellsDropped(here.me.id);
-  expect(said).toEqual([QUEUED_CUT_REASON]);
+  expect(said).toEqual([
+    QUEUED_CUT_REASON.replace("这件活", `交给${here.codex.name}的这件活`),
+  ]);
   expect(saidIn).toEqual([here.me.threadId]);
   expect(await here.shown()).toEqual(["stopped"]);
 });

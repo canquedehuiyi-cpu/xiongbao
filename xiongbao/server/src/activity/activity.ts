@@ -231,16 +231,19 @@ export function createActivityStore(
   /**
    * Where the work of these hops is, by key, for a hop that is over while its work is not: an external
    * employee's computer was off, or it is at work for longer than a hop waits. Told by the hop's card, and
-   * by the turn that answers for it. Absent: the work was over with its hop.
+   * by the turn that answers for it. `open`: that turn is not over, which is what a stop can reach. Absent: the
+   * work was over with its hop.
    */
   async function whereHandedWorkIs(
     ownerUserId: string,
     hops: readonly { key: string; attempts: number }[],
-  ): Promise<Map<string, "queued" | "running" | "failed" | "cancelled">> {
-    const went = new Map<
+  ): Promise<
+    Map<
       string,
-      "queued" | "running" | "failed" | "cancelled"
-    >();
+      { status: "queued" | "running" | "failed" | "cancelled"; open: boolean }
+    >
+  > {
+    const went: Awaited<ReturnType<typeof whereHandedWorkIs>> = new Map();
     const hopOf = new Map(
       hops.flatMap(({ key, attempts }) =>
         Array.from(
@@ -276,10 +279,14 @@ export function createActivityStore(
     for (const { runRef, status, turn } of cards) {
       const key = hopOf.get(runRef ?? "");
       if (!key) continue;
-      if (turn || status === "running" || status === "needs_action")
-        went.set(key, turn === "queued" ? "queued" : "running");
+      const open = turn !== null;
+      if (open || status === "running" || status === "needs_action")
+        went.set(key, {
+          status: turn === "queued" ? "queued" : "running",
+          open,
+        });
       else if (status === "failed" || status === "cancelled")
-        went.set(key, status);
+        went.set(key, { status, open });
       else went.delete(key);
     }
     return went;
@@ -510,7 +517,7 @@ export function createActivityStore(
           status: hop.finishedAt
             ? NOT_DELIVERED.has(hop.lastError)
               ? "stopped"
-              : (goesOn ?? "delivered")
+              : (goesOn?.status ?? "delivered")
             : gaveUp
               ? "failed"
               : running
@@ -521,9 +528,7 @@ export function createActivityStore(
           at: iso(hop.finishedAt ?? hop.updatedAt),
           channelId: hopChannels.get(work.threadId ?? "") ?? null,
           needsYou: gaveUp,
-          stoppable: hop.finishedAt
-            ? goesOn === "queued" || goesOn === "running"
-            : !gaveUp,
+          stoppable: hop.finishedAt ? goesOn?.open === true : !gaveUp,
           cancellable: false,
         };
         if (hop.finishedAt && item.status === "queued")
@@ -693,6 +698,17 @@ export function createActivityStore(
       agentId: string,
       key: string,
     ): Promise<{ key: string; toBotId: string | null } | null> {
+      const openOf = (handle: Pick<Database, "select">, tries: string[]) =>
+        handle
+          .select({ id: acpTurns.turnId })
+          .from(acpTurns)
+          .where(
+            and(
+              eq(acpTurns.tenantId, ownerUserId),
+              notInArray(acpTurns.status, [...FINAL_ACP_TURN_STATUSES]),
+              inArray(sql<string>`${acpTurns.prompt}->>'runRef'`, tries),
+            ),
+          );
       const stopped = await database.transaction(async (transaction) => {
         const [row] = await transaction
           .select()
@@ -703,17 +719,8 @@ export function createActivityStore(
         const tries = Array.from({ length: row.attempts }, (_, before) =>
           handoffRunId(key, before + 1),
         );
-        const turns = await transaction
-          .select({ id: acpTurns.turnId })
-          .from(acpTurns)
-          .where(
-            and(
-              eq(acpTurns.tenantId, ownerUserId),
-              notInArray(acpTurns.status, [...FINAL_ACP_TURN_STATUSES]),
-              inArray(sql<string>`${acpTurns.prompt}->>'runRef'`, tries),
-            ),
-          );
-        if (row.finishedAt && turns.length === 0) return null;
+        if (row.finishedAt && (await openOf(transaction, tries)).length === 0)
+          return null;
         const over = {
           finishedAt: sql`now()`,
           claimedBy: null,
@@ -740,11 +747,12 @@ export function createActivityStore(
           await writeTakenBack(transaction, ownerUserId, `turn:${runId}`, {
             why: "stopped",
           });
-        return { ...row, turns };
+        return { row, tries };
       });
       if (!stopped) return null;
-      const { turns, ...row } = stopped;
-      for (const { id } of turns)
+      const { row, tries } = stopped;
+      // Only now: one written meanwhile is among them, or finds that it was stopped (`enqueue` in acp/turns.ts).
+      for (const { id } of await openOf(database, tries))
         await endTurn?.(ownerUserId, id).catch((error: unknown) =>
           console.error("A stopped task could not be ended.", error),
         );

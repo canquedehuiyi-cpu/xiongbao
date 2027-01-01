@@ -1,6 +1,10 @@
 import { describe, expect, test } from "bun:test";
-import { type AcpRelayDeps, createAcpRelay } from "../src/agents/acp/relay";
-import type { AcpTurnRow } from "../src/agents/acp/turns";
+import {
+  type AcpRelayDeps,
+  ConversationTaken,
+  createAcpRelay,
+} from "../src/agents/acp/relay";
+import { type AcpTurnRow, acpPromptOf } from "../src/agents/acp/turns";
 import { createDeviceChannel } from "../src/devices/channel";
 import {
   type RunnerStore,
@@ -1022,7 +1026,7 @@ const permissionRequest = (turnId: string, requestId = "req-1"): Frame => ({
 describe("acp relay: turns nobody here follows", () => {
   /** A relay whose `adoptTurn` starts a "run" (a run listener) unless told otherwise. */
   function orphans(
-    adopt: "run" | "impossible" | "throws" | "none" = "run",
+    adopt: "run" | "impossible" | "throws" | "taken" | "none" = "run",
     jobTimeoutMs?: number,
   ) {
     const adopted: AcpTurnRow[] = [];
@@ -1033,6 +1037,8 @@ describe("acp relay: turns nobody here follows", () => {
       runRef?: string;
       followed: boolean;
       status: string;
+      failed?: true;
+      handedIn?: true;
     }[] = [];
     const mode: {
       adopt: typeof adopt;
@@ -1051,6 +1057,8 @@ describe("acp relay: turns nobody here follows", () => {
                 adopted.push(row);
                 if (mode.gate) await mode.gate;
                 if (mode.adopt === "throws") throw new Error("thread mid-run");
+                if (mode.adopt === "taken")
+                  throw new ConversationTaken("thread mid-run");
                 if (mode.adopt === "impossible") return false;
                 t.relay.subscribe(
                   row.turnId,
@@ -1070,6 +1078,8 @@ describe("acp relay: turns nobody here follows", () => {
             ...(turn.runRef ? { runRef: turn.runRef } : {}),
             followed: info.followed,
             status: turn.status,
+            ...(turn.failed ? { failed: true as const } : {}),
+            ...(turn.handedIn ? { handedIn: true as const } : {}),
           });
         },
         suspended: async () => {
@@ -1715,6 +1725,132 @@ describe("acp relay: turns nobody here follows", () => {
       t.relay.fromRunner(t.from(), update("turn-1", seq));
     expect(await t.relay.drain(t.from())).toBeTrue();
     expect(t.runFrames.map(({ seq }) => seq)).toEqual([1, 2, 3]);
+  });
+
+  test("another run has the conversation for a while: what comes of the turn is kept for its run, in order, and the connection is not given up", async () => {
+    const t = orphans("taken");
+    await t.running("turn-1");
+    for (const seq of [1, 2])
+      t.relay.fromRunner(t.from(), update("turn-1", seq));
+    const ask: Frame = {
+      type: "acp.permission.request",
+      agentId: "agent-1",
+      threadId: "thread-1",
+      turnId: "turn-1",
+      requestId: "ask-1",
+    };
+    t.relay.fromRunner(t.from(), ask);
+    // All taken in, and what it asks its person does not wait.
+    expect(await t.relay.drain(t.from())).toBeTrue();
+    expect(t.relay.holds("turn-1")).toBeTrue();
+    expect(t.permissions.map(({ frame }) => frame.requestId)).toEqual([
+      "ask-1",
+    ]);
+    expect(t.statusOf("turn-1")).toBe("awaiting");
+    expect(t.runFrames).toEqual([]);
+
+    // Behind those before it, though the conversation is free by now.
+    t.mode.adopt = "run";
+    t.relay.fromRunner(t.from(), update("turn-1", 3));
+    t.relay.fromRunner(t.from(), end("turn-1"));
+    expect(await t.relay.drain(t.from())).toBeTrue();
+    await t.relay.followAgain(target, "turn-1");
+    expect(t.runFrames.map(({ type, seq }) => seq ?? type)).toEqual([
+      1,
+      2,
+      "acp.permission.request",
+      3,
+      "acp.turn.end",
+    ]);
+    expect(t.relay.holds("turn-1")).toBeFalse();
+    expect(t.statusOf("turn-1")).toBe("done");
+    // Asked once.
+    expect(t.permissions).toHaveLength(1);
+    expect(cancels(t.down)).toEqual([]);
+  });
+
+  test("nobody asks for what is kept: its run gets it on its own once the conversation is free, also an end listed by the inventory", async () => {
+    const t = orphans("taken");
+    await t.running("turn-1");
+    t.relay.fromRunner(t.from(), update("turn-1", 1));
+    t.relay.fromRunner(t.from(), end("turn-1"));
+    t.relay.fromRunner(
+      t.from(),
+      inventory([{ turnId: "turn-1", state: "ended" }]),
+    );
+    expect(await t.relay.drain(t.from())).toBeTrue();
+    // Its end is here: not one that never came.
+    for (let beat = 0; beat < 4; beat += 1) {
+      await t.relay.resumeQueued(target);
+      expect(await t.relay.drain(t.from())).toBeTrue();
+    }
+    expect(t.statusOf("turn-1")).toBe("running");
+    expect(t.closed).toEqual([]);
+    t.mode.adopt = "run";
+    while (t.relay.holds("turn-1")) await Bun.sleep(20);
+    expect(t.runFrames.map(({ type, seq }) => seq ?? type)).toEqual([
+      1,
+      "acp.turn.end",
+    ]);
+    expect(t.statusOf("turn-1")).toBe("done");
+  });
+
+  test("ended in an error over there: whoever closes its card is told, and the turn says so afterwards", async () => {
+    const t = orphans();
+    for (const turnId of ["turn-wrong", "turn-right"]) {
+      await t.running(turnId);
+      const leave = t.relay.subscribe(turnId, () => undefined, { run: true });
+      const setStatus = t.turns.setStatus.bind(t.turns);
+      t.turns.setStatus = async (...args) => {
+        leave();
+        return setStatus(...args);
+      };
+      t.relay.fromRunner(
+        t.from(),
+        end(
+          turnId,
+          turnId === "turn-wrong" ? { stopReason: "error", error: "x" } : {},
+        ),
+      );
+      expect(await t.settle()).toBeTrue();
+    }
+    expect(t.closed).toEqual([
+      {
+        turnId: "turn-wrong",
+        runRef: "card-turn-wrong",
+        followed: false,
+        status: "done",
+        failed: true,
+      },
+      {
+        turnId: "turn-right",
+        runRef: "card-turn-right",
+        followed: false,
+        status: "done",
+      },
+    ]);
+    const prompts = t.turns.rows.map(({ prompt }) => acpPromptOf({ prompt }));
+    expect(prompts.map(({ failed }) => failed)).toEqual([true, undefined]);
+  });
+
+  test("its run knew that it was done and left before that was written: whoever closes its card is told so", async () => {
+    const t = orphans();
+    await t.running("turn-1");
+    const leave = t.relay.subscribe("turn-1", () => undefined, {
+      run: true,
+      done: () => leave(),
+    });
+    t.relay.fromRunner(t.from(), end("turn-1"));
+    expect(await t.settle()).toBeTrue();
+    expect(t.closed).toEqual([
+      {
+        turnId: "turn-1",
+        runRef: "card-turn-1",
+        followed: false,
+        status: "done",
+        handedIn: true,
+      },
+    ]);
   });
 
   test("after a frame that was not taken in, nothing of that turn is until the device is back and sends it again", async () => {

@@ -2,8 +2,10 @@ import { and, eq, inArray, ne, or, sql } from "drizzle-orm";
 import type { Database } from "../../db/client";
 import { taskEvents, tasks, threadRunLiveness } from "../../db/schema";
 import type { Delivery } from "../../tasks/delivery";
+import type { TaskProjector } from "../../tasks/projector";
 import { runAsTenant } from "../../tenant/context";
-import type { AcpClosedTurn } from "./relay";
+import type { AcpClosedTurn, AcpRelayDeps } from "./relay";
+import type { AcpTurnRow, AcpTurnStore } from "./turns";
 
 /** 卡上写的、对话里说的是同一句。 */
 export const LEFT_WORK = {
@@ -11,7 +13,71 @@ export const LEFT_WORK = {
   unstarted:
     "这件活还没开始，这台电脑就移除了，已经作废，不会自己开始。需要的话请重新交代一次。",
   lost: "电脑关机，这件活中断了。做没做完请先核对。",
+  gone: "这件活还没开始就取消了，不会自己开始。需要的话请重新交代一次。",
 } as const;
+/** 没开始的只是后来补的那一句，这件活本身有人接下做过。 */
+const LATER_GONE =
+  "这件活后来补的那一句还没开始就取消了。做没做完请先核对，需要的话请再说一次。";
+
+/** 一轮被停掉的服务器留下的活，电脑上还在做、还在排队的，不在这里关卡：接着跟它的那一轮，或者它结束时，再关。 */
+export const closeInterruptedCard =
+  (deps: {
+    turns: Pick<AcpTurnStore, "openFor">;
+    board: Pick<TaskProjector, "finished">;
+  }) =>
+  async (run: { tenantId: string; runId: string }): Promise<void> => {
+    const { tenantId, runId: runRef } = run;
+    if ((await deps.turns.openFor(tenantId, runRef)).length > 0) return;
+    // Not one the work has settled since: an external employee's goes on without the server.
+    await deps.board.finished({
+      tenantId,
+      runRef,
+      failed: true,
+      onlyUnsettled: true,
+    });
+  };
+
+/**
+ * 外部员工的一件活在这里结束了（`AcpRelayDeps.closed`）：没答的审批作废；没有哪一轮在跟它的，它那张卡在这里关（没做成，除非是
+ * 后一句话接手的那一刻刚好做完），再交给 `createLeftWork`。
+ */
+export const closesTurns =
+  (deps: {
+    board: Pick<TaskProjector, "finished">;
+    expire: (turn: AcpClosedTurn) => Promise<unknown> | undefined;
+    leftWork: (turn: AcpClosedTurn) => Promise<void> | undefined;
+  }): NonNullable<AcpRelayDeps["closed"]> =>
+  async (turn, { followed }) => {
+    await deps.expire(turn);
+    if (followed) return;
+    const { tenantId, runRef } = turn;
+    if (runRef)
+      await deps.board.finished({
+        tenantId,
+        runRef,
+        failed: turn.status !== "done" || turn.failed === true,
+        onlyUnsettled: true,
+      });
+    await deps.leftWork(turn);
+  };
+
+/** 轮到它时已经没有地方做了（`createAcpTurnStarter` 的 `abandoned`）：和在这里结束的一样收尾。 */
+export const closesAbandoned =
+  (closed: NonNullable<AcpRelayDeps["closed"]>) =>
+  (row: AcpTurnRow, runRef: string | undefined): Promise<void> =>
+    closed(
+      {
+        tenantId: row.tenantId,
+        deviceId: row.deviceId,
+        agentId: row.agentId,
+        threadId: row.threadId,
+        turnId: row.turnId,
+        ...(runRef ? { runRef } : {}),
+        status: "cancelled",
+        why: "gone",
+      },
+      { followed: false },
+    );
 
 /** 对话正忙或者没说成的，隔多久再说、最多再试几次。 */
 const SAY_AGAIN_MS = 60_000;
@@ -30,9 +96,12 @@ export async function endOnCard(
   error?: string,
   /**
    * 电脑还没开始做它：已经交了成果、等本人看的卡，不说它没做成。有人接下做过的卡，没开始的只是后来补的那一句，卡上写请先
-   * 核对，不说整件活没开始、叫本人重新交代。
+   * 核对（`taken`），不说整件活没开始、叫本人重新交代。
    */
-  { begun = true }: { begun?: boolean } = {},
+  {
+    begun = true,
+    taken = LEFT_WORK.removed,
+  }: { begun?: boolean; taken?: string } = {},
 ): Promise<void> {
   const { database } = deps;
   const { tenantId, runRef } = turn;
@@ -85,7 +154,7 @@ export async function endOnCard(
       runId:
         card.round && (own || !card.live) ? card.round : endingOf(turn.turnId),
       failed: error !== undefined,
-      error: !begun && card.taken ? LEFT_WORK.removed : error,
+      error: !begun && card.taken ? taken : error,
     });
   });
 }
@@ -94,15 +163,16 @@ const endingOf = (turnId: string) => `acp-ended-${turnId}`;
 
 /**
  * 电脑上的一件活没做完就结束了，这时却没有哪一轮在跟它：到点时电脑不在线，对话里说的是「电脑连回来以后，做完的会补在
- * 这里，没做完的会停下」，随后电脑被移除，或者连回来时活已经断了。有一轮在跟的由那一轮收尾；没有的，在跟的卡在这里记一条
- * 没做成和原因，再在原来的对话里说一句。普通的卡由 `TaskProjector.finished` 关。
+ * 这里，没做完的会停下」，随后电脑被移除，或者连回来时活已经断了；也可能轮到它时已经没有地方做了（`gone`）。有一轮在跟的由
+ * 那一轮收尾；没有的，在跟的卡在这里记一条没做成和原因，再在原来的对话里说一句。普通的卡由 `TaskProjector.finished` 关。
  */
 export function createLeftWork(deps: {
   database: Pick<Database, "select">;
   delivery: Pick<Delivery, "runEnded">;
   /**
-   * 别的员工转交给它的活，由它带回原来的对话（`handoff-wiring.ts`），那里等着结果；这段对话没有人看。答 `false`：不是转交的，
-   * 照下面说。怎么结束的都问它，做完了、本人自己取消的也算。
+   * 别的员工转交给它的活，由它带回原来的对话（`handoff-wiring.ts`），那里等着结果；这段对话没有人看，不在这里说。答 `false`：
+   * 不是转交的。怎么结束的都问它，做完了、本人自己取消的也算；只有跟它的那一轮听到做完才走开的不问（`handedIn`），那一轮自己
+   * 带回去，它知道做完时说了什么。卡两种都照记：转交的卡也会有人在跟（退回、催过的）。
    */
   bringBack?: (turn: AcpClosedTurn) => Promise<boolean>;
   /** 答说没说成：对话正忙时说不成。 */
@@ -134,14 +204,22 @@ export function createLeftWork(deps: {
   };
 
   return async (turn) => {
-    if (await deps.bringBack?.(turn)) return;
-    if (!turn.why) return;
-    if (turn.why === "cancelled") return endOnCard(deps, turn);
+    const { tenantId, agentId, threadId, why } = turn;
+    if (turn.handedIn) return;
+    const home = await deps.bringBack?.(turn).catch((error: unknown) => {
+      // 带不回去的，卡上照样要记；对话里也说，不悄悄没了。
+      console.error("handed-over work could not be brought home", error);
+      return false;
+    });
+    if (!why) return;
+    if (why === "cancelled") return endOnCard(deps, turn);
     const id = endingOf(turn.turnId);
-    const text = LEFT_WORK[turn.why];
-    const { tenantId, agentId, threadId } = turn;
+    const text = LEFT_WORK[why];
     // 不等它：电脑的连接要等这里做完才关。
-    void say({ tenantId, agentId, threadId, id, text });
-    await endOnCard(deps, turn, text, { begun: turn.why !== "unstarted" });
+    if (!home) void say({ tenantId, agentId, threadId, id, text });
+    await endOnCard(deps, turn, text, {
+      begun: why !== "unstarted" && why !== "gone",
+      ...(why === "gone" ? { taken: LATER_GONE } : {}),
+    });
   };
 }

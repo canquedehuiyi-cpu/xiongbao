@@ -477,6 +477,10 @@ test("a removed computer never carries out what waited for it, and the conversat
       channel.revoke(revoked);
       announced.push(results.announce(revoked));
     },
+    onRemoved: async (removed) => {
+      channel.revoke(removed);
+      announced.push(results.announce(removed));
+    },
   });
   const pair = async () => {
     const { code } = await store.mintPairCode(asked.tenant, asked.tenant);
@@ -544,6 +548,10 @@ test("a computer that became somebody else's never carries out what the one befo
       channel.revoke(revoked);
       announced.push(results.announce(revoked));
     },
+    onRemoved: async (removed) => {
+      channel.revoke(removed);
+      announced.push(results.announce(removed));
+    },
   });
   const pairedBy = async (person: string) => {
     const { code } = await store.mintPairCode(asked.tenant, person);
@@ -600,6 +608,10 @@ test("a computer that was another tenant's for a while does not carry out, when 
     onRevoked: (revoked) => {
       channel.revoke(revoked);
       announced.push(results.announce(revoked));
+    },
+    onRemoved: async (removed) => {
+      channel.revoke(removed);
+      announced.push(results.announce(removed));
     },
   });
   const pairedBy = async (person: string, openAccount?: string | null) => {

@@ -133,6 +133,7 @@ async function hop(
     key?: string;
     answerIn?: string;
     fromBotId?: string;
+    fromName?: string;
     attempts?: number;
     claimed?: boolean;
     finished?: boolean;
@@ -146,6 +147,7 @@ async function hop(
       key,
       payload: {
         fromBotId: input.fromBotId ?? "assistant",
+        ...(input.fromName ? { fromName: input.fromName } : {}),
         toBotId: input.toBotId ?? "ana",
         ...(input.toName ? { toName: input.toName } : {}),
         actorId: "someone",
@@ -328,6 +330,23 @@ describe("what a conversation is waiting on", () => {
       botName: "Ana",
     });
     expect(work[0]?.since.getTime()).toBe(askedAt.getTime());
+  });
+
+  test("an answer that outlasted its hop, filed under the run that gave it: the wait for the one that answers", async () => {
+    const { owner, channel } = await setup();
+    const runId = `run-${randomUUID()}`;
+    await hop(owner, {
+      threadId: channel.threadId,
+      key: `relay:${runId}`,
+      fromBotId: "ana",
+      fromName: "Ana",
+      toBotId: "assistant",
+      toName: "Assistant",
+      answerIn: channel.threadId,
+    });
+    expect(await workFor(owner, channel)).toMatchObject([
+      { kind: "handoff", key: runId, botId: "ana", botName: "Ana" },
+    ]);
   });
 
   test("not once the answer is being given", async () => {
