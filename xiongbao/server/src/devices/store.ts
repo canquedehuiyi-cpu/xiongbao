@@ -787,8 +787,7 @@ export function createDeviceStore(
           const inUse = computerInUse(machines, chosen)?.deviceId;
           const left = new Map<string, Left>();
           for (const { id, agentId } of asked) {
-            // One computer per person: an approval names the one it is for, and is refused on any other. Where
-            // none was in use, or this one was, the press leaves none.
+            // One computer per person, which was none or this one: the press leaves no other.
             if (going.choose) {
               if ((inUse ?? deviceId) === deviceId) left.set(id, "none");
               continue;
@@ -1010,7 +1009,7 @@ export function createDeviceStore(
             transaction,
             tenantId,
             `removed:${device.deviceId}`,
-            { why: "removed" },
+            { why: "moved" },
           );
           /*
            * Several and none of them said: the last one left would be used without a word, as a single

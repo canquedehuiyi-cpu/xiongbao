@@ -185,7 +185,12 @@ export function createDeviceSelector(
         return (await pick(botId, taskRef)).target;
       }
       const own = await pick(botId, `bot:${botId}`);
-      if (latestTask.delete(botId)) backTo(own.key);
+      // Over, and not one that began while this was looked up.
+      const last = latestTask.get(botId);
+      if (last && !fresh(pins.get(last))) {
+        latestTask.delete(botId);
+        backTo(own.key);
+      }
       return own.target;
     },
     use(botId, target) {

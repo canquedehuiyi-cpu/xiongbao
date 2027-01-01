@@ -36,7 +36,7 @@ import {
   TenantContextError,
 } from "../tenant/context";
 import { stoppedInQueue, withQueuedSignIn } from "../tenant/sign-in-frame";
-import { arrangementOf, calledOff } from "../threads/called-off";
+import { arrangementOf, calledOff, removedSince } from "../threads/called-off";
 import { ASK_AGAIN_MS, conversationBusy } from "../threads/one-at-a-time";
 import { holdWhileWorking } from "../work/loop";
 import { DEFAULT_MAX_ATTEMPTS, type WorkQueue } from "../work/queue";
@@ -53,7 +53,7 @@ import {
   type ApprovalResumeDependencies,
   type ApprovalService,
 } from "./service";
-import type { ApprovalAction } from "./types";
+import { type ApprovalAction, ApprovalRefusedError } from "./types";
 
 /** What the person reads on an approved action that was not carried out because their access was revoked. */
 export const APPROVAL_ACCESS_REVOKED =
@@ -936,10 +936,22 @@ export function createApprovalResumeTick(deps: {
                   threadId: action.threadId,
                 });
               },
-              validate: (action) =>
-                approvalService.validateReentry(action, () =>
+              validate: async (action, decidedAt) => {
+                const machine = approvedFor(action);
+                if (
+                  machine &&
+                  decidedAt &&
+                  (await runAsTenant(action.actorId, () =>
+                    removedSince(database, action.actorId, machine, decidedAt),
+                  ))
+                )
+                  throw new ApprovalRefusedError(
+                    "批准以后，本人移除了批准时用的那台电脑，这个批准不再算数。",
+                  );
+                return approvalService.validateReentry(action, () =>
                   executeApprovedAction(action),
-                ),
+                );
+              },
               execute: executeApprovedAction,
               /*
                * ONCE THE CARRIED-ON TURN HAS STARTED, NOTHING HERE RUNS IT AGAIN. Its tools ran as it
