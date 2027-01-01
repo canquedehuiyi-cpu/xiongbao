@@ -5,6 +5,11 @@ import { and, eq, inArray, isNull, sql } from "drizzle-orm";
 import { Observable } from "rxjs";
 import { createActivityStore } from "../src/activity/activity";
 import {
+  createDroppedTurnNotices,
+  TURN_OF_REMOVED_COMPUTER,
+  takeBackAcpTurns,
+} from "../src/agents/acp/account-cut";
+import {
   createAcpSessionHints,
   deviceAcpAgentFor,
   useDeviceAcp,
@@ -12,7 +17,10 @@ import {
 import { createAcpRelay } from "../src/agents/acp/relay";
 import { createAcpTurnStore } from "../src/agents/acp/turns";
 import { createHandoffDesk } from "../src/agents/handoff";
-import { startHandoffDelivery } from "../src/agents/handoff-wiring";
+import {
+  sayWhereTurnWasAsked,
+  startHandoffDelivery,
+} from "../src/agents/handoff-wiring";
 import {
   configureBotLifecycle,
   resetBotLifecycleForTests,
@@ -21,6 +29,7 @@ import { createAgentProfileStore } from "../src/agents/profile-store";
 import { loadDeviceAcpEmployee } from "../src/agents/runtime-agents";
 import { createDatabase } from "../src/db/client";
 import {
+  acpTurns,
   agentProfiles,
   agents,
   registeredDevices,
@@ -32,6 +41,7 @@ import {
 import { createDeviceChannel } from "../src/devices/channel";
 import { createDeviceQueue } from "../src/devices/queue";
 import { createDeviceStore } from "../src/devices/store";
+import { createTaskProjector } from "../src/tasks/projector";
 import { runAsTenant } from "../src/tenant/context";
 import { PostgresAgentRunner } from "../src/threads/postgres-runner";
 import { createWorkQueue, WORK_OFFERED_TOPIC } from "../src/work/queue";
@@ -49,7 +59,8 @@ const profiles = createAgentProfileStore(
   database,
   new URL("https://managed.example.test/ag-ui"),
 );
-const threadRunner = new PostgresAgentRunner(database);
+const board = createTaskProjector(database);
+const threadRunner = new PostgresAgentRunner(database, board);
 configureBotLifecycle({ database });
 const suite = randomUUID().slice(0, 8);
 const ROOT = "fld_0123456789abcdefghijkl";
@@ -84,9 +95,23 @@ class Slow extends AbstractAgent {
   }
 }
 
-/** What was said in the conversation that asked; `now`: it is mid-run, and nothing can be said there. */
+/** What was said and in which conversations; `now`: they are mid-run, and nothing can be said there. */
 const said: string[] = [];
+const saidIn: string[] = [];
 const talking = { now: false };
+const say = async ({ threadId, text }: { threadId: string; text: string }) => {
+  if (talking.now) return false;
+  said.push(text);
+  saidIn.push(threadId);
+  return true;
+};
+/** As the server starts it: what it says of an external employee's turn dropped while it waited. */
+const tellsDropped = createDroppedTurnNotices({
+  database,
+  closeCard: async () => undefined,
+  tell: sayWhereTurnWasAsked(database, say),
+  tellAgainMs: 50,
+});
 const stops: (() => unknown)[] = [];
 const startup = {
   async acquire<T>(open: () => Promise<T>, close: (opened: T) => unknown) {
@@ -146,11 +171,8 @@ await startHandoffDelivery({
     signalBusy: async () => undefined,
     recordActivity: async () => undefined,
   },
-  say: async ({ text }: { text: string }) => {
-    if (talking.now) return false;
-    said.push(text);
-    return true;
-  },
+  board,
+  say,
   startup,
 } as unknown as Parameters<typeof startHandoffDelivery>[0]);
 const activity = createActivityStore(database);
@@ -158,6 +180,7 @@ const activity = createActivityStore(database);
 const hired: string[] = [];
 beforeEach(async () => {
   said.length = 0;
+  saidIn.length = 0;
   talking.now = false;
   await clear();
 });
@@ -364,9 +387,22 @@ async function scene(name: string) {
           .map(({ status }) => status);
       }),
     me,
+    codex,
     deviceId,
     pairs,
     online,
+    /** Switched off: still theirs. */
+    off: () => channel.revoke(target),
+    /** What waits at the external employee for its computer. */
+    waiting: async () =>
+      (
+        await runAsTenant(me.id, () =>
+          database.select().from(acpTurns).where(eq(acpTurns.tenantId, me.id)),
+        )
+      ).map(({ status }) => status),
+    /** A day later the hop's row is gone. */
+    sweptAway: () =>
+      runAsTenant("platform", () => database.delete(workItems).where(mine)),
     behaves,
     handsOver,
     over: async () => (await hop())?.finishedAt != null,
@@ -450,7 +486,12 @@ for (const [n, [what, begins, change]] of CHANGES.entries())
     slow.free();
     expect(await until(here.over)).toBe(true);
     expect(here.prompts()).toBe(begins ? 1 : 0);
-    expect(said).toEqual(begins ? [] : [expect.stringContaining("还没开始")]);
+    expect(said).toEqual(
+      begins
+        ? []
+        : [expect.stringContaining(`交给${here.codex.name}的这件活还没开始`)],
+    );
+    expect(saidIn).toEqual(begins ? [] : [here.me.threadId]);
     expect(await here.shown()).toEqual([begins ? "delivered" : "stopped"]);
   });
 
@@ -484,4 +525,93 @@ test("the conversation that asked is mid-run as its turn comes: it is not begun,
   expect(await until(here.over)).toBe(true);
   expect(here.prompts()).toBe(0);
   expect(said).toEqual([expect.stringContaining("还没开始")]);
+});
+
+/** Handed over while the computer is off: the hop is over, and the turn waits at the external employee. */
+async function handedOverWhileOff(name: string) {
+  const here = await scene(name);
+  here.off();
+  await here.handsOver();
+  expect(await until(here.over)).toBe(true);
+  expect(await here.waiting()).toEqual(["queued"]);
+  expect(await here.shown()).toEqual(["delivered"]);
+  return here;
+}
+const isToldWhereItWasAsked = async (here: Scene, why = "那台电脑就被移除") => {
+  expect(here.prompts()).toBe(0);
+  expect(said).toEqual([
+    expect.stringContaining(`交给${here.codex.name}的这件活还没开始，${why}`),
+  ]);
+  expect(saidIn).toEqual([here.me.threadId]);
+};
+
+for (const [n, [what, waits, change]] of CHANGES.entries())
+  test(`the computer was off as the work was handed over, ${what}: ${waits ? "it still waits" : "over, and said where it was asked"}`, async () => {
+    const here = await handedOverWhileOff(`off-${n}`);
+    await change(here);
+    await tellsDropped(here.me.id);
+    if (waits) {
+      expect(await here.waiting()).toEqual(["queued"]);
+      expect(said).toEqual([]);
+      expect(await here.shown()).toEqual(["delivered"]);
+      return;
+    }
+    await isToldWhereItWasAsked(here);
+    expect(await here.waiting()).toEqual(["cancelled"]);
+    expect(await here.shown()).toEqual(["stopped"]);
+    // Once.
+    await tellsDropped(here.me.id);
+    expect(said).toHaveLength(1);
+  });
+
+test("the same with the conversation that asked mid-run: said there once it is over", async () => {
+  const here = await handedOverWhileOff("off-mid-run");
+  talking.now = true;
+  await removedAndBack(here);
+  await tellsDropped(here.me.id);
+  expect(said).toEqual([]);
+  talking.now = false;
+  expect(await until(() => said.length > 0)).toBe(true);
+  await isToldWhereItWasAsked(here);
+  expect(await here.shown()).toEqual(["stopped"]);
+});
+
+test("the same a day later, with the hop's row swept away: still said where it was asked", async () => {
+  const here = await handedOverWhileOff("off-swept");
+  await here.sweptAway();
+  await here.removes();
+  await tellsDropped(here.me.id);
+  await isToldWhereItWasAsked(here);
+});
+
+test("their whole account is cut instead: said where it was asked, and not shown as delivered", async () => {
+  const here = await handedOverWhileOff("off-cut");
+  await runAsTenant(here.me.id, () =>
+    takeBackAcpTurns(database, here.me.id, { keepOwn: false }),
+  );
+  await tellsDropped(here.me.id);
+  await isToldWhereItWasAsked(here, "熊宝账号就停用或注销了");
+  expect(await here.shown()).toEqual(["stopped"]);
+});
+
+test("asked of the external employee itself: said in its own conversation, as ever", async () => {
+  const here = await scene("off-direct");
+  const threadId = randomUUID();
+  await runAsTenant(here.me.id, async () => {
+    await database
+      .insert(threads)
+      .values({ id: threadId, agentId: here.codex.id, messagesSnapshot: [] });
+    await createAcpTurnStore(database).enqueue({
+      tenantId: here.me.id,
+      agentId: here.codex.id,
+      threadId,
+      deviceId: here.deviceId,
+      turnId: randomUUID(),
+      prompt: { content: [], runRef: randomUUID() },
+    });
+  });
+  await here.removes();
+  await tellsDropped(here.me.id);
+  expect(said).toEqual([TURN_OF_REMOVED_COMPUTER]);
+  expect(saidIn).toEqual([threadId]);
 });

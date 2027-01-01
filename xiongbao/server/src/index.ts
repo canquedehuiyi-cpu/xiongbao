@@ -72,7 +72,10 @@ import { wireCoordination } from "./agents/coordination-wiring";
 import { createAgentFetch } from "./agents/endpoint";
 import { createHandoffDesk } from "./agents/handoff";
 import { createHandoffRunner } from "./agents/handoff-runner";
-import { startHandoffDelivery } from "./agents/handoff-wiring";
+import {
+  sayWhereTurnWasAsked,
+  startHandoffDelivery,
+} from "./agents/handoff-wiring";
 import {
   createHardModelRoutes,
   createHardModelStore,
@@ -4107,14 +4110,7 @@ await startupLifecycle.run(async (startup) => {
         failed: true,
         onlyUnsettled: true,
       }),
-    tell: ({ tenantId, agentId, threadId, turnId, text }) =>
-      sayWhereAsked({
-        tenantId,
-        agentId,
-        threadId,
-        id: `acp-dropped-${turnId}`,
-        text,
-      }),
+    tell: sayWhereTurnWasAsked(database, sayWhereAsked),
   });
 
   /*

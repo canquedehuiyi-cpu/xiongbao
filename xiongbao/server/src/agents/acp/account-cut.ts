@@ -80,6 +80,8 @@ export type DroppedTurn = {
   agentId: string;
   threadId: string;
   turnId: string;
+  /** 让它排队的那一轮的卡（`acpPromptOf`）。 */
+  runRef?: string;
   /** 在对话里说的那一句。 */
   text: string;
 };
@@ -137,7 +139,7 @@ export function createDroppedTurnNotices(deps: {
       const text = computerRemoved ? TURN_OF_REMOVED_COMPUTER : DROPPED_TURN;
       try {
         if (runRef) await deps.closeCard(tenantId, runRef);
-        if (await deps.tell({ ...row, text })) continue;
+        if (await deps.tell({ ...row, runRef, text })) continue;
       } catch (error) {
         console.error(
           JSON.stringify({

@@ -517,11 +517,14 @@ export const STARTED_TURN_CUT_REASONS = {
 };
 
 /**
- * 写给大家看的（群里、会话列表的预览和它的实时消息、同事的卡片）去掉「谁的账号停用了」那半句：同事不该从这里知道。
+ * 写给大家看的（群里、会话列表的预览和它的实时消息、同事的卡片）去掉「谁的账号停用了」「谁的电脑被移除、换了账号」
+ * 那半句：同事不该从这里知道。
  * 停在哪、已经做了什么、接下来怎么办照留；完整的原因在本人的跟进卡、运行记录和他一对一的对话里。
  */
 export const forEveryone = (reason: string): string =>
-  reason.replace(/熊宝账号[就已]?停用或注销了?，/g, "");
+  reason
+    .replace(/熊宝账号[就已]?停用或注销了?，/g, "")
+    .replace(/(?:它用的)?那台电脑就被移除[^，。]*，/g, "");
 
 /** 一轮是断开时停下的，没有答完。 */
 export class AccountCutError extends Error {
