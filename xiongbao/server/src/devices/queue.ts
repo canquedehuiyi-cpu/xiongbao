@@ -456,7 +456,7 @@ export async function giveUpWaiting(
         cardIn: readonly string[];
         deviceId?: string | undefined;
         left?: ReadonlyMap<string, Left>;
-        /** Each piece of work has a computer of its own: what these conversations sent out goes with them. */
+        /** What these conversations sent out goes with them. */
         own?: boolean;
       },
 ): Promise<DispatchTarget[]> {
@@ -718,11 +718,17 @@ export function createDeviceQueue(
       cameBackAt,
       deviceId,
     };
-    const theirsOff = (tenant: string) =>
-      calledOff(tx, tenant, work, since, about);
-    if (actorId === tenantId) return theirsOff(tenantId);
+    if (actorId === tenantId)
+      return calledOff(tx, tenantId, work, since, about);
     await actAs(tx, actorId);
-    const theirs = await theirsOff(actorId);
+    // It is the owner's computer: what the person said of their own ones takes nothing of this back.
+    const theirs = await calledOff(
+      tx,
+      actorId,
+      { ...work, noComputer: true },
+      since,
+      about,
+    );
     await actAs(tx, tenantId);
     if (theirs) return theirs;
     const owners = await calledOff(

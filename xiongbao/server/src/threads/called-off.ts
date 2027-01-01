@@ -328,6 +328,28 @@ export async function movedOff(
   return moved !== undefined;
 }
 
+/**
+ * How they left a computer since then, in a conversation this work was sent out from: what was allowed there
+ * before is not done on it. `deviceId` where the approval names it; one that does not may have been for any.
+ * Of its own conversation the same marks are asked about in {@link calledOff}. In their own frame.
+ */
+export async function leftWhereAsked(
+  handle: Handle,
+  tenantId: string,
+  { threadId, deviceId }: { threadId: string; deviceId?: string | undefined },
+  since: Moment,
+): Promise<CalledOff | undefined> {
+  const [left] = await handle.execute<{ why: CalledOff }>(sql`
+    with recursive ${askedIn(tenantId, threadId)}
+    select payload->>'why' as why from ${workItems}
+    where tenant_id = ${tenantId} and kind = ${TAKEN_BACK}
+      and key in (select ${keyOf(tenantId, "left:")}::text || thread_id || ${deviceId ? `/${deviceId}` : ""}::text
+        from asked_in where thread_id <> ${threadId})
+      and finished_at >= ${moment(since)}
+    order by finished_at desc limit 1`);
+  return left?.why;
+}
+
 /** The computers an employee's conversations were told to go on with, where one is. In their own frame. */
 export async function chosenWith(
   handle: Handle,
@@ -660,20 +682,31 @@ export async function calledOff(
         })`,
   );
   /*
-   * Its own conversation's card is among the marks; this is where it was sent out from another one. What was
-   * allowed is not taken back there: nobody has that turn go on with a word of their own, so it does, and
-   * they are asked again about the computer it is on now ({@link movedOff}).
+   * Its own conversation's card is among the marks; these are where it was sent out from another one. 「暂不」
+   * there is about it as well. What was allowed is refused instead ({@link movedOff}, {@link leftWhereAsked}):
+   * nobody has that turn go on with a word of their own, so it does, and says what was not done or asks
+   * again about the computer it is on now.
    */
   if (
     deviceId &&
     !work.noComputer &&
     (about === "waiting" || about === "running")
-  )
+  ) {
+    when(
+      "declined",
+      sql`exists (with recursive ${askedIn(tenantId, threadId)}
+        select 1 from ${workItems} said
+        where said.tenant_id = ${tenantId} and said.kind = ${TAKEN_BACK}
+          and said.key in (select ${keyOf(tenantId, "computer:")}::text || thread_id
+            from asked_in where thread_id <> ${threadId})
+          and said.payload->>'why' = 'declined' and said.finished_at >= ${moment(marksSince)})`,
+    );
     when(
       "moved",
       sql`exists (select 1 from ${choiceFor(tenantId, threadId)} choice
         where choice.device <> ${deviceId} and choice.at >= ${moment(marksSince)})`,
     );
+  }
   /*
    * A cancelled task, and one somebody else has now. What waits goes with every task of the conversation:
    * which of them it was for is not known. A step under way goes with its own only, and so does an answer:

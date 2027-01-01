@@ -201,6 +201,9 @@ export function memoryDeviceStore(options?: { now?: () => number }) {
     async inConversation() {
       return { uses: null, waiting: {} };
     },
+    async usedInThread() {
+      return undefined;
+    },
     async tenantForCode(code) {
       const wanted = code.trim().toUpperCase();
       if (!wanted) return null;

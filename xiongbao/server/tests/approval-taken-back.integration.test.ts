@@ -127,7 +127,6 @@ async function world(name: string, queued = true) {
       ["old", "new"].map((deviceId) => ({
         deviceId,
         name: deviceId,
-        pairedByUserId: tenant,
         tokenHash: `${tenant}-${deviceId}`,
       })),
     );
@@ -478,22 +477,28 @@ async function world(name: string, queued = true) {
     );
   };
   const by = `user:${tenant}` as const;
-  const pairs = async (
-    person: string,
-    deviceId: string,
-    openAccount?: string,
-  ) => {
-    const { code } = await store.mintPairCode(person, person);
-    expect(
-      await store.redeemPairCode({
-        code,
-        deviceId,
-        name: deviceId,
-        platform: "win32",
-        ...(openAccount ? { openAccount } : {}),
-      }),
-    ).not.toBeNull();
-  };
+  /** The conversation the card is in: this one, or the one that handed this work over. */
+  let asker = threadId;
+  /** The conversation handed this to a colleague, who does it in a thread of its own that nobody is shown. */
+  const handedOver = () =>
+    as(async () => {
+      asker = randomUUID();
+      await database
+        .insert(threads)
+        .values({ id: asker, agentId: botId, messagesSnapshot: [] });
+      await database
+        .update(intelligenceChannelMappings)
+        .set({ threadId: asker })
+        .where(eq(intelligenceChannelMappings.threadId, threadId));
+      await database.insert(tasks).values({
+        title: "交给同事的活",
+        source: "handoff",
+        executorAgentId: botId,
+        channelRef: asker,
+        runRef: `${threadId}-r1`,
+        deviceId: target.deviceId,
+      });
+    });
   const back = {
     stop: () =>
       as(() =>
@@ -505,7 +510,7 @@ async function world(name: string, queued = true) {
     later: () =>
       as(() =>
         database.transaction((transaction) =>
-          giveUpWaiting(transaction, tenant, { cardIn: [threadId] }),
+          giveUpWaiting(transaction, tenant, { cardIn: [asker], own: true }),
         ),
       ),
     /** 「换电脑」 on the card that asked for the computer. */
@@ -542,21 +547,16 @@ async function world(name: string, queued = true) {
       );
       expect(await store.remove(tenant, row?.id ?? "")).toBe(true);
     },
-    pairedAgain: (deviceId: string) => pairs(tenant, deviceId),
-    /** Connected to somebody else's account, on this server or as it says on another, and back again. */
-    wentToAnother: async (deviceId: string, where: "here" | "elsewhere") => {
-      if (where === "elsewhere")
-        return pairs(tenant, deviceId, "an account of another server");
-      const other = `${tenant}-other`;
-      await runAsTenant(other, () =>
-        database.insert(users).values({
-          id: other,
-          email: `${other}@example.test`,
-          name: "Somebody else",
+    pairedAgain: async (deviceId: string) => {
+      const { code } = await store.mintPairCode(tenant, tenant);
+      expect(
+        await store.redeemPairCode({
+          code,
+          deviceId,
+          name: deviceId,
+          platform: "win32",
         }),
-      );
-      await pairs(other, deviceId);
-      await pairs(tenant, deviceId);
+      ).not.toBeNull();
     },
     restarted: async () => {
       selector = started();
@@ -605,6 +605,7 @@ async function world(name: string, queued = true) {
     goals,
     target,
     approved,
+    handedOver,
     turnComes,
     turns,
     comesOnline,
@@ -1087,6 +1088,28 @@ for (const [choose, kind, machine] of [...MODES, FOLDER])
       ]);
     });
 
+for (const [how, refused] of [
+  ["later", "本人选了先不连接电脑"],
+  ["new", "The approved action or resolved target has changed."],
+  ["old", undefined],
+] as const)
+  test(`a colleague's step in a folder on their computer, approved, and then ${how === "later" ? "「暂不」" : how === "new" ? "they go on with another computer" : "they go on with the same one"} where it was handed over: ${refused ? "not carried out, and the colleague goes on to say so" : "carried out"}`, async () => {
+    const here = await world(`handed-folder-${how}`);
+    here.connectHost();
+    here.comesOnline();
+    await here.handedOver();
+    const id = await here.approved(PERSON_INITIATOR, "allow_once", "host");
+    await settle(5);
+    if (how === "later") await here.back.later();
+    else await here.back.goesOn(how);
+    await here.withHostPoller(() => here.turnComes(id));
+    expect(here.hostRan).toEqual(refused ? [] : [COMMAND]);
+    expect(here.said).toEqual([]);
+    expect(here.continued).toEqual([
+      refused ? expect.stringContaining(refused) : expect.any(String),
+    ]);
+  });
+
 /*
  * Each conversation with a computer of its own, and that for a folder approved without saying which it was for.
  * It is left in other ways than on the card as well, and nobody says so then.
@@ -1249,28 +1272,6 @@ for (const [choose, kind, machine] of MODES)
     await here.withHostPoller(() => here.turnComes(since, { machine }));
     expect([...here.ran, ...here.hostRan, ...here.sent]).toHaveLength(1);
   });
-
-for (const [choose, kind, machine] of [...MODES, FOLDER])
-  for (const where of ["here", "elsewhere"] as const)
-    test(`${kind || "a command"}, approved for a computer that somebody else's account had since${where === "here" ? "" : ", on another server"}${choose ? ", one computer per person" : ""}: not carried out now that it is back, and the turn goes on`, async () => {
-      const here = await world(`handed-${kind}-${machine}-${where}`);
-      here.connectHost();
-      here.comesOnline();
-      if (choose) await here.back.choose("old");
-      const id = await here.approved(PERSON_INITIATOR, "allow_once", kind);
-      await settle(5);
-      await here.back.wentToAnother("old", where);
-      await settle(5);
-      const since = await here.approved(PERSON_INITIATOR, "allow_once", kind);
-      await here.withHostPoller(() => here.turnComes(id, { machine }));
-      expect([...here.ran, ...here.hostRan, ...here.sent]).toEqual([]);
-      expect(here.continued).toEqual([
-        expect.stringContaining("改连过别的账号"),
-      ]);
-      // Approved since it is back: for this account, and so carried out.
-      await here.withHostPoller(() => here.turnComes(since, { machine }));
-      expect([...here.ran, ...here.hostRan, ...here.sent]).toHaveLength(1);
-    });
 
 for (const how of ["later", "moved"] as const)
   test(`with employees on the deployment's computer, approved and then ${how} about their own: a command there is carried out, a step of an app on their own is not`, async () => {

@@ -217,7 +217,10 @@ export function createQueuedResultNotices(options: {
       tenantId,
       origin: { ...origin, botId: agentId, threadId },
       runId: `${queuedResultRunId(target, notice.key)}-asked`,
-      text: `交给同事做的那件事里，${queuedResultText(notice)}`,
+      text: `交给同事做的那件事里，${queuedResultText(
+        notice,
+        tenantId !== target.tenantId,
+      )}`,
     });
   };
   const retryMs = options.retryMs ?? RETRY_MS;
