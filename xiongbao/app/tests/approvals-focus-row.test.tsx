@@ -52,6 +52,7 @@ function waiting(
 }
 
 let requests: ApprovalInboxData["requests"] = [];
+let questions: ApprovalInboxData["questions"] = [];
 let approvalsFail = false;
 let originalFetch: typeof fetch;
 
@@ -80,7 +81,7 @@ beforeAll(() => {
         requests,
         rules: [],
         teamRules: [],
-        questions: [],
+        questions,
       });
     if (url.pathname === "/api/me")
       return Response.json({
@@ -98,6 +99,7 @@ beforeAll(() => {
 afterEach(() => {
   cleanup();
   requests = [];
+  questions = [];
   approvalsFail = false;
 });
 afterAll(async () => {
@@ -139,6 +141,35 @@ test("allowed with no network, the page says so at once, and nothing is sent onc
     await network.goes();
     fireEvent.click(allow);
     await view.findAllByText(/没有连上服务器，什么都没有改/);
+    await network.isBack();
+    expect(network.posts).toEqual([]);
+  } finally {
+    await network.restore();
+    globalThis.fetch = reads;
+  }
+});
+
+test("a question answered with no network keeps the words and says so, and nothing is sent once there is one", async () => {
+  questions = [
+    {
+      id: "q-1",
+      botId: ADA,
+      threadId: "thread-1",
+      question: "Which city?",
+      createdAt: new Date().toISOString(),
+    },
+  ];
+  const reads = globalThis.fetch;
+  const network = networkOf(reads);
+  globalThis.fetch = network.fetch;
+  try {
+    const view = inbox();
+    const box = await view.findByRole("textbox", { name: "你的回答" });
+    fireEvent.change(box, { target: { value: "Chicago" } });
+    await network.goes();
+    fireEvent.click(view.getByRole("button", { name: "发送回答" }));
+    await view.findByText(/没有连上服务器，什么都没有改/);
+    expect(box).toHaveProperty("value", "Chicago");
     await network.isBack();
     expect(network.posts).toEqual([]);
   } finally {

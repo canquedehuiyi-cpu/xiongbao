@@ -225,7 +225,7 @@ test("暂不 gives nothing, takes nothing back, tells the employee once to go on
   const skip = () =>
     view.findByRole("button", { name: "暂不使用你的 Gmail 账号" });
   await view.user.click(await skip());
-  await view.findByText("先不用你的 Gmail 账号，没有给出任何权限。");
+  await view.findByText("先不用你的 Gmail 账号。");
   expect(view.getByRole("region", { name: "暂不授权" })).toBeTruthy();
   expect(view.asked).toEqual([withoutAccountMessage("Gmail")]);
   await view.user.click(view.getByRole("button", { name: "重新选择" }));
@@ -280,7 +280,7 @@ test("暂不 on an old card, or in a group, says nothing for the person", async 
   for (const place of [here(false), undefined]) {
     const view = draw(place);
     await view.user.click(await view.findByRole("button", { name: /^暂不/ }));
-    await view.findByText("先不用你的 Gmail 账号，没有给出任何权限。");
+    await view.findByText("先不用你的 Gmail 账号。");
     expect(view.asked).toEqual([]);
     expect(sent).toEqual([]);
     cleanup();

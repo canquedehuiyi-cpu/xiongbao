@@ -34,6 +34,9 @@ export const CALLED_OFF = {
   stopped: "你就按了停止",
   declined: "你就选了先不连接电脑",
   moved: "你就改用了另一台电脑",
+  /** They went on with a computer, and since when it has been the one in use is not known, or only since. */
+  unsure: "批准时用的不一定是现在这台电脑",
+  removed: "你就移除了那台电脑",
   ended: "这件活就取消或换人接手了",
   run: "这次流程就被中止了",
   goal: "这个长期目标就暂停或结束了",
@@ -72,7 +75,7 @@ export type Work = {
    * then, and what had arranged it switched off before then, are not about what they came back for.
    */
   cameBackAt?: Moment | undefined;
-  /** The computer it would run on. */
+  /** The computer it would run on, where that is known. */
   deviceId?: string | undefined;
 };
 
@@ -105,6 +108,7 @@ const TAKEN_BACK = "work.taken-back";
  * What an entry counts for: an employee, a conversation, a turn, or what arranges work; and, from a
  * conversation's card, what was last said of a computer there (`computer`), and when they last said 「暂不」 or
  * left the one it had used for another (`left`), which going on with the same one again does not hide.
+ * `removed`: a computer, which may be paired again.
  */
 type Scope =
   | `bot:${string}`
@@ -112,6 +116,7 @@ type Scope =
   | `turn:${string}`
   | `computer:${string}`
   | `left:${string}`
+  | `removed:${string}`
   | `goal:${string}`
   | `routine:${string}`
   | `automation:${string}`
@@ -345,6 +350,7 @@ export async function calledOff(
     scopes.push(
       about === "approved" ? `left:${threadId}` : `computer:${threadId}`,
     );
+  if (about === "approved" && deviceId) scopes.push(`removed:${deviceId}`);
   const keys = scopes.map((scope) => sql`${keyOf(tenantId, scope)}`);
   const arranged =
     by && (about === "waiting" || about === "approved")

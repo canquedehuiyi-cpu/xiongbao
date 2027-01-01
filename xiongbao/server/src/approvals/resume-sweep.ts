@@ -151,6 +151,12 @@ function onTheirComputer(
     : isOwnersMachineTool(toolRef);
 }
 
+/** The computer of theirs it was approved for, where the approval names it (`onMachine` in computer/gateway.ts). */
+function approvedFor({ target }: ApprovalAction): string | undefined {
+  const machine = (target as { machine?: unknown } | null | undefined)?.machine;
+  return typeof machine === "string" ? machine : undefined;
+}
+
 /**
  * One pass of the approval resume loop: claim a decided approval, carry it out, and pick the waiting
  * turn back up — a responsibility run, a group conversation or a routine run — then tell the channel.
@@ -845,6 +851,7 @@ export function createApprovalResumeTick(deps: {
                             runId: action.continuation?.runId,
                             turn: action.continuation?.initiator?.resumed?.turn,
                             noComputer: !onTheirComputer(action, deps.machine),
+                            deviceId: approvedFor(action),
                             by: arrangementOf(action.continuation?.initiator),
                           },
                           decidedAt,

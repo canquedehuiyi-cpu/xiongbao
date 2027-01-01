@@ -12,6 +12,7 @@ import { cleanup, fireEvent, render, waitFor } from "@testing-library/react";
 import { AccessRequestInbox } from "@/components/approvals/access-requests";
 import { RequestError } from "@/lib/client";
 import { accessRequestQueryOptions } from "@/lib/plugins/access-requests";
+import { networkOf } from "./network";
 
 /**
  * 管理员的访问申请收件箱（审批页上，紧挨着审批收件箱）：列出待处理的申请，批准或驳回。
@@ -249,3 +250,22 @@ test("with nothing waiting, it says so", async () => {
   const view = draw();
   await view.findByText("没有待处理的访问申请。");
 });
+
+for (const press of ["批准", "驳回"])
+  test(`${press} with no network says so on that request, and is not sent once there is one`, async () => {
+    const network = networkOf(global.fetch);
+    global.fetch = network.fetch;
+    try {
+      const view = draw();
+      const [first] = await view.findAllByRole("button", { name: press });
+      await network.goes();
+      fireEvent.click(first as HTMLElement);
+      await view.findByText(
+        "没有连上服务器，什么都没有改。请看一下网络，再试一次。",
+      );
+      await network.isBack();
+      expect(network.posts).toEqual([]);
+    } finally {
+      await network.restore();
+    }
+  });

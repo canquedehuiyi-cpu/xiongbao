@@ -15,9 +15,18 @@ import {
 } from "../src/lib/app-access/mutations";
 import { appAccessKeys } from "../src/lib/app-access/queries";
 import {
+  answerPersonQuestionMutationOptions,
+  approvalPreferencesMutationOptions,
+  createApprovalRuleMutationOptions,
+  createTeamApprovalRuleMutationOptions,
   decideApprovalMutationOptions,
+  dismissPersonQuestionMutationOptions,
   revokeApprovalRuleMutationOptions,
   revokeConversationGrantMutationOptions,
+  revokeTeamApprovalRuleMutationOptions,
+  teamApprovalSettingsMutationOptions,
+  updateApprovalRuleMutationOptions,
+  updateTeamApprovalRuleMutationOptions,
 } from "../src/lib/approvals";
 import {
   chooseDeviceMutationOptions,
@@ -27,6 +36,7 @@ import {
 } from "../src/lib/devices/mutations";
 import { connectAccountMutationOptions } from "../src/lib/plugins/mutations";
 import { pluginKeys } from "../src/lib/plugins/queries";
+import { decideSharedUseMutationOptions } from "../src/lib/plugins/shared-use";
 import {
   clearTeamBotConsentsMutationOptions,
   revokeAppConsentsMutationOptions,
@@ -207,6 +217,34 @@ test("whatever gives, takes back or settles something is sent now or not at all:
       "grant",
     ],
     "take a rule back": [revokeApprovalRuleMutationOptions, "rule"],
+    "make a rule": [createApprovalRuleMutationOptions, {}],
+    "change a rule": [
+      updateApprovalRuleMutationOptions,
+      { id: "rule", behaviour: "allow" },
+    ],
+    "choose what is asked": [approvalPreferencesMutationOptions, {}],
+    "choose what is asked in the team": [
+      teamApprovalSettingsMutationOptions,
+      {},
+    ],
+    "make a team rule": [createTeamApprovalRuleMutationOptions, {}],
+    "change a team rule": [
+      updateTeamApprovalRuleMutationOptions,
+      { id: "rule", behaviour: "allow" },
+    ],
+    "take a team rule back": [revokeTeamApprovalRuleMutationOptions, "rule"],
+    "decide on a team account": [
+      decideSharedUseMutationOptions,
+      { id: "request", decision: "approve" },
+    ],
+    "answer a question": [
+      answerPersonQuestionMutationOptions,
+      { id: "question", response: "Chicago" },
+    ],
+    "put a question down": [
+      dismissPersonQuestionMutationOptions,
+      { id: "question" },
+    ],
     "mint a pair code": [() => mintPairCodeMutationOptions(), undefined],
     "choose a computer": [chooseDeviceMutationOptions, "computer"],
     "remove a computer": [removeDeviceMutationOptions, "computer"],

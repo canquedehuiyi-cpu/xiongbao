@@ -54,11 +54,11 @@ export type DeviceSelector = {
    * The one it is working on, and since when it certainly was: its latest task's, or its own without one.
    * None where that pick is over or its machine no longer there, and {@link peek} would name another.
    */
-  held: (
-    botId: string,
-    tenantId: string,
-  ) => { deviceId: string; at: Date } | undefined;
+  held: (botId: string, tenantId: string) => InUse | undefined;
 };
+
+/** `chosen`: because the person said so, and not as its own pick. */
+export type InUse = { deviceId: string; at: Date; chosen?: boolean };
 
 const DEFAULT_PIN_TTL_MS = 12 * 60 * 60 * 1000;
 const DEFAULT_MAX_PINS = 10_000;
@@ -70,8 +70,14 @@ const NO_PAIRED_MACHINE =
 const NO_CHOSEN_MACHINE =
   "这件事要在你的电脑上做，但还没有选员工用哪一台。请到「设置 › 电脑与设备」选一台，再让员工接着做。";
 
-/** `since`: where it was on this machine before the person said to go on with it (`use`). */
-type Pin = { tenantId: string; deviceId: string; at: number; since?: number };
+/** `since`: where that is not when it was picked: it came back to it, or the person said to go on with it. */
+type Pin = {
+  tenantId: string;
+  deviceId: string;
+  at: number;
+  since?: number;
+  chosen?: boolean;
+};
 
 export function createDeviceSelector(
   options: DeviceSelectorOptions,
@@ -151,13 +157,23 @@ export function createDeviceSelector(
   const held: DeviceSelector["held"] = (botId, tenantId) => {
     const pin = pins.get(latestTask.get(botId) ?? `${tenantId}/bot:${botId}`);
     return pin && fresh(pin) && pin.tenantId === tenantId
-      ? { deviceId: pin.deviceId, at: new Date(pin.since ?? pin.at) }
+      ? {
+          deviceId: pin.deviceId,
+          at: new Date(pin.since ?? pin.at),
+          chosen: pin.chosen ?? false,
+        }
       : undefined;
+  };
+  /** It turns to an earlier pick of its own: what it did meanwhile may have been on another machine. */
+  const backTo = (key: string) => {
+    const pin = pins.get(key);
+    if (pin) pins.set(key, { ...pin, since: now(), chosen: false });
   };
 
   return {
     async forTask(botId, taskRef) {
       const { key, target } = await pick(botId, `task:${taskRef}`);
+      if (latestTask.get(botId) !== key) backTo(key);
       latestTask.set(botId, key);
       return target;
     },
@@ -168,17 +184,19 @@ export function createDeviceSelector(
         const taskRef = key.slice(key.indexOf("/") + 1);
         return (await pick(botId, taskRef)).target;
       }
-      latestTask.delete(botId);
-      return (await pick(botId, `bot:${botId}`)).target;
+      const own = await pick(botId, `bot:${botId}`);
+      if (latestTask.delete(botId)) backTo(own.key);
+      return own.target;
     },
     use(botId, target) {
       const own = `${target.tenantId}/bot:${botId}`;
       const before = held(botId, target.tenantId);
-      const since =
-        before?.deviceId === target.deviceId ? before.at.getTime() : now();
+      const stays = before?.deviceId === target.deviceId;
+      const since = stays ? before.at.getTime() : now();
+      const chosen = stays ? before.chosen : true;
       for (const key of new Set([own, latestTask.get(botId) ?? own])) {
         pins.delete(key);
-        pins.set(key, { ...target, at: now(), since });
+        pins.set(key, { ...target, at: now(), since, chosen });
       }
     },
     held,

@@ -828,9 +828,7 @@ describe("carrying the task on once the app is ready", () => {
       await view.findByRole("button", { name: "暂不使用 Gmail" }),
     );
     expect(view.asked).toEqual([goWithoutMessage("Gmail")]);
-    expect((await card(view)).textContent).toContain(
-      "先不用 Gmail，没有给出任何权限。",
-    );
+    expect((await card(view)).textContent).toContain("先不用 Gmail。");
     expect(view.queryByRole("button", { name: "连接 Gmail" })).toBeNull();
     fireEvent.click(view.getByRole("button", { name: "重新选择" }));
     expect(view.getByRole("button", { name: "连接 Gmail" })).toBeTruthy();

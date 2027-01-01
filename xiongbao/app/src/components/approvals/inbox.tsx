@@ -55,8 +55,9 @@ export function ApprovalInbox({
   });
   const [answers, setAnswers] = useState<Record<string, string>>({});
   const answer = useMutation({
-    mutationFn: ({ id, response }: { id: string; response: string }) =>
+    ...atOnce(({ id, response }: { id: string; response: string }) =>
       answerPersonQuestion(id, response),
+    ),
     onSuccess: refresh,
   });
   const botName = useBotNames();
