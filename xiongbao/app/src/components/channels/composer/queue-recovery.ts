@@ -1,3 +1,4 @@
+import { RUN_ENDED_EARLY } from "@xiongbao/shared/run-stop";
 import { shortName } from "@/lib/brand";
 import type { QueuedMessage } from "./queue";
 
@@ -59,6 +60,8 @@ export const HERE_ONLY_NOTE =
 const BEGUN = "这一轮员工已经开始了，先看看做到哪了，再决定要不要重新发送。";
 /** 出错收尾、话要还给输入框的那一轮，员工已经开始了：原话再发一次，做过的会再做一遍，所以接着出错的原因说一句。 */
 export function begunBeforeItBroke(reason: string): string {
+  // 原因里已经叫人先核对了。
+  if (reason.includes(RUN_ENDED_EARLY)) return reason;
   if (/[。！？]$/.test(reason)) return `${reason}${BEGUN}`;
   return `${reason}${/[.!?]$/.test(reason) ? " " : "。"}${BEGUN}`;
 }

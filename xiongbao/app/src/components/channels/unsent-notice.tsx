@@ -66,15 +66,20 @@ export function UnsentNotice({ className }: { className?: string }) {
     (kept.starts.length === 0 && kept.places.length === 0)
   )
     return null;
+  // 刚断线、还没问到服务器的，不能说没有发出去：员工可能正在做。
+  const asking =
+    kept.starts.length === 0 && kept.places.every((place) => place.asking);
   return (
     <section
-      aria-label="没有发出去的消息"
+      aria-label={asking ? "正在确认的消息" : "没有发出去的消息"}
       className={cn(
         "flex flex-col gap-2 rounded-[12px] border border-signal/30 bg-signal-soft px-3 py-2.5 text-left text-[13px] text-signal-ink",
         className,
       )}
     >
-      <p className="m-0 font-semibold">有消息没有发出去</p>
+      <p className="m-0 font-semibold">
+        {asking ? "有消息还在确认有没有送到" : "有消息没有发出去"}
+      </p>
       {kept.places.length > 0 ? (
         <Places accountId={accountId} places={kept.places} />
       ) : null}

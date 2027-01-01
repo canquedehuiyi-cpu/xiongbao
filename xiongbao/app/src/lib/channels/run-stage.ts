@@ -102,6 +102,11 @@ export type RunStageTracker = {
    * 收尾事件先于轮计数归零到达（浏览器工具间隙的最后一个 run 也是），所以起点由这里兜底清。
    */
   turnClosed(): void;
+  /**
+   * 连接断了，这一页听不到这一轮了（它还在服务器上跑）：没等到收尾的 run 不会再有收尾，在哪一段也说不准了。
+   * 起点留着，接回来时历史会从头再放一遍，同一轮接着累计；真完了由 `turnClosed()` 清。
+   */
+  lost(): void;
 };
 
 /** 工具事件上的调用号；读不出就是 null（不计、也不删）。 */
@@ -196,6 +201,16 @@ export function createRunStageTracker(
     notify();
   };
 
+  const lost = () => {
+    runsOpen = 0;
+    open = false;
+    current = null;
+    pending = null;
+    marks = 0;
+    inFlight.clear();
+    notify();
+  };
+
   const feed = (event: StageEvent) => {
     switch (event.type) {
       case EventType.RUN_STARTED:
@@ -249,5 +264,6 @@ export function createRunStageTracker(
     started,
     ended,
     turnClosed,
+    lost,
   };
 }

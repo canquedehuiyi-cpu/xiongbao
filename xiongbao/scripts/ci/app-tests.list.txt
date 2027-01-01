@@ -200,6 +200,7 @@ tests/channel-menu-mutations.test.ts
 tests/channel-new-error-state.test.tsx
 tests/channel-order.test.ts
 tests/channel-pagination.test.tsx
+tests/channel-rejoin-turn.test.tsx
 tests/channel-search.test.ts
 tests/channel-socket-message.test.ts
 tests/channel-task-conversation.test.tsx

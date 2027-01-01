@@ -61,6 +61,8 @@ export type StreamActivity = {
   feed(event: StreamEvent): void;
   /** 页面说回放完了（或这一轮是自己发的）：之后的调用才算正在发生。 */
   live(): void;
+  /** 断线后再接回来，历史要从头再放一遍：又不报了，等下一次 `live()`。 */
+  replaying(): void;
 };
 
 /** 这一声的接收方，默认是页面共用的那一个；测试换成自己的。 */
@@ -129,6 +131,10 @@ export function createStreamActivity(
       const [first] = waiting;
       if (first === undefined) return;
       open.set(first[0], announcer.announce(botId));
+    },
+    replaying() {
+      isLive = false;
+      open.clear();
     },
   };
 }
