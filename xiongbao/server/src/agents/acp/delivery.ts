@@ -470,7 +470,8 @@ export function createAcpDelivery(options: {
 /**
  * 取消 reaches an external employee's turns too (spec §6: 外部员工排队或进行中的轮次一并取消): every turn of
  * the employee on the card's thread that is not over -- queued, on the computer, waiting for an answer
- * -- is cancelled through the relay's own stop (`cancelTurn`), as its hirer's stop would. So is the one the
+ * -- is cancelled through the relay's own stop (`cancelTurn`), as its hirer's stop would, but for the
+ * rounds of another card that is followed and open: those are that card's. So is the one the
  * card's round or the card's work began, wherever it runs: the card of work another employee handed over is
  * followed in the employee's conversation with its person, and done in one of its own. What
  * `createCardTurns`'s `cancelExternalTurn` is given.
@@ -488,11 +489,20 @@ export function cancelExternalTurns(deps: {
   },
 ) => Promise<void> {
   return async (tenantId, { threadId, agentId, runId, runRef }) => {
-    const open = await deps.turns.openInThread(tenantId, threadId, agentId);
+    // By now the card is over, or another employee's: what is another card's here is not this one's to stop.
+    const open = await deps.turns.openInThread(tenantId, threadId, agentId, {
+      ofNoOpenCard: true,
+    });
     for (const run of [runId, runRef])
       if (run) open.push(...(await deps.turns.openFor(tenantId, run)));
-    for (const id of new Set(open.map(({ turnId }) => turnId)))
-      await deps.relay.cancelTurn(tenantId, id);
+    // Each of them, whatever becomes of another.
+    const stopped = await Promise.allSettled(
+      [...new Set(open.map(({ turnId }) => turnId))].map((id) =>
+        deps.relay.cancelTurn(tenantId, id),
+      ),
+    );
+    for (const each of stopped)
+      if (each.status === "rejected") throw each.reason;
   };
 }
 

@@ -9,8 +9,9 @@ import {
   startThreadTurn,
   ThreadBusy,
 } from "./card-turns";
-import { createDelivery, type Delivery } from "./delivery";
+import { askedOn, createDelivery, type Delivery } from "./delivery";
 import {
+  askedInFull,
   handoverText,
   localDay,
   nudgeTextOf,
@@ -238,6 +239,7 @@ export function createNudgeRuns(deps: NudgeRunsDeps): NudgeRuns {
             card,
             // How long a card still waiting to be taken on has waited: since it was followed or handed over.
             waitingSince: await waitingSinceOf(transaction, tenantId, card),
+            asked: await askedOn(transaction, tenantId, taskId),
           } as const;
         }),
       );
@@ -258,13 +260,10 @@ export function createNudgeRuns(deps: NudgeRunsDeps): NudgeRuns {
       const external = claim.card.agentId
         ? await isExternal(tenantId, claim.card.agentId)
         : false;
-      const text = nudgeTextOf(
-        claim.card,
-        input.now,
-        input.timeZone,
-        claim.waitingSince,
-        { external },
-      );
+      const text =
+        nudgeTextOf(claim.card, input.now, input.timeZone, claim.waitingSince, {
+          external,
+        }) + askedInFull(claim.card.title, claim.asked);
       let outcome: "started" | "skipped_running";
       try {
         outcome = await startNudgeRun(tenantId, taskId, text);

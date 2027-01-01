@@ -22,7 +22,7 @@ import {
 } from "../user-preferences";
 import { heldSinceCut } from "./account-cut";
 import { TurnNotStarted } from "./card-turns";
-import { createDelivery, type Delivery } from "./delivery";
+import { askedOn, createDelivery, type Delivery } from "./delivery";
 import { EXTERNAL_DELIVERY_GUIDE } from "./delivery-tools";
 import { diffTitle } from "./diff-summary";
 import { clockOf } from "./due-time";
@@ -444,10 +444,16 @@ export function nudgeTextOf(
     : `【系统催办】${title}${promised}，进展如何？${what}`;
 }
 
+/** What the work was asked for (`askedOn`), after the words of a round that name it: none where its title has it all. */
+export const askedInFull = (title: string, asked: string | null | undefined) =>
+  asked && !title.includes(asked) ? `\n交代的原话：${asked}` : "";
+
 /** What the new coworker is told on a hand-over; an external employee is told what to write, not which tool to call. */
 export function handoverText(
   card: {
     title: string;
+    /** As `askedOn` has it. */
+    asked?: string | null;
     criteria: string | null;
     deliverable: DeliverableRef | null;
     progress: string | null;
@@ -469,7 +475,7 @@ export function handoverText(
       ]
     : [];
   return [
-    `【系统转交】这件活从另一位员工那里转给你：『${card.title}』。`,
+    `【系统转交】这件活从另一位员工那里转给你：『${card.title}』。${askedInFull(card.title, card.asked)}`,
     `验收标准：${card.criteria ?? "（没写）"}`,
     handedIn.length
       ? `已经交过的：${handedIn.join("；")}`
@@ -761,7 +767,11 @@ async function checkCard(
             hours.timeZone,
             claim.schedule.waitingSince,
             { external },
-          ),
+          ) +
+            askedInFull(
+              claim.card.title,
+              await askedOn(database, tenantId, taskId),
+            ),
       {
         now,
         previous: claim.card.lastNudgedAt,
