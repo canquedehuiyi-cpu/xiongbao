@@ -103,11 +103,9 @@ const made: string[] = [];
 
 /** `accountOnly`：只留熊宝账号登录，这时绑着的老用户也是整个人停下。 */
 export function setUp(accountOnly = false) {
-  configureSignIn({ database, accountOnly });
-  configureBotLifecycle({
-    database,
-    accessRevokedOf: (userId) => isAccessRevoked(database, userId),
-  });
+  const accessRevokedOf = (userId: string) => isAccessRevoked(database, userId);
+  configureSignIn({ database, accountOnly, accessRevokedOf });
+  configureBotLifecycle({ database, accessRevokedOf });
 }
 
 export async function tearDown() {
@@ -121,7 +119,7 @@ export async function tearDown() {
     await database.delete(workItems).where(inArray(workItems.tenantId, made));
     await database.delete(users).where(inArray(users.id, made));
   });
-  await database.$client.end({ timeout: 5 });
+  // 连接不关：在同一个进程里跑的别的测试文件用的是同一份，关了它们就连不上。
 }
 
 export type Person = Awaited<ReturnType<typeof person>>;

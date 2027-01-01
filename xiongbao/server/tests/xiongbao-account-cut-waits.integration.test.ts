@@ -76,6 +76,7 @@ import { createAccountService } from "../src/xiongbao-account/service";
 import {
   AccountCutError,
   configureSignIn,
+  FLOW_WAIT_CUT_REASON,
   pauseAccountWork,
   QUEUED_CUT_REASON,
 } from "../src/xiongbao-account/sign-in";
@@ -1361,6 +1362,100 @@ test.each(Object.keys(kinds) as (keyof typeof kinds)[])(
   },
   30_000,
 );
+
+/** 群组流程停在请本人到电脑前的那一步。 */
+async function parkedCrew(
+  w: Awaited<ReturnType<typeof world>>,
+  signedInWith: "own" | "xiongbao",
+) {
+  const step = (id: string, state: "awaiting_action" | "pending") => ({
+    id,
+    agentId: w.bot,
+    instruction: id,
+    state,
+    // 等本人的就是这一步的那一轮。
+    ...(state === "pending" ? {} : { runRef: `run-${w.id}` }),
+  });
+  const runId = await runAsTenant(w.id, async () => {
+    const [group] = await database
+      .insert(wakerGroups)
+      .values({ name: w.id, ownerUserId: w.id } as never)
+      .returning({ id: wakerGroups.id });
+    const [run] = await database
+      .insert(groupTaskRuns)
+      .values({
+        groupId: group?.id as string,
+        status: "awaiting_action",
+        steps: [step("登录", "awaiting_action"), step("下单", "pending")],
+        signedInWith,
+      })
+      .returning({ id: groupTaskRuns.id });
+    return run?.id as string;
+  });
+  await startedBy(w, { kind: "routine", id: `${GROUP_RUN_PREFIX}${runId}` });
+  const row = () =>
+    runAsTenant(w.id, async () => {
+      const [run] = await database
+        .select()
+        .from(groupTaskRuns)
+        .where(eq(groupTaskRuns.id, runId));
+      return run;
+    });
+  return { runId, row };
+}
+
+test.each([
+  ["xiongbao", FLOW_WAIT_CUT_REASON],
+  ["own", undefined],
+] as const)(
+  "群组流程停在这里时断开，凭 %s 安排的：照样停着；员工不会再回来做的，写在那一步上，别的步骤不写",
+  async (via, reason) => {
+    const w = await world();
+    const crew = await parkedCrew(w, via);
+    await w.cut(true);
+    const run = await crew.row();
+    expect(run?.status).toBe("awaiting_action");
+    expect(run?.steps.map(({ state, error }) => [state, error])).toEqual([
+      ["awaiting_action", reason],
+      ["pending", undefined],
+    ]);
+  },
+  30_000,
+);
+
+test("本人已经点了「我处理完了」，流程停在下一步上，这时断开：不写到下一步上", async () => {
+  const w = await world();
+  const crew = await parkedCrew(w, "xiongbao");
+  const steps = (await crew.row())?.steps.map((step) => ({
+    ...step,
+    state: step.state === "pending" ? "awaiting_action" : "done",
+  })) as (typeof groupTaskRuns.$inferSelect)["steps"];
+  await runAsTenant(w.id, () =>
+    database
+      .update(groupTaskRuns)
+      .set({ cursor: 1, steps })
+      .where(eq(groupTaskRuns.id, crew.runId)),
+  );
+  await w.cut(true);
+  expect((await crew.row())?.steps).toEqual(steps);
+}, 30_000);
+
+test("群组流程停在这里，本人已经中止了：他后来再交还电脑、取消，员工都不接着做，也不再来一次", async () => {
+  for (const status of ["completed", "cancelled"]) {
+    const w = await world();
+    const crew = await parkedCrew(w, "own");
+    await runAsTenant(w.id, () =>
+      database
+        .update(groupTaskRuns)
+        .set({ status: "aborted" })
+        .where(eq(groupTaskRuns.id, crew.runId)),
+    );
+    w.handoff.status = status;
+    await w.tick();
+    expect([status, w.agent.ran, await w.row()]).toEqual([status, 0, "done"]);
+    expect(w.logs).toEqual([]);
+  }
+}, 30_000);
 
 test.each([
   ["先等过一次批准，记着的还是那一次", { kind: "approval", approvalId: "a-1" }],

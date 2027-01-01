@@ -1,7 +1,7 @@
 import type { Message } from "@ag-ui/client";
 import { RUN_ENDED_EARLY } from "@xiongbao/shared/run-stop";
 import { HeadlessToolSuspension } from "../computer/headless-tools";
-import { NOBODY_CAME, waitsAtComputer } from "../computer/nobody-came";
+import { NOBODY_CAME, stepAtComputer } from "../computer/nobody-came";
 import type { TurnRunner } from "../routines/runner";
 import { GROUP_RUN_PREFIX } from "./initiator";
 import type { PipelineStepRunner } from "./store";
@@ -114,16 +114,9 @@ export function createPipelineStepRunner(options: {
       return { status: "done", output: replyText };
     } catch (error) {
       if (error instanceof HeadlessToolSuspension) {
-        /*
-         * Its person did not come to the computer in time. A WakerFlow's step fails, and is retried from
-         * there. A crew's run has no retry: its page has 「我处理完了」, which carries it on from this step,
-         * so it stays parked, unless the turn ran out of its own time, which has always been a failure.
-         */
-        if (
-          waitsAtComputer(error.waiting) &&
-          (input.flowId || error.waiting.outOfTime)
-        )
-          return { status: "failed", error: NOBODY_CAME };
+        // Its person did not come to the computer in time.
+        const waited = stepAtComputer(error.waiting, Boolean(input.flowId));
+        if (waited?.fails) return { status: "failed", error: NOBODY_CAME };
         const approvalId = approvalIdOf(error.waiting);
         // WF8: a turn waiting on a question (and only that kind of wait) says what it asked, so the
         // WakerFlow page can take the answer. A device or sign-in wait is not a question.
@@ -135,6 +128,7 @@ export function createPipelineStepRunner(options: {
           status: "awaiting_action",
           ...(approvalId ? { approvalId } : {}),
           ...(question ? { question } : {}),
+          ...(waited?.note ? { note: waited.note } : {}),
         };
       }
       return {

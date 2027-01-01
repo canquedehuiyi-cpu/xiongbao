@@ -5,6 +5,7 @@ import type { TurnRunner } from "@xiongbao/toolkit/run-turn";
 import { z } from "zod";
 import type { RunAssertion } from "../agents/callback-token";
 import type { AgentActor } from "../agents/profile-types";
+import type { AuditInitiator } from "../audit";
 import type { ChannelStore } from "../channels/routes";
 import type { DeliveryScope } from "../delivery/types";
 import type { ResponsibilityStore } from "../responsibilities/types";
@@ -61,6 +62,11 @@ export function createPersonResponseTick(deps: {
     input: { id: string; text: string; kind: "reply" },
   ) => Promise<void>;
   board?: Pick<TaskProjector, "finished">;
+  /** The crew's run that asked was called off by its person since: their answer carries nothing on. */
+  calledOff?: (
+    tenantId: string,
+    initiator: AuditInitiator | undefined,
+  ) => Promise<boolean>;
   /** An answer its person's 熊宝 account was cut on goes back to them (`reopenStoppedAnswer`). */
   reopen?: (item: {
     key: string;
@@ -157,6 +163,15 @@ export function createPersonResponseTick(deps: {
             );
             if (putBack) return;
             if (await givenBack(tenantId)) return;
+            if (await deps.calledOff?.(tenantId, payload.question.initiator)) {
+              await leftUndone(tenantId, item, undefined);
+              await approvalQueue.finish({
+                kind: item.kind,
+                key: item.key,
+                owner: personResponseOwner,
+              });
+              return;
+            }
             await authoriseQuestion(payload.question);
             const answerId = questionAnswerId(item.key, payload.question);
             const outcome = await resumePersonQuestion({

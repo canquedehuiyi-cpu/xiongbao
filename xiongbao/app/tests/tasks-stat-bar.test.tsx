@@ -204,6 +204,14 @@ const mixed = [
 ];
 
 test("statLaneOf files a followed card awaiting review under 需要操作 and an unfollowed one under 已结束", () => {
+  // 员工只答了一段话：够不够只有本人知道，还等着他。看过了就是结束。
+  const words = {
+    deliverableRef: { wordsOnly: true, notes: ["只答了一段话"] },
+  };
+  expect(statLaneOf({ status: "awaiting_review", ...words })).toBe(
+    "needs_action",
+  );
+  expect(statLaneOf({ status: "done", ...words })).toBe("ended");
   expect(statLaneOf({ status: "awaiting_review", tracked: true })).toBe(
     "needs_action",
   );

@@ -284,8 +284,9 @@ export async function readHandoff(
 
 /**
  * Whether the masked box for one value is still open. The computer holds one at a time and clears it
- * when the value is typed in, when the person takes the wheel, and when it expires, and says nothing
- * of which; `late` is a turn that was carried on after the wait it had made, and says so.
+ * when the value is typed in, when the person takes the wheel, and when it expires. It says which only
+ * for the last (`secretExpired`), and a computer from before that not even then; `late` is a turn that was
+ * carried on after the wait it had made, and says so.
  */
 export async function readSecret(
   gateway: WaitGateway,
@@ -295,6 +296,14 @@ export async function readSecret(
 ): Promise<Reading> {
   const state = await gateway.control(seat);
   if (state.secretWanted !== undefined) return { open: true };
+  if (state.secretExpired)
+    return {
+      open: false,
+      result: {
+        ok: false,
+        reason: `The request for ${label} ran out of time and nothing was entered. Nothing has been marked complete.`,
+      },
+    };
   return {
     open: false,
     result: {
@@ -407,10 +416,16 @@ export function createComputerWaitSweep(deps: {
             await deps.store.release(wait.id);
             return;
           }
+          // Reading the computer takes a while, and so does making the Bot ready: the wait may have been
+          // ended in the meantime, and its person told that it does not go on. So it is asked again then.
+          let before: boolean | undefined;
+          const ended = async () => before ?? !(await deps.store.held(wait.id));
+          // Closed from here it has not been ended: what the turn still writes down after that, its card
+          // above all, is told how it was before.
+          const closing = async () => {
+            before = await ended().catch(() => false);
+          };
           try {
-            // Reading the computer takes a while, and so does making the Bot ready: the wait may have been
-            // ended in the meantime, and its person told that it does not go on. So it is asked again then.
-            const ended = async () => !(await deps.store.held(wait.id));
             if (await ended()) return;
             const { result } = reading;
             await withWorkSignIn(
@@ -419,9 +434,11 @@ export function createComputerWaitSweep(deps: {
               () => deps.resume(wait, JSON.stringify(result)),
               ended,
             );
+            await closing();
             await deps.store.finish(wait.id);
             carriedOn(wait.id);
           } catch (error) {
+            await closing();
             // Another turn has the conversation: nothing ran, and it is no failed try.
             if (conversationBusy(error)) {
               await deps.store.release(wait.id);

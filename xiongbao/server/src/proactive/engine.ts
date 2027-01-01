@@ -746,7 +746,7 @@ export function createProactiveEngine(deps: ProactiveEngineDeps) {
             cardOwnedByCaller: deps.board !== undefined,
           });
         const { stopped } = await (signIn
-          ? withWorkSignIn(setting.ownerUserId, signIn.via, start)
+          ? withWorkSignIn(setting.ownerUserId, signIn, start)
           : start());
         if (stopped) throw new Error(RUN_ENDED_EARLY);
       } catch (error) {

@@ -81,6 +81,7 @@ import {
   createSignInOfWork,
   FOLLOW_UP_CUT_REASON,
   hasLiveWork,
+  NOT_STARTED_CUT_REASON,
   ownAlsoEnds,
   pauseAccountWork,
   REOPEN_NEEDS_REVIEW,
@@ -556,7 +557,9 @@ test("刚好撞上断开、没来得及关掉的，到点也不开工；邮箱�
 
 class Scripted extends AbstractAgent {
   readonly stream = new ReplaySubject<BaseEvent>();
+  ran = false;
   run(): Observable<BaseEvent> {
+    this.ran = true;
     return this.stream.asObservable();
   }
   override abortRun(): void {
@@ -666,19 +669,24 @@ test("凭公司账号的令牌来的人：算原来的登录，熊宝账号断�
               })
               .pipe(toArray()),
           ),
-        ).catch((error: Error) => error.message);
-        return { via, ran: Array.isArray(events) };
+        );
+        const said = events.flatMap(
+          (event) => (event as { delta?: string }).delta ?? [],
+        );
+        return { via, ran: agent.ran, said };
       }),
     );
   };
   expect(await chat({ authorization: who.id })).toEqual({
     via: "own",
     ran: true,
+    said: [],
   });
-  // 登录已经在断开时删掉的，照样不开始。
+  // 登录已经在断开时删掉的，照样不开始，写明没有交给员工。
   expect(await chat({ cookie: "gone" })).toEqual({
     via: "unknown",
     ran: false,
+    said: [NOT_STARTED_CUT_REASON],
   });
 });
 
@@ -1404,7 +1412,7 @@ test("只留熊宝账号登录时断开：邮箱安排的也停；退回以后�
   try {
     signIns(true);
     await disconnect(who);
-    expect(await signInOf(who.id, { signedInWith: "own" })).toEqual({
+    expect(await signInOf(who.id, { signedInWith: "own" })).toMatchObject({
       via: "own",
       cut: true,
     });

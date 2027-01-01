@@ -4,7 +4,14 @@ import { join } from "node:path";
 import { eq, inArray, notInArray, sql } from "drizzle-orm";
 import { cullStagedAttachments } from "../scripts/cull-staged-attachments";
 import { createDatabase, type Database } from "../src/db/client";
-import { attachments, channels, users } from "../src/db/schema";
+import {
+  attachments,
+  channels,
+  revokedAccess,
+  sessions,
+  users,
+  xiongbaoAccountLinks,
+} from "../src/db/schema";
 import { runAsTenant } from "../src/tenant/context";
 import { TEST_POOL, testDatabaseUrl } from "./support/database";
 
@@ -389,6 +396,103 @@ describe("sweeping staged attachments", () => {
     } finally {
       await runAsTenant(otherTenant, () =>
         database.delete(attachments).where(eq(attachments.id, unrelated.id)),
+      );
+    }
+  });
+});
+
+/*
+ * A message sent as the account was cut stays on its person's page, to be sent by hand once they are back.
+ * The day a staged file is kept must not run out while they cannot get in.
+ */
+describe("somebody who could not come back for their files", () => {
+  const linked = (userId: string, disabled: boolean) =>
+    runAsTenant(userId, () =>
+      database.insert(xiongbaoAccountLinks).values({
+        userId,
+        accountId: randomUUID(),
+        userName: "熊宝用户",
+        disabled,
+      }),
+    );
+  const signedIn = (userId: string, hoursAgo: number, hoursLeft = 24) =>
+    database.insert(sessions).values({
+      id: randomUUID(),
+      userId,
+      token: randomUUID(),
+      createdAt: ago(hoursAgo),
+      expiresAt: sql`now() + ${hoursLeft}::float8 * interval '1 hour'`,
+    });
+
+  const cases: [
+    string,
+    { daysAgo: number; kept: boolean },
+    (userId: string) => Promise<unknown>,
+  ][] = [
+    [
+      "their 熊宝 account is disconnected",
+      { daysAgo: 5, kept: true },
+      async (id) => {
+        await linked(id, true);
+        await signedIn(id, 200);
+      },
+    ],
+    [
+      "it is connected again and they have not signed in yet",
+      { daysAgo: 5, kept: true },
+      (id) => linked(id, false),
+    ],
+    [
+      "they signed in again an hour ago",
+      { daysAgo: 5, kept: true },
+      async (id) => {
+        await linked(id, false);
+        await signedIn(id, 1);
+      },
+    ],
+    [
+      "signed in again an hour ago, with no 熊宝 account",
+      { daysAgo: 5, kept: true },
+      (id) => signedIn(id, 1),
+    ],
+    [
+      "they have been back for longer than the window",
+      { daysAgo: 5, kept: false },
+      async (id) => {
+        await linked(id, false);
+        await signedIn(id, 30);
+      },
+    ],
+    [
+      "an administrator disabled them",
+      { daysAgo: 5, kept: true },
+      (id) =>
+        database.insert(revokedAccess).values({
+          email: `${id}@example.test`.toLowerCase(),
+          revokedBy: "admin",
+        }),
+    ],
+    [
+      "they never came back",
+      { daysAgo: 31, kept: false },
+      (id) => linked(id, true),
+    ],
+  ];
+  test.each(cases)("%s", async (_name, { daysAgo, kept }, away) => {
+    const { userId, channelId } = await seedChannel();
+    const id = await stagedAttachment({ channelId, userId, daysAgo });
+    try {
+      await runAsTenant("platform", () => away(userId));
+      const { deleted, survivors } = await sweep({ olderThanHours: 24 });
+      expect(survivors.has(id)).toBe(kept);
+      expect(deleted).toBe(kept ? 0 : 1);
+    } finally {
+      await runAsTenant("platform", () =>
+        database
+          .delete(revokedAccess)
+          .where(
+            eq(revokedAccess.email, `${userId}@example.test`.toLowerCase()),
+          ),
       );
     }
   });

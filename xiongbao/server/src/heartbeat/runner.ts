@@ -304,7 +304,7 @@ export function createHeartbeatRunner(deps: HeartbeatRunnerDeps) {
       });
     const claimed = claimCards
       ? await (signIn
-          ? withWorkSignIn(payload.ownerUserId, signIn.via, claim)
+          ? withWorkSignIn(payload.ownerUserId, signIn, claim)
           : claim()
         )
           .then((count) => count ?? 0)
@@ -359,7 +359,7 @@ export function createHeartbeatRunner(deps: HeartbeatRunnerDeps) {
               cardOwnedByCaller: true,
             });
           const said = await (signIn
-            ? withWorkSignIn(payload.ownerUserId, signIn.via, turn)
+            ? withWorkSignIn(payload.ownerUserId, signIn, turn)
             : turn());
           // 本人叫停的：说了一半的话不当成有事去告诉他。
           if (said.stopped) throw new Error(RUN_ENDED_EARLY);

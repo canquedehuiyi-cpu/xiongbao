@@ -2756,7 +2756,7 @@ export function createApp(
       if (frame === null)
         return context.json({ error: "Not authorised." }, 403);
       // A Bot answering a hop: what it does is that hop's doing, as in its in-process turn.
-      const { handoff, endsWithAccount } = verdict.run;
+      const { handoff, endsWithAccount, acceptedAt } = verdict.run;
       const inHop = <T>(work: () => T): T =>
         handoff
           ? withQueuedSignIn(
@@ -2773,7 +2773,13 @@ export function createApp(
        */
       if (
         endsWithAccount &&
-        (await inHop(() => endedAtCut(verdict.actorId, endsWithAccount, true)))
+        (await inHop(() =>
+          endedAtCut(
+            verdict.actorId,
+            endsWithAccount,
+            acceptedAt ?? verdict.signedAt,
+          ),
+        ))
       )
         return context.json({ error: "Not authorised." }, 401);
       return runAsTenant(frame, async () => {

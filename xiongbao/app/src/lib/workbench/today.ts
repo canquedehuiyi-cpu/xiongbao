@@ -1,5 +1,6 @@
 import type { ApprovalInboxData } from "@/lib/approvals";
 import type { UnifiedEntry } from "@/lib/autonomous/unified";
+import { wordsOnlyOf } from "@/lib/tasks/words-only";
 
 /*
  * 工作台首页的今日口径（聊天工作台规格「今日 / 今晚的口径」），全按浏览器本地时区：
@@ -9,6 +10,7 @@ import type { UnifiedEntry } from "@/lib/autonomous/unified";
  *   服务端 `projector.finished` 写的），和你查收或归档后的已完成（`done`）。失败不算。
  *   - 只数本人的员工做完的（和「在岗员工」是同一群人）：团队版的看板读得到整个工作区的卡，别人员工做完的
  *     不算进这个人的今日完成，两个数才对得上。
+ *   - 员工只答了一段话就交了的（`wordsOnlyOf`）不算：是不是只要这些，等你查收了才知道。
  *   - 归档了的卡（`archivedAt` 有值）不算：归档会把 `updatedAt` 刷成归档那一刻，算进来就会在归档时冒出
  *     一条「X 完成了「…」」。
  * - 今晚定时任务：现在到下一个早上 06:00 之间要跑的自主工作项（`nextRunAt`）。
@@ -32,6 +34,8 @@ export type TodayTask = {
    * 一轮失败服务器不改卡的状态，卡仍是 `running`。老服务端不带。
    */
   lastError?: string | null;
+  /** 员工交出来的东西（看板同一列）；只有一段话的那种（`wordsOnlyOf`），等你看过才算做完。老服务端不带。 */
+  deliverableRef?: unknown;
 };
 
 /** 算「做完了」的任务状态。 */
@@ -93,6 +97,9 @@ function completedToday<T extends TodayTask>(
         own.has(task.executorAgentId) &&
         !task.archivedAt &&
         COMPLETED_STATUSES.includes(task.status) &&
+        !(
+          task.status === TO_ACCEPT_STATUS && wordsOnlyOf(task.deliverableRef)
+        ) &&
         timeOf(task.updatedAt) >= since,
     )
     .sort((a, b) => timeOf(b.updatedAt) - timeOf(a.updatedAt));

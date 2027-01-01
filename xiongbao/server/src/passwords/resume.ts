@@ -1,6 +1,14 @@
+import type { Message } from "@ag-ui/client";
 import { RUN_ENDED_EARLY, replyShown } from "@xiongbao/shared/run-stop";
 import { HeadlessToolSuspension } from "@xiongbao/toolkit/headless-tools";
-import { and, eq, inArray, isNull, ne, or, sql } from "drizzle-orm";
+import {
+  type AskedTool,
+  askedForAToolBefore,
+  runThatFailed,
+  toolsAskedBefore,
+} from "@xiongbao/toolkit/run-turn";
+import { and, desc, eq, inArray, isNull, lte, ne, or, sql } from "drizzle-orm";
+import { askedPerson } from "../agents/ask-end";
 import { arrangedBy } from "../approvals/arranged-by";
 import {
   type ApprovalContinuation,
@@ -9,6 +17,13 @@ import {
 import type { AuditInitiator } from "../audit";
 import { firingOfInitiator } from "../automations/initiator";
 import { exhausted } from "../automations/store";
+import {
+  brokeOffInStep,
+  NOT_BEGUN_ASKED_IN_STEP,
+  NOT_BEGUN_IN_STEP,
+  NOT_COMING_BACK,
+  STILL_FOLLOWED_IN_STEP,
+} from "../computer/nobody-came";
 import type { Database } from "../db/client";
 import {
   automationFirings,
@@ -21,13 +36,26 @@ import {
   routines,
   taskEvents,
   tasks,
+  threads,
 } from "../db/schema";
 import {
   responsibilities,
   responsibilityRuns,
 } from "../db/schema/responsibilities";
 import type { DeliveryScope } from "../delivery/types";
+import {
+  crewRunOf,
+  handledByPerson,
+  noteOnParkedStep,
+  runCalledOff,
+} from "../pipeline/parked";
+import { REFUSAL_MARKER } from "../plugins/tools";
+import { lastingRefusal, rateLimited } from "../provider-error";
 import { endAnsweredRun } from "../responsibilities/account-cut";
+import { askedInOtherTurns, gotTo } from "../tasks/acted";
+import { askedBeforeWait, SUMMARISED_AWAY } from "../tasks/delivery-stream";
+import { ACCEPT_TASK } from "../tasks/delivery-tools";
+import { NUDGE_RUN_PREFIX } from "../tasks/initiator";
 import type { TaskProjector } from "../tasks/projector";
 import {
   currentSignIn,
@@ -40,6 +68,7 @@ import { conversationBusy, NeverBeganError } from "../threads/one-at-a-time";
 import { carriedOn, carryingOn } from "../threads/stopped-runs";
 import {
   AccountCutError,
+  FLOW_WAIT_CUT_REASON,
   QUEUED_CUT_REASON,
   STARTED_TURN_CUT_REASONS,
   signInOfWork,
@@ -48,6 +77,82 @@ import {
 } from "../xiongbao-account/sign-in";
 import { signInToolResult } from "./service";
 import type { SignInRequestRecord } from "./types";
+
+/** What to do about work that goes on by itself on a card that is still followed. */
+const STILL_FOLLOWED =
+  "这件活还在跟进，到时间会再叫员工接着做，不用重新交代；不想再做，就在看板上取消它。";
+const ASKED_YOU = "它问了你一句话，还在等你答：答了它就接着做。";
+
+const MAY_BE_DONE = "有的动作可能已经做成，请先看看做到哪了";
+
+/** Said of a turn that was carried on, did something, and then stopped without a word of how it went. */
+export const STOPPED_HALF_WAY = `员工接着往下做了，但没说做成没有就停了。${MAY_BE_DONE}，再决定要不要重新交代。`;
+
+/** The same, where the work is still followed. */
+export const STOPPED_HALF_WAY_FOLLOWED = `员工接着往下做了，但没说做成没有就停了。${MAY_BE_DONE}。${STILL_FOLLOWED}`;
+
+const whyItBroke = (error: unknown): string => {
+  if (rateLimited(error)) return "模型这会儿太忙，限流了";
+  const refused = lastingRefusal(error);
+  return `员工接着做的时候出错停了${refused ? `：${refused}` : ""}`;
+};
+
+/**
+ * Said of one that surely had not begun: it only looked, took the work on, or asked its person something
+ * (`asked`), and then the model was too busy or the connection dropped. `followed`: the card of this work
+ * is still followed. `earlier`: something was done in this conversation before they said this. Whether that
+ * was for the same work is only read from their words, so nothing is said about it but that it stays done.
+ */
+export const notBegun = (
+  error: unknown,
+  asked: boolean,
+  followed = false,
+  earlier = false,
+): string => {
+  const again = earlier
+    ? "把这次的话重新说一遍就行，以前做过的不用再交代。"
+    : "重新交代一次就行。";
+  return `${whyItBroke(error)}。${earlier ? "这次交代的还没开始做" : "还没开始做，什么都没有改动"}。${
+    asked
+      ? ASKED_YOU
+      : followed
+        ? STILL_FOLLOWED
+        : lastingRefusal(error)
+          ? `处理好以后，${again}`
+          : `还要做的话，过一会儿${again}`
+  }`;
+};
+
+/**
+ * Said of one that had not begun, where something was done in this conversation while it waited: its person may
+ * have had this very work done another way, so it is not said that it has not begun, nor to ask for it again.
+ */
+export const actedMeanwhile = (
+  error: unknown,
+  asked: boolean,
+  followed = false,
+): string =>
+  `${whyItBroke(error)}。停下来等你的时候，它可能另外动过手，${MAY_BE_DONE}${
+    asked
+      ? `。${ASKED_YOU}`
+      : followed
+        ? `。${STILL_FOLLOWED}`
+        : "，再决定要不要重新交代。"
+  }`;
+
+/** Said of one that did nothing since its person came, and had acted before it stopped for them. */
+export const actedBefore = (
+  error: unknown,
+  asked: boolean,
+  followed = false,
+): string =>
+  `${whyItBroke(error)}。停下来等你以前，它已经动过手，${MAY_BE_DONE}${
+    asked
+      ? `。${ASKED_YOU}`
+      : followed
+        ? `。${STILL_FOLLOWED}`
+        : "，再决定要不要重新交代。"
+  }`;
 
 /**
  * What a turn that waited on a person's answer at the computer does once it comes (期九·三), whichever
@@ -74,7 +179,92 @@ export type WaitAnswer = {
   content: string;
   /** The id of the message the result is written under; the same for a retry, so a retry adds nothing. */
   messageId: (snapshot: ApprovalContinuation) => string;
+  /** It is not tried again after this: a turn that breaks is told of in the conversation now or never. */
+  lastTry?: boolean;
 };
+
+/** The card had this run as one of its rounds: its own history says so, after the run has let go of it too. */
+const wasRoundOf = (runId: string) =>
+  sql`exists (select 1 from ${taskEvents} where ${taskEvents.taskId} = ${tasks.id} and ${taskEvents.detail}->>'runId' = ${runId})`;
+
+/**
+ * The card of this work goes on by itself: its person is not to hand the work out anew. Only a card that is
+ * nudged (`running`, `delivery-checker.ts`) and only this work's own, as the conversation may have others
+ * that are followed: the one its run stands for or was a round of (the card's own history has it), the one a
+ * round was started for, or the one it took on (`tookOn`), which is the last that was taken on here before
+ * `until`.
+ */
+export async function stillFollowed(
+  database: Database,
+  { ownerUserId, botId }: WaitAnswer,
+  snapshot: ApprovalContinuation,
+  tookOn: boolean,
+  until: Date,
+): Promise<boolean> {
+  const here = and(
+    eq(tasks.tenantId, ownerUserId),
+    eq(tasks.threadRef, snapshot.threadId),
+    eq(tasks.executorAgentId, botId),
+  );
+  const { initiator } = snapshot;
+  const round =
+    initiator?.kind === "routine" && initiator.id.startsWith(NUDGE_RUN_PREFIX)
+      ? initiator.id.slice(NUDGE_RUN_PREFIX.length)
+      : undefined;
+  const lastTakenOn = database
+    .select({ id: tasks.id })
+    .from(tasks)
+    .where(and(here, lte(tasks.acceptedAt, until)))
+    .orderBy(desc(tasks.acceptedAt))
+    .limit(1);
+  const [card] = await database
+    .select({ id: tasks.id })
+    .from(tasks)
+    .where(
+      and(
+        here,
+        eq(tasks.tracked, true),
+        eq(tasks.status, "running"),
+        // Not one that was taken on after that: it goes with the turn that took it on.
+        or(isNull(tasks.acceptedAt), lte(tasks.acceptedAt, until)),
+        or(
+          inArray(
+            tasks.runRef,
+            [snapshot.runId, snapshot.cardRef].filter(
+              (ref) => ref !== undefined,
+            ),
+          ),
+          wasRoundOf(snapshot.runId),
+          ...(round ? [sql`${tasks.id}::text = ${round}`] : []),
+          ...(tookOn ? [inArray(tasks.id, lastTakenOn)] : []),
+        ),
+      ),
+    )
+    .limit(1);
+  return card !== undefined;
+}
+
+/** The conversation as it is kept, with whatever was said and done in it while a turn waited. */
+const storedMessages = async (
+  database: Pick<Database, "select">,
+  threadId: string,
+): Promise<Message[]> => {
+  const [thread] = await database
+    .select({ messages: threads.messagesSnapshot })
+    .from(threads)
+    .where(eq(threads.id, threadId))
+    .limit(1);
+  return (thread?.messages ?? []) as Message[];
+};
+
+/** Whether work was taken on among these, or may have been. */
+const tookWorkOn = (tools: readonly AskedTool[]): boolean =>
+  tools.some(
+    ({ name, result }) =>
+      name === SUMMARISED_AWAY ||
+      (name === ACCEPT_TASK &&
+        !(result ?? "").trimStart().startsWith(REFUSAL_MARKER)),
+  );
 
 export function createWaitResumer(deps: {
   database: Database;
@@ -174,6 +364,24 @@ export function createWaitResumer(deps: {
       return;
     }
     const snapshot = parseApprovalContinuation(answer.continuation);
+    // Its person called the crew's run off while it waited, or did the step themselves or skipped it and
+    // moved the run on: nothing of it goes on, and its card stays.
+    const crewRunId = crewRunOf(snapshot.initiator);
+    const runRef = snapshot.cardRef ?? snapshot.runId;
+    if (
+      (await runCalledOff(
+        deps.database,
+        answer.ownerUserId,
+        snapshot.initiator,
+      )) ||
+      (crewRunId &&
+        (await handledByPerson(deps.database, {
+          tenantId: answer.ownerUserId,
+          runId: crewRunId,
+          runRef,
+        })))
+    )
+      return;
     const messageId = answer.messageId(snapshot);
     const waitedOn = sql`${routineRuns.waiting}->>${answer.key} = ${answer.id}`;
     const arranged = await arrangedBy(
@@ -241,14 +449,96 @@ export function createWaitResumer(deps: {
     let cut: string | undefined;
     // Over and not done, with nobody left to hear of it: said in the conversation.
     let gaveUp: string | undefined;
+    /** How far one that gave up had got; nothing for one that was not to go on at all. */
+    let gotAsFarAs: "half way" | "acted before" | "not begun" | undefined;
+    let asked = false;
+    /** One that had not begun, with something done in this conversation before it was handed out. */
+    let earlier = false;
+    /** The same, done while it waited: it may have been this very work. */
+    let meanwhile = false;
+    /** It goes on by itself on a card that is still followed: its person is not to have it done anew. */
+    let followed = false;
+    const before = askedBeforeWait(snapshot.messages, snapshot.context);
+    const cameAt = new Date();
     try {
       outcome = await inAccount();
     } catch (error) {
       if (error instanceof HeadlessToolSuspension) stoppedAgain = error;
       else if (error instanceof AccountCutError) cut = error.message;
+      // Somebody is talking to the Bot: nothing of this ran, and it is no failed try, not even the last.
+      else if (conversationBusy(error)) throw error;
       else {
-        gaveUp = deps.failedUnheard?.(error);
-        if (!gaveUp) throw error;
+        // What it did before it stopped stays done, so it is not carried on again from the same place, nor
+        // is one that had asked its person something. One that only looked is: a model that was busy for a
+        // moment must not cost its person the work.
+        const tools = toolsAskedBefore(error);
+        const got = await gotTo(deps.database, tools);
+        const unheard = deps.failedUnheard?.(error);
+        // Nothing is on record for a turn that never ran, whose reason is told as it is.
+        const ran = askedForAToolBefore(error) !== undefined;
+        if (got === "unclear") gotAsFarAs = "half way";
+        else if (got === "not begun" || answer.lastTry || (ran && unheard))
+          gotAsFarAs = "not begun";
+        else if (!unheard) throw error;
+        // Carrying on from the wait repeats nothing of what came before it; handing the work out anew does.
+        if (
+          gotAsFarAs === "not begun" &&
+          (await gotTo(deps.database, before)) === "unclear"
+        )
+          gotAsFarAs = "acted before";
+        asked = tools.some(({ name, result }) =>
+          askedPerson(name, result ?? ""),
+        );
+        // What it did for something handed out earlier in this conversation is not taken back by saying that
+        // nothing was changed, so that is said of this alone.
+        if (gotAsFarAs === "not begun") {
+          const others = await askedInOtherTurns(deps.database, {
+            threadId: snapshot.threadId,
+            stopped: snapshot,
+            known: snapshot.messages,
+            runId: runThatFailed(error),
+            stored: () => storedMessages(deps.database, snapshot.threadId),
+          });
+          const acted = async (tools: readonly AskedTool[]) =>
+            (await gotTo(deps.database, tools)) === "unclear";
+          // Nor is what it did while it waited, told to by its person in the meantime.
+          meanwhile = await acted(others.filter(({ late }) => late));
+          earlier =
+            meanwhile ||
+            (await acted([
+              ...askedBeforeWait(snapshot.messages, snapshot.context, true),
+              ...others,
+            ]));
+        }
+        // One it took on only now is closed with a turn that had not begun (`notBegun` in `tasks/delivery.ts`),
+        // and followed after any other. Not knowing it must not lose the error, nor have the turn run again.
+        const onlyNow = gotAsFarAs !== "not begun";
+        followed = await stillFollowed(
+          deps.database,
+          answer,
+          snapshot,
+          tookWorkOn(onlyNow ? [...before, ...tools] : before),
+          onlyNow ? new Date() : cameAt,
+        ).catch(() => false);
+        gaveUp =
+          gotAsFarAs === undefined
+            ? unheard
+            : gotAsFarAs === "half way"
+              ? followed
+                ? STOPPED_HALF_WAY_FOLLOWED
+                : STOPPED_HALF_WAY
+              : gotAsFarAs === "not begun"
+                ? meanwhile
+                  ? actedMeanwhile(error, asked, followed)
+                  : notBegun(error, asked, followed, earlier)
+                : actedBefore(error, asked, followed);
+        console.error(
+          JSON.stringify({
+            type: "wait-turn-gave-up",
+            wait: answer.id,
+            error: error instanceof Error ? error.message : String(error),
+          }),
+        );
       }
     }
     // Cut, given up, or stopped half-way by its person.
@@ -300,16 +590,35 @@ export function createWaitResumer(deps: {
         text: (cut ?? gaveUp) as string,
         messageId: `${messageId}:${cut ? "cut" : "failed"}`,
       });
+    if (crewRunId && (cut ?? gaveUp))
+      await noteOnParkedStep(deps.database, {
+        tenantId: answer.ownerUserId,
+        runId: crewRunId,
+        runRef,
+        reason: cut
+          ? FLOW_WAIT_CUT_REASON
+          : gotAsFarAs === undefined
+            ? NOT_COMING_BACK
+            : // The whole conversation is this step's: started anew, all of it is done again.
+              gotAsFarAs !== "not begun" || earlier
+              ? brokeOffInStep({
+                  before: gotAsFarAs !== "half way",
+                  asked,
+                  followed,
+                })
+              : asked
+                ? NOT_BEGUN_ASKED_IN_STEP
+                : followed
+                  ? STILL_FOLLOWED_IN_STEP
+                  : NOT_BEGUN_IN_STEP,
+      });
     // The group kept its row for a turn that found its conversation in use and was to come again.
     if (neverStarted && cut) await deps.endGroupWait?.(answer.id);
     if (neverStarted || outcome.stopped)
-      for (const runRef of [
-        ...settled.map(({ id }) => id),
-        snapshot.cardRef ?? snapshot.runId,
-      ])
+      for (const card of [...settled.map(({ id }) => id), runRef])
         await deps.board?.finished({
           tenantId: answer.ownerUserId,
-          runRef,
+          runRef: card,
           stopped: true,
           keepFailed: true,
         });
@@ -471,10 +780,7 @@ async function followedCard(
         eq(tasks.threadRef, threadId),
         eq(tasks.tracked, true),
         ne(tasks.status, "cancelled"),
-        or(
-          inArray(tasks.runRef, [runId, cardRef ?? runId]),
-          sql`exists (select 1 from ${taskEvents} where ${taskEvents.taskId} = ${tasks.id} and ${taskEvents.detail}->>'runId' = ${runId})`,
-        ),
+        or(inArray(tasks.runRef, [runId, cardRef ?? runId]), wasRoundOf(runId)),
       ),
     )
     .limit(1);

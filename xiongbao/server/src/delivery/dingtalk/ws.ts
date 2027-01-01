@@ -1,3 +1,4 @@
+import { outsideRequest } from "../../tenant/sign-in-frame";
 import type { DingTalkClient } from "./client";
 import type { DingTalkCardCallbackResponse } from "./inbound";
 
@@ -321,7 +322,8 @@ export function createDingTalkWsRunner(
       generation += 1;
       clearTimer();
       closeSocket();
-      void connect(generation);
+      // 管理员保存配置时叫起来的，连上以后一直开着。
+      outsideRequest(() => void connect(generation));
     },
   };
 }

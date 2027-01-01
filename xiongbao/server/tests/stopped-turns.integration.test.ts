@@ -437,7 +437,8 @@ const suspended = ({ who }: Started) =>
  */
 const suspendedAndSeen = async (turn: Started) => {
   const answer = await suspended(turn);
-  if (beats.size === 0) throw new Error("没有一轮在跑着，不会核对");
+  // 开跑时问的那一次要是也看到了停用，这一轮已经自己停下了，没有下一次可叫：等它收完尾，停得对不对由后面的断言说。
+  if (beats.size === 0) await turn.ended;
   for (const beat of beats.values()) beat();
   return answer;
 };

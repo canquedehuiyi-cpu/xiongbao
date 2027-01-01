@@ -13,6 +13,7 @@ import {
 } from "../db/schema";
 import { SELF_CLOSURE } from "../people/self-closure";
 import { ACCOUNT_REVOKER } from "../platform/store";
+import { actAs } from "../tenant/act-as";
 import { asPlatform } from "../tenant/context";
 import {
   type AccountClient,
@@ -22,6 +23,7 @@ import {
 } from "./client";
 import { voidCodes } from "./codes";
 import { isAccountEmail } from "./identity";
+import { noteCutAt } from "./sign-in";
 import { workspaceUsed } from "./workspace-use";
 
 /**
@@ -402,10 +404,6 @@ export function createAccountLinking(deps: {
 
 type Transaction = Parameters<Parameters<Database["transaction"]>[0]>[0];
 
-/** 接下来这笔事务里的语句换到谁的帧里跑。事务一结束就失效。 */
-export const actAs = (transaction: Transaction, tenant: string) =>
-  transaction.execute(sql`select set_config('app.tenant_id', ${tenant}, true)`);
-
 /**
  * 把账号对应到这个人。每个人、每个账号都只能有一条对应，由表上的主键和唯一约束把关；抢输了就重看一遍
  * 是谁占着，再决定是同一件事还是冲突。
@@ -444,6 +442,9 @@ async function claim(
     }
     // 上面都放行了才换，中途拒绝的话原来那条不动。
     if (mine) {
+      // 断开它的那个版本还不记时刻的，换掉以前补上，和恢复时一样（`service.ts`）。
+      if (mine.disabled)
+        await noteCutAt(transaction, userId, mine.checkedAt.getTime());
       await transaction
         .delete(xiongbaoAccountLinks)
         .where(eq(xiongbaoAccountLinks.userId, userId));

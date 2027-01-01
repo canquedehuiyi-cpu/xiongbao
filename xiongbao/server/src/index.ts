@@ -263,6 +263,7 @@ import {
   offerChannelsAwaitingSummary,
   summariseClaimedChannels,
 } from "./channels/summary";
+import { createTakenCheck, createTakenRoutes } from "./channels/taken";
 import { createThreadIdentity } from "./channels/thread-identity";
 import { createChannelTitler } from "./channels/titler";
 import { headlessComponentCatalog } from "./components/headless";
@@ -307,6 +308,7 @@ import {
   createComputerWaitStore,
   createComputerWaitSweep,
   HANDOFF_WAIT_MS,
+  MAX_RESUME_ATTEMPTS,
   WAIT_POLL_MS,
   WAIT_SWEEP_MS,
 } from "./computer/waits";
@@ -412,6 +414,7 @@ import {
 import { wecomEnabled } from "./delivery/wecom/config";
 import { createWeComInbound } from "./delivery/wecom/inbound";
 import { createWeComTransport } from "./delivery/wecom/transport";
+import { endAskedElsewhere } from "./devices/asked-elsewhere";
 import { createDeviceChannel, type DispatchTarget } from "./devices/channel";
 import { createDeviceQueue, dropWaitingActions } from "./devices/queue";
 import {
@@ -530,6 +533,7 @@ import { createPhoneTaskStore } from "./phone-tasks/store";
 import { phoneTaskToolsNow } from "./phone-tasks/turn-scope";
 import { createActionStepRunner } from "./pipeline/action-step";
 import { createDecisionReview } from "./pipeline/decision-review";
+import { runCalledOff } from "./pipeline/parked";
 import { createPipelineRoutes } from "./pipeline/routes";
 import { createPipelineStore } from "./pipeline/store";
 import { createPipelineStepRunner } from "./pipeline/turn-channel";
@@ -1593,6 +1597,7 @@ await startupLifecycle.run(async (startup) => {
     accountOnly: config.xiongbaoAccount?.only === true,
     initialAdminEmails: config.auth?.initialAdminEmails ?? [],
     signedIn: (headers) => sessionFor(headers),
+    accessRevokedOf: (userId) => isAccessRevoked(database, userId),
   });
   const { resolveRequestActor, identifyUser, identifyActor } =
     createRequestActor({
@@ -4703,6 +4708,7 @@ await startupLifecycle.run(async (startup) => {
           content,
           messageId: (snapshot) =>
             `computer-wait-result:${wait.id}:${snapshot.toolCallId}`,
+          lastTry: wait.attempts + 1 >= MAX_RESUME_ATTEMPTS,
         }),
     });
     startup.acquireSync(
@@ -5266,6 +5272,7 @@ await startupLifecycle.run(async (startup) => {
           }),
           pipeline: pipelineStore,
           automations: automationStore,
+          board: taskProjector,
         }),
         2_000,
       ),
@@ -5633,6 +5640,11 @@ await startupLifecycle.run(async (startup) => {
             );
             endWaits?.();
             await tellDroppedTurns?.(userId);
+            // 请同事的员工做、还等着同事那台电脑的，也一样。
+            for (const hirer of await endAskedElsewhere(database, userId, {
+              keepOwn,
+            }))
+              await tellDroppedTurns?.(hirer);
           },
           pauseWork,
           takeBackUndone: (transaction, userId) =>
@@ -6936,6 +6948,8 @@ await startupLifecycle.run(async (startup) => {
           actorFor,
           notify: (scope, input) => deliveryNotifications(scope, input),
           board: taskProjector,
+          calledOff: (tenantId, initiator) =>
+            runCalledOff(database, tenantId, initiator),
           reopen: (item) => reopenStoppedAnswer(database, item, taskProjector),
         }),
         2_000,
@@ -7766,6 +7780,25 @@ await startupLifecycle.run(async (startup) => {
     "/api/channels",
     createNextStepRoutes(
       nextSteps,
+      config.singleUser
+        ? createDevRequireUser(config.singleUserAccess)
+        : createRequireUser(auth as AuthService, roleRepository),
+    ),
+  );
+
+  /*
+   * `POST /api/channels/:channelId/taken`: whether messages a page never heard back about got here. Asked
+   * before the page offers to send one again, so nothing is done twice.
+   */
+  app.route(
+    "/api/channels",
+    createTakenRoutes(
+      createTakenCheck({
+        database,
+        channel: (actor, channelId) => channelStore.get(actor, channelId),
+        took: (threadId, ids, since) =>
+          localThreadRunner.tookMessages(threadId, ids, since),
+      }),
       config.singleUser
         ? createDevRequireUser(config.singleUserAccess)
         : createRequireUser(auth as AuthService, roleRepository),

@@ -208,6 +208,11 @@ The page snapshot a Bot resolves element references against lives in Postgres, s
 can answer a click the first one snapshotted. Run more than one if the platform wants it. The
 supervisor is still not in this image, so every replica shares the one browser inside it.
 
+With more than one, keep each person on one replica (session affinity). In the moment between taking a
+message and starting the coworker on it, only the replica that took it knows it arrived. Another one
+answers a page that lost its connection just then "not received", and a person who sends it again at
+once has the work done twice.
+
 ## Platform notes
 
 **Google Cloud Run.** Set memory to at least 2 GB. More than one instance is fine (see Replicas

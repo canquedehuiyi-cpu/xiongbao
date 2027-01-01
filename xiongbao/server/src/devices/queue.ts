@@ -21,14 +21,14 @@ import type { Database } from "../db/client";
 import { workItems } from "../db/schema";
 import { runAsTenant } from "../tenant/context";
 import type { SignedInWith } from "../tenant/sign-in-frame";
-import { refusedAtCut } from "../xiongbao-account/sign-in";
+import { refusedAtCut, refusedSinceAsked } from "../xiongbao-account/sign-in";
 import type { DispatchTarget } from "./channel";
 
 export function runnerQueueKind(target: DispatchTarget): string {
   return `runner.action/${target.tenantId}/${target.deviceId}`;
 }
 /** One change at a time to one device's queue, until the transaction ends. */
-const deviceLock = (kind: string) =>
+export const deviceLock = (kind: string) =>
   sql`select pg_advisory_xact_lock(hashtextextended(${kind}, 0))`;
 export const QUEUE_ATTENTION_THRESHOLD = 20;
 /** How long a sent action counts as under way without a word from the process that sent it. */
@@ -87,6 +87,8 @@ export type QueuedAction = {
   origin?: QueuedOrigin;
   /** 凭哪种登录要做的（`xiongbao-account/sign-in.ts`）；没写的算看不出。 */
   signedInWith?: SignedInWith;
+  /** 请同事的员工做的：请的那个人是凭哪种登录请的（`asked-elsewhere.ts`）。 */
+  askedWith?: SignedInWith;
   /** How long its caller would wait for the answer, kept for when the backlog sends it later. */
   timeoutMs?: number;
 };
@@ -128,6 +130,9 @@ export const DEVICE_BUSY =
 /** An action stopped while it waited behind another: withdrawn, never sent. */
 export const DEVICE_STOPPED =
   "还没轮到这一步就停下了，所以没有执行，之后也不会自动执行。需要的话请重新发起。";
+/** The same as {@link ACTION_CUT} for a step asked of a colleague's employee: what it answers may be read by a whole group. */
+export const ASKED_ACTION_CUT =
+  "这一步已经作废，没有执行，之后也不会自动执行。需要的话请重新交代。";
 /** An action for an offline device, asked for by a sign-in that is gone by now: never queued. */
 export const ACTION_CUT =
   "熊宝账号已停用或注销，这一步没有执行，之后也不会自动执行。需要的话请用原来的登录重新发起。";
@@ -148,6 +153,8 @@ export class DeviceDeliveryError extends Error {
 export type ActionReceipt = {
   state: "waiting" | "running" | "completed" | "unknown" | "failed";
   output?: unknown;
+  /** Taken back while it waited (`droppedAtCut`): never sent. */
+  dropped?: true;
 };
 export type DeviceActionReview = {
   key: string;
@@ -418,9 +425,14 @@ export function createDeviceQueue(
     ...(row.finishedAt && !row.lastError
       ? { output: (row.payload as Record<string, unknown>).result ?? null }
       : {}),
+    ...((row.payload as Record<string, unknown>).droppedAtCut
+      ? { dropped: true as const }
+      : {}),
   });
   const replay = <T>(receipt: ActionReceipt): T => {
     if (receipt.state === "completed") return receipt.output as T;
+    // Taken back while the computer was away: it never got there.
+    if (receipt.dropped) throw new DeviceDeliveryError(ASKED_ACTION_CUT, false);
     throw new DeviceDeliveryError(
       receipt.state === "failed"
         ? "设备拒绝了这项操作，不会重放。"
@@ -467,15 +479,24 @@ export function createDeviceQueue(
     async enqueue(target, item, heldFor) {
       const fingerprint = actionFingerprint(item.action, item.payload);
       const { signedInWith } = item;
+      const origin = originOf(item.origin);
+      const asker = item.askedWith && origin?.actorId;
       /*
        * 凭熊宝登录要做的，先等得到正在提交的断开，再拿电脑的锁：断开时也是这个顺序。断开以后排进来的，就没有谁再来
-       * 作废它了。
+       * 作废它了。别人请这台电脑的员工做的，等的是他那边的断开。
        */
-      const refused =
-        signedInWith === "xiongbao"
+      let refused = false;
+      const asksFirst =
+        signedInWith === "xiongbao" || asker
           ? async (tx: Transaction) => {
-              if (await refusedAtCut(tx, target.tenantId, signedInWith))
-                throw new DeviceDeliveryError(ACTION_CUT, false);
+              refused =
+                (signedInWith === "xiongbao" &&
+                  (await refusedAtCut(tx, target.tenantId, signedInWith))) ||
+                (asker !== undefined &&
+                  (await refusedSinceAsked(tx, target.tenantId, {
+                    userId: asker,
+                    via: item.askedWith ?? "unknown",
+                  })));
             }
           : undefined;
       return withDevice(
@@ -499,8 +520,13 @@ export function createDeviceQueue(
               );
             return "already";
           }
+          // Not before: one that is there already may have been sent, and done, before the cut.
+          if (refused)
+            throw new DeviceDeliveryError(
+              asker ? ASKED_ACTION_CUT : ACTION_CUT,
+              false,
+            );
           await assertUnpaused(tx, target);
-          const origin = originOf(item.origin);
           await tx.insert(workItems).values({
             tenantId: target.tenantId,
             kind: runnerQueueKind(target),
@@ -513,6 +539,7 @@ export function createDeviceQueue(
               fingerprint,
               ...(origin ? { origin } : {}),
               ...(item.signedInWith ? { signedInWith: item.signedInWith } : {}),
+              ...(item.askedWith ? { askedWith: item.askedWith } : {}),
               ...(item.timeoutMs ? { timeoutMs: item.timeoutMs } : {}),
             },
             ...(heldFor
@@ -524,7 +551,7 @@ export function createDeviceQueue(
           });
           return "queued";
         },
-        refused,
+        asksFirst,
       );
     },
     async receipt(target, key) {

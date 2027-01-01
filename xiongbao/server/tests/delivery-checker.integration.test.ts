@@ -2530,9 +2530,10 @@ test("熊宝账号断开时还在做的活：到点只提醒本人，不自己�
         threadId,
         runId: `run-${randomUUID()}`,
       });
+    // Until that round is written down: the checker passes over a card that is being written just then.
     await until(
       () => kinds(tenantId, taskId),
-      (seen) => seen.includes("run_ended") || seen.includes("nudged"),
+      (seen) => seen.includes("run_ended"),
     );
     await check(at(base, 9 * HOUR));
     expect(nudges.map((nudge) => nudge.taskId)).toEqual([taskId]);

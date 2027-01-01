@@ -306,15 +306,6 @@ function chips({ container }: RenderResult) {
     .map((label) => label.slice("移除 ".length));
 }
 
-/** What the last user turn on the agent is carrying, as the wire sees it. */
-function lastUserContent() {
-  const messages = currentAgent().messages;
-  const last = [...messages]
-    .reverse()
-    .find((message) => message.role === "user");
-  return last?.content;
-}
-
 /**
  * FINDING 1. A drained turn whose send fails must not delete rows the transcript is still showing.
  *
@@ -361,13 +352,16 @@ test("a drained turn whose send fails keeps the rows behind the message the tran
   await waitFor(() => expect(runs).toHaveLength(2));
 
   // The drained message reached the wire carrying the row, which is what makes the release below
-  // wrong: the same message is now in `agent.messages` and drawn in the transcript.
-  await waitFor(() =>
-    expect(JSON.stringify(lastUserContent())).toContain(
-      attachmentUrl("stored-plan.txt"),
-    ),
+  // wrong: refused, the same message is listed as not sent, its file with it.
+  expect(JSON.stringify(runs[1]?.messages.at(-1)?.content)).toContain(
+    attachmentUrl("stored-plan.txt"),
   );
-  expect(view.getAllByText("Use the attached plan").length).toBeGreaterThan(0);
+  await waitFor(() =>
+    expect(view.getAllByText("Use the attached plan")).toHaveLength(1),
+  );
+  expect(JSON.stringify(currentAgent().messages)).not.toContain(
+    "Use the attached plan",
+  );
 
   // THE FINDING. Nothing may delete a row that a message on this screen still points at. The
   // release that used to happen here left the transcript showing an attachment whose bytes were
@@ -477,7 +471,7 @@ test("a failed send restored beside a second batch cannot be retried over the pe
  * because it was typed first and the whole reason this queue exists is that a correction must not
  * be read after the sentence correcting it.
  */
-test("the next turn carries a restored message, with its file, ahead of the newer words", async () => {
+test("a queued message the server refused stays listed with its file, and goes only when it is sent again", async () => {
   const firstRun = deferred();
   runAnswers = [
     () => firstRun.promise,
@@ -513,26 +507,30 @@ test("the next turn carries a restored message, with its file, ahead of the newe
   await settleReactWork();
   expect(runs).toHaveLength(2);
 
-  // The next thing sent takes it along.
+  // The next thing sent goes alone: nothing is sent again by itself, not even on another's back.
   await user.type(
     view.getByRole("textbox", { name: "消息" }),
     "And the summary too",
   );
   await user.click(view.getByRole("button", { name: "发送消息" }));
   await waitFor(() => expect(runs).toHaveLength(3));
+  expect(runs[2]?.messages.at(-1)?.content).toBe("And the summary too");
+  await settleReactWork();
+  expect(runs).toHaveLength(3);
 
-  const sent = runs[2]?.messages.at(-1);
-  expect(JSON.stringify(sent?.content)).toContain(
-    attachmentUrl("stored-plan.txt"),
-  );
-  // In the order they were typed: the message that failed, then the one typed after it.
-  expect(JSON.stringify(sent?.content)).toContain(
-    "Use the attached plan\\nAnd the summary too",
-  );
+  // Sent again by the person: the words as they were, with the file.
+  await user.click(view.getByRole("button", { name: /^重试发送/ }));
+  await waitFor(() => expect(runs).toHaveLength(4));
+  const sent = JSON.stringify(runs[3]?.messages.at(-1)?.content);
+  expect(sent).toContain(attachmentUrl("stored-plan.txt"));
+  expect(sent).toContain("Use the attached plan");
+  expect(sent).not.toContain("And the summary too");
 
-  // Carried, not copied: the queue gave it up to the run, so nothing is left waiting to run again.
-  expect(
-    view.container.querySelector("[aria-label^='移除排队消息']"),
-  ).toBeNull();
+  // Given up to the run, so nothing is left waiting to run again.
+  await waitFor(() =>
+    expect(
+      view.container.querySelector("[aria-label^='移除排队消息']"),
+    ).toBeNull(),
+  );
   expect(deletes).toEqual([]);
 });

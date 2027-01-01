@@ -1,13 +1,14 @@
-import { afterAll, describe, expect, test } from "bun:test";
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { randomUUID } from "node:crypto";
 import { type BaseEvent, EventType, type RunAgentInput } from "@ag-ui/client";
-import { and, asc, eq, inArray } from "drizzle-orm";
+import { and, asc, eq, inArray, sql } from "drizzle-orm";
 import {
   ACP_DELIVERY_LATE_NOTE,
   createAcpGroupTurn,
   createAcpTurnStarter,
   DeviceAcpAgent,
   type DeviceAcpEmployee,
+  routeExternalTurns,
 } from "../src/agents/acp/agent";
 import {
   type AcpDelivery,
@@ -17,7 +18,10 @@ import {
   externalProtocol,
   externalTurnWaiting,
 } from "../src/agents/acp/delivery";
-import { isExternalEmployee } from "../src/agents/acp/external";
+import {
+  externalEmployeesAmong,
+  isExternalEmployee,
+} from "../src/agents/acp/external";
 import { createAcpRelay } from "../src/agents/acp/relay";
 import { type AcpTurnRow, createAcpTurnStore } from "../src/agents/acp/turns";
 import {
@@ -30,11 +34,20 @@ import {
   channelDispatched,
   createChannelDispatch,
 } from "../src/channels/dispatch";
+import {
+  createGroupConversations,
+  createGroupStore,
+} from "../src/channels/group";
+import { createGroupRoster } from "../src/channels/group-roster";
+import { createChannelStore } from "../src/channels/routes";
+import { createThreadIdentity } from "../src/channels/thread-identity";
 import { createDatabase } from "../src/db/client";
 import {
   acpTurns,
   agentProfiles,
   agents,
+  groupBotThreads,
+  taskEvents,
   tasks,
   threadRunEvents,
   threadRuns,
@@ -43,8 +56,13 @@ import {
   users,
   workItems,
 } from "../src/db/schema";
+import { endAskedElsewhere } from "../src/devices/asked-elsewhere";
 import { createQuotaService } from "../src/quota/limits";
 import { createTurnRunner } from "../src/routines/run-turn";
+import {
+  ASKED_CARD_UNHEARD_REASON,
+  heldSinceCut,
+} from "../src/tasks/account-cut";
 import { createCardTurns } from "../src/tasks/card-turns";
 import { createDelivery, stageOf } from "../src/tasks/delivery";
 import {
@@ -61,12 +79,15 @@ import { listTaskEvents } from "../src/tasks/events";
 import { createEvidenceGate } from "../src/tasks/evidence-gate";
 import { createNudgeRuns, handoverText } from "../src/tasks/nudge-run";
 import { createTaskProjector } from "../src/tasks/projector";
+import { returnTaskWithReason } from "../src/tasks/return-task";
 import { runAsTenant } from "../src/tenant/context";
+import { withSignInFrame } from "../src/tenant/sign-in-frame";
 import {
   PostgresAgentRunner,
   whenRunPersisted,
 } from "../src/threads/postgres-runner";
 import { createWorkQueue } from "../src/work/queue";
+import { person, setUp, tearDown } from "./support/account-cut-world";
 import { TEST_POOL, testDatabaseUrl } from "./support/database";
 
 /*
@@ -516,6 +537,7 @@ async function harness(
     down,
     notices,
     nudges,
+    nudgeRuns,
     check,
     frameAfter,
     say,
@@ -1305,4 +1327,908 @@ describe("external employees in the delivery loop", () => {
       "nudged",
     );
   });
+});
+
+/*
+ * 一位绑着熊宝账号的同事在群里请这位外部员工做事：那一轮和那张卡都在招聘人名下，对话是同事的。他断开熊宝以后，招聘人这边的
+ * 检查交付不能又自己开一轮去做他那件活；招聘人自己交代的不受影响。
+ */
+describe("在群里请他做事的同事断开了熊宝", () => {
+  beforeAll(() => setUp());
+  afterAll(tearDown);
+
+  /** 同事在群里交代的一件活，招聘人的电脑没开，排着。 */
+  async function asked() {
+    const h = await harness();
+    const colleague = await person({ bound: true });
+    const threadId = `acpdl-group-${randomUUID().slice(0, 8)}`;
+    await runAsTenant(colleague.id, () =>
+      database.insert(groupBotThreads).values({
+        ownerUserId: colleague.id,
+        channelId: colleague.channel,
+        agentId: h.agentId,
+        threadId,
+      }),
+    );
+    const opens = (title: string, runRef: string) =>
+      runAsTenant(h.tenantId, () =>
+        projector.opened({
+          tenantId: h.tenantId,
+          title,
+          executorAgentId: h.agentId,
+          source: "chat",
+          channelRef: colleague.channel,
+          runRef,
+        }),
+      );
+    const runId = `acpdl-run-${randomUUID().slice(0, 8)}`;
+    const cardId = await opens("把工资表发给财务", runId);
+    const ask = (run: string) =>
+      colleague.own(() =>
+        createAcpGroupTurn({
+          turns,
+          relay: h.relay,
+          channel: { isReachable: () => h.state.reachable },
+          employeeFor: async () => h.employee,
+          delivery: h.acpDelivery,
+          log: () => undefined,
+        })({
+          agentId: h.agentId,
+          threadId,
+          instruction: "@小码 把工资表发给财务",
+          runId: run,
+        }),
+      );
+    h.state.reachable = false;
+    await ask(runId);
+    const card = async () => {
+      const row = (await h.cards()).find(({ id }) => id === cardId);
+      if (!row) throw new Error("no card");
+      return row;
+    };
+    return {
+      ...h,
+      colleague,
+      threadId,
+      cardId,
+      card,
+      ask,
+      /** 又交代了另外一件，是另一张卡。 */
+      askAnother: async () => {
+        const run = `acpdl-run-${randomUUID().slice(0, 8)}`;
+        const id = await opens("整理一月的考勤表", run);
+        await ask(run);
+        return async () => (await h.cards()).find((row) => row.id === id);
+      },
+      /** 断开，和服务器随后再收的一遍。 */
+      cut: async () => {
+        await colleague.cut();
+        await endAskedElsewhere(database, colleague.id, { keepOwn: true });
+      },
+      waiting: async () =>
+        (await turns.openInThread(h.tenantId, threadId)).map(
+          ({ status }) => status,
+        ),
+      /** 招聘人的电脑开了，排着的都发过去。 */
+      turnOn: () => {
+        h.state.reachable = true;
+        // 做完才答，不等它。
+        void runAsTenant(h.tenantId, () =>
+          h.relay.resumeQueued(h.target),
+        ).catch(() => undefined);
+      },
+      /** 招聘人凭自己的登录做的。 */
+      hirer: <T>(work: () => Promise<T>) =>
+        withSignInFrame(
+          async () => ({ userId: h.tenantId, via: "own" as const }),
+          () => runAsTenant(h.tenantId, work),
+        ),
+    };
+  }
+  const NEXT_YEAR = () => new Date(Date.now() + 365 * 24 * 3_600_000);
+  const stopsHere = (h: Awaited<ReturnType<typeof asked>>) =>
+    runAsTenant(h.tenantId, () => heldSinceCut(database, h.tenantId, h.cardId));
+
+  test("排着的一轮作废，卡也停住，不再自己催出一轮；招聘人点「再催」才接着做，以后照常检查", async () => {
+    const h = await asked();
+    const other = await runAsTenant(h.tenantId, async () => {
+      const [row] = await database
+        .insert(tasks)
+        .values({
+          tenantId: h.tenantId,
+          title: "招聘人自己的活",
+          executorAgentId: h.agentId,
+          source: "chat",
+          status: "running",
+          threadRef: `acpdl-other-${randomUUID().slice(0, 8)}`,
+        })
+        .returning({ id: tasks.id });
+      return row?.id;
+    });
+    await h.cut();
+    expect(await h.waiting()).toEqual([]);
+    const held = await h.card();
+    expect(held.status).toBe("running");
+    expect(held.lastError).toContain("先停在这里，不催员工接着做");
+    expect((await h.cards()).find(({ id }) => id === other)?.lastError).toBe(
+      null,
+    );
+    // 招聘人和群里的人都看得到这张卡：不说是谁的账号怎么了。
+    expect(JSON.stringify([held, await h.history(h.cardId)])).not.toContain(
+      "账号",
+    );
+    await h.check(new Date(Date.now() + 10 * 60_000));
+    expect(h.nudges).toEqual([]);
+    expect(await h.waiting()).toEqual([]);
+
+    await h.hirer(() =>
+      h.nudgeRuns.nudgeNow(h.tenantId, h.cardId, {
+        actor: `user:${h.tenantId}`,
+        now: new Date(),
+        timeZone: "Asia/Shanghai",
+      }),
+    );
+    await until(async () => (await h.waiting()).length === 1, "the nudge");
+    // 已经催了、排着等电脑：不再叫他去点「再催」。
+    expect((await h.card()).lastError).toBeNull();
+    h.turnOn();
+    const round = await h.open(h.threadId, 0);
+    await h.said(h.threadId, round.turnId, "已接下，预计 10 分钟。");
+    await h.end(h.threadId, round.turnId);
+    await until(async () => (await h.waiting()).length === 0, "the round");
+    await until(
+      async () => (await h.card()).activeRunRef === null,
+      "the card to hear of it",
+    );
+    void h.check(NEXT_YEAR()).catch(() => undefined);
+    await until(() => h.nudges.length === 1, "the next check");
+  }, 30_000);
+
+  test.each(["网页", "飞书"])(
+    "招聘人在%s上退回、还排着的一轮留着，卡上不说停住；电脑开了，退回的原因员工收得到",
+    async (where) => {
+      const h = await asked();
+      h.turnOn();
+      const first = await h.open(h.threadId, 0);
+      await h.said(
+        h.threadId,
+        first.turnId,
+        "已接下，预计 10 分钟。\n结论：工资表发给财务了。\n自查：逐行核对过。",
+      );
+      await h.end(h.threadId, first.turnId);
+      await until(
+        async () => (await h.card()).status === "awaiting_review",
+        "the hand-in",
+      );
+      h.state.reachable = false;
+      const cardTurns = createCardTurns({
+        database,
+        runTurn: h.runTurn,
+        runner: h.runner,
+        failureHandoffs: delivery,
+      });
+      const returns = (fromPage: boolean) =>
+        returnTaskWithReason(
+          { delivery, turns: cardTurns },
+          h.tenantId,
+          h.cardId,
+          {
+            actor: `user:${h.tenantId}`,
+            reason: "表头写错了，改成一月再交",
+            ...(fromPage ? { fromPage } : {}),
+          },
+        );
+      // 飞书里按的没有登录可查。
+      const returned =
+        where === "网页"
+          ? await h.hirer(() => returns(true))
+          : await returns(false);
+      expect(returned.ok).toBe(true);
+      await until(async () => (await h.waiting()).length === 1, "the return");
+
+      await h.cut();
+      expect(await h.waiting()).toEqual(["queued"]);
+      expect((await h.card()).lastError).toBeNull();
+      const from = h.down.length;
+      h.turnOn();
+      const again = await h.open(h.threadId, from);
+      expect(JSON.stringify(again.content)).toContain("改成一月再交");
+    },
+    30_000,
+  );
+
+  test("招聘人在飞书上点的「再催」，还排着时同事断开：那一轮留着，卡上不说停住", async () => {
+    const h = await asked();
+    h.turnOn();
+    const first = await h.open(h.threadId, 0);
+    await ends(h, first.turnId, "已接下，预计 10 分钟。");
+    h.state.reachable = false;
+    await h.nudgeRuns.nudgeNow(h.tenantId, h.cardId, {
+      actor: `user:${h.tenantId}`,
+      now: new Date(),
+      timeZone: "Asia/Shanghai",
+    });
+    await until(async () => (await h.waiting()).length === 1, "the nudge");
+    await h.cut();
+    expect(await h.waiting()).toEqual(["queued"]);
+    expect((await h.card()).lastError).toBeNull();
+  }, 30_000);
+
+  test("卡上记着的一轮早就没了：断开时当场写明停住，不说还在做", async () => {
+    const h = await asked();
+    h.turnOn();
+    const first = await h.open(h.threadId, 0);
+    await ends(h, first.turnId, "已接下，预计 10 分钟。");
+    await runAsTenant(h.tenantId, () =>
+      delivery.attachRun(h.tenantId, h.cardId, "acp-lost-1"),
+    );
+    await h.cut();
+    expect((await h.card()).lastError).toContain("先停在这里，不催员工接着做");
+    expect(JSON.stringify(await h.history(h.cardId))).not.toContain("照常做完");
+  }, 30_000);
+
+  test("停住的卡又接上一轮，那一轮没有收尾就没了：检查交付时把停住的原因写回去，不催", async () => {
+    const h = await asked();
+    h.turnOn();
+    const first = await h.open(h.threadId, 0);
+    await ends(h, first.turnId, "已接下，预计 10 分钟。");
+    await h.cut();
+    await runAsTenant(h.tenantId, () =>
+      delivery.attachRun(h.tenantId, h.cardId, "acp-lost-1"),
+    );
+    expect((await h.card()).lastError).toBeNull();
+    await h.check(NEXT_YEAR());
+    expect((await h.card()).lastError).toContain("先停在这里，不催员工接着做");
+    expect(h.nudges).toEqual([]);
+  }, 30_000);
+
+  test("员工说完了、服务器还在替它交活时断开：卡上不说停住了，交的东西照收", async () => {
+    const h = await asked();
+    const ended = h.acpDelivery.ended;
+    const settling = Promise.withResolvers<void>();
+    h.acpDelivery.ended = async (...turn) => {
+      await settling.promise;
+      return ended(...turn);
+    };
+    h.turnOn();
+    const round = await h.open(h.threadId, 0);
+    await h.said(
+      h.threadId,
+      round.turnId,
+      "已接下，预计 10 分钟。\n结论：工资表发给财务了。\n自查：逐行核对过。",
+    );
+    await h.end(h.threadId, round.turnId);
+    expect(await h.waiting()).toEqual([]);
+    await h.cut();
+    expect((await h.card()).lastError).toBeNull();
+    settling.resolve();
+    await until(
+      async () => (await h.card()).activeRunRef === null,
+      "the hand-in to be settled",
+    );
+    expect(await h.card()).toMatchObject({
+      status: "awaiting_review",
+      lastError: null,
+    });
+  }, 30_000);
+
+  test("员工正在做的那一轮照常做完；它没交东西，以后也不再自己催", async () => {
+    const h = await asked();
+    h.turnOn();
+    const round = await h.open(h.threadId, 0);
+    await h.said(h.threadId, round.turnId, "已接下，预计 10 分钟。");
+    await h.cut();
+    expect(await h.waiting()).toEqual(["running"]);
+    expect((await h.card()).lastError).toBeNull();
+
+    await h.end(h.threadId, round.turnId);
+    await until(
+      async () => (await h.card()).lastError !== null,
+      "the card to say so",
+    );
+    expect((await h.card()).lastError).toContain("先停在这里，不催员工接着做");
+    // 网页的接活回执凭这一笔写「已停下」。
+    expect((await h.history(h.cardId)).at(-1)).toMatchObject({
+      kind: "run_ended",
+      detail: { reason: "account_cut" },
+    });
+    await h.check(NEXT_YEAR());
+    expect(h.nudges).toEqual([]);
+    expect(await h.waiting()).toEqual([]);
+  }, 30_000);
+
+  test("断开以前就来了、要排进去时才断开的：不排；断开以后他凭原来的登录重新交代的，照排", async () => {
+    const h = await asked();
+    const enqueue = turns.enqueue;
+    const late = `acpdl-run-${randomUUID().slice(0, 8)}`;
+    try {
+      turns.enqueue = async (turn) => {
+        await h.cut();
+        return enqueue(turn);
+      };
+      await h.ask(late).catch(() => undefined);
+    } finally {
+      turns.enqueue = enqueue;
+    }
+    expect(await h.waiting()).toEqual([]);
+    await h.ask(`acpdl-run-${randomUUID().slice(0, 8)}`);
+    expect(await h.waiting()).toEqual(["queued"]);
+  }, 30_000);
+
+  /** 员工做着的那一轮答一句、收尾，没交东西。 */
+  async function ends(
+    h: Awaited<ReturnType<typeof asked>>,
+    turnId: string,
+    says: string,
+  ) {
+    await h.said(h.threadId, turnId, says);
+    await h.end(h.threadId, turnId);
+    await until(
+      async () => (await h.card()).activeRunRef === null,
+      "the card to hear the round is over",
+    );
+  }
+
+  test("断开过一次、停住的卡，恢复后他又交代了一轮：做着的时候卡上不说停住；这一轮正做着时又断开，它做完以后照样不自己催", async () => {
+    const h = await asked();
+    h.turnOn();
+    const first = await h.open(h.threadId, 0);
+    await ends(h, first.turnId, "已接下，预计 10 分钟。");
+    await h.cut();
+    expect((await h.card()).lastError).toContain("先停在这里，不催员工接着做");
+
+    await h.colleague.uncut();
+    const from = h.down.length;
+    await h.ask(`acpdl-run-${randomUUID().slice(0, 8)}`);
+    const again = await h.open(h.threadId, from);
+    await until(
+      async () => (await h.card()).activeRunRef !== null,
+      "the card to be on the new round",
+    );
+    expect((await h.card()).lastError).toBeNull();
+
+    await h.cut();
+    expect(await h.waiting()).toEqual(["running"]);
+    await ends(h, again.turnId, "还在做。");
+    await until(
+      async () => (await h.card()).lastError !== null,
+      "the card to say so",
+    );
+    expect((await h.card()).lastError).toContain("先停在这里，不催员工接着做");
+    await h.check(NEXT_YEAR());
+    expect(h.nudges).toEqual([]);
+    expect(await h.waiting()).toEqual([]);
+  }, 30_000);
+
+  /** 一个真的群：招聘人、他的外部员工、另一位员工和这位同事。 */
+  async function inGroup() {
+    const h = await harness();
+    const colleague = await person({ bound: true });
+    const identity = createThreadIdentity("test-deployment");
+    const channelStore = createChannelStore(database, profiles, identity);
+    const store = createGroupStore(database, () => identity.mint());
+    const conversations = createGroupConversations({
+      store,
+      queue: createWorkQueue(database),
+      owner: `acpdl-${randomUUID()}`,
+      roster: createGroupRoster({
+        actorFor: async (id) => ({ id, role: "user" }),
+        channel: (actor, channelId) => channelStore.get(actor, channelId),
+        profile: (actor, agentId) => profiles.get(actor, agentId),
+        externalEmployees: (ids) => externalEmployeesAmong(database, ids),
+        members: (channelId) => store.members(channelId),
+      }),
+      runTurn: routeExternalTurns({
+        isExternal: async (id) => id === h.agentId,
+        normal: async () => ({ replyText: "看过了。" }),
+        external: createAcpGroupTurn({
+          turns,
+          relay: h.relay,
+          channel: { isReachable: () => h.state.reachable },
+          employeeFor: async () => h.employee,
+          delivery: h.acpDelivery,
+          log: () => undefined,
+        }),
+      }),
+      caps: { maxDepth: 1, maxPerRun: 2 },
+      mayAddress: async () => true,
+      auditStore: { insert: async () => undefined },
+      progressEveryMs: 0,
+      board: projector,
+      delivery,
+      createChannel: async (id, agentIds, options) =>
+        channelStore.create({ id, role: "user" }, agentIds, options),
+    });
+    const writer = await runAsTenant(h.tenantId, () =>
+      profiles.create(
+        { id: h.tenantId, role: "user" },
+        {
+          name: "Writer",
+          title: "T",
+          roleDescription: "Answer briefly.",
+          visibility: "private",
+        },
+      ),
+    );
+    hired.push(writer.id);
+    const group = await runAsTenant(h.tenantId, () =>
+      conversations.create(h.tenantId, { agentIds: [h.agentId, writer.id] }),
+    );
+    await runAsTenant(h.tenantId, () =>
+      conversations.addMember(h.tenantId, group.id, {
+        email: `${colleague.id}@example.test`,
+      }),
+    );
+    const says = (text: string) =>
+      colleague.own(async () => {
+        await conversations.send(colleague.id, group.id, {
+          id: `acpdl-${randomUUID()}`,
+          text: `@小码 ${text}`,
+        });
+      });
+    const sweep = async () => {
+      for (let i = 0; i < 10 && (await conversations.sweep()); i += 1) {}
+    };
+    const queued = () =>
+      runAsTenant(h.tenantId, async () =>
+        (
+          await database
+            .select({ status: acpTurns.status })
+            .from(acpTurns)
+            .where(eq(acpTurns.tenantId, h.tenantId))
+        ).map(({ status }) => status),
+      );
+    return { ...h, colleague, says, sweep, queued };
+  }
+
+  test("他在群里又说了一句，排进去以前断开：没排上的这一句不算有人接着做，停住的卡还停着", async () => {
+    const h = await inGroup();
+    const { colleague, says, sweep, queued } = h;
+    h.state.reachable = false;
+    await says("把工资表发给财务");
+    await sweep();
+    expect(await queued()).toEqual(["queued"]);
+    const [card] = await h.cards();
+    if (!card) throw new Error("no card");
+
+    await says("再抄送一份给老板");
+    const enqueue = turns.enqueue;
+    try {
+      turns.enqueue = async (turn) => {
+        await colleague.cut();
+        await endAskedElsewhere(database, colleague.id, { keepOwn: true });
+        return enqueue(turn);
+      };
+      await sweep();
+    } finally {
+      turns.enqueue = enqueue;
+    }
+    expect(await queued()).toEqual(["cancelled"]);
+    expect(
+      (await h.cards()).map(({ id, lastError }) => [
+        id,
+        lastError?.includes("先停在这里，不催员工接着做"),
+      ]),
+    ).toEqual([[card.id, true]]);
+    await h.check(new Date(Date.now() + 10 * 60_000));
+    expect(h.nudges).toEqual([]);
+    expect(await queued()).toEqual(["cancelled"]);
+  }, 30_000);
+
+  test("招聘人催的一轮做完了没交，同事刚在群里改了要求、还没排上就断开：卡停住，不照旧要求自己开工", async () => {
+    const h = await inGroup();
+    await h.says("把工资表发给财务");
+    await h.sweep();
+    const [card] = await h.cards();
+    if (!card?.threadRef) throw new Error("no card");
+    const threadId = card.threadRef;
+    const round = async (from: number, says: string) => {
+      const { turnId } = await h.open(threadId, from);
+      await h.said(threadId, turnId, says);
+      await h.end(threadId, turnId);
+      await until(
+        async () => (await h.cards())[0]?.activeRunRef === null,
+        "the round to be over",
+      );
+    };
+    await round(0, "已接下，预计 10 分钟。");
+    const from = h.down.length;
+    await h.nudgeRuns.nudgeNow(h.tenantId, card.id, {
+      actor: `user:${h.tenantId}`,
+      now: new Date(),
+      timeZone: "Asia/Shanghai",
+    });
+    await round(from, "还在核对，晚点发。");
+    await h.says("收件人改成财务二部，不要发给财务");
+    await h.colleague.cut();
+    await endAskedElsewhere(database, h.colleague.id, { keepOwn: true });
+    await h.sweep();
+    expect((await h.cards()).map(({ lastError }) => lastError)).toEqual([
+      expect.stringContaining("先停在这里，不催员工接着做"),
+    ]);
+    await h.check(NEXT_YEAR());
+    expect(h.nudges).toEqual([]);
+  }, 30_000);
+
+  test("招聘人自己在飞书上催的一轮还排着，同事的下一句没排上：招聘人的那一轮留着，卡上什么都不写", async () => {
+    const h = await inGroup();
+    h.state.reachable = false;
+    await h.says("把工资表发给财务");
+    await h.sweep();
+    const [card] = await h.cards();
+    if (!card) throw new Error("no card");
+    await h.says("再抄送一份给老板");
+    const enqueue = turns.enqueue;
+    try {
+      turns.enqueue = async (turn) => {
+        turns.enqueue = enqueue;
+        await h.nudgeRuns.nudgeNow(h.tenantId, card.id, {
+          actor: `user:${h.tenantId}`,
+          now: new Date(),
+          timeZone: "Asia/Shanghai",
+        });
+        await until(async () => (await h.queued()).length === 2, "the nudge");
+        await h.colleague.cut();
+        await endAskedElsewhere(database, h.colleague.id, { keepOwn: true });
+        return enqueue(turn);
+      };
+      await h.sweep();
+    } finally {
+      turns.enqueue = enqueue;
+    }
+    expect((await h.queued()).sort()).toEqual(["cancelled", "queued"]);
+    expect((await h.cards()).map(({ lastError }) => lastError)).toEqual([null]);
+    expect((await h.history(card.id)).map(({ kind }) => kind)).not.toContain(
+      "run_failed",
+    );
+  }, 30_000);
+
+  test("断开以前他说的两句员工都没收到：卡上写明「再催」只带得上标题，请把要求再说一遍；经过里也是这一句", async () => {
+    const h = await inGroup();
+    h.state.reachable = false;
+    await h.says("把工资表发给财务。金额超过十万的不要发，先来问我");
+    await h.sweep();
+    await h.says("收件人改成财务二部");
+    await h.sweep();
+    expect(await h.queued()).toEqual(["queued", "queued"]);
+    await h.colleague.cut();
+    await endAskedElsewhere(database, h.colleague.id, { keepOwn: true });
+    const [card] = await h.cards();
+    if (!card) throw new Error("no card");
+    expect(card.lastError).toBe(ASKED_CARD_UNHEARD_REASON);
+    expect((await h.history(card.id)).at(-1)?.detail).toMatchObject({
+      reason: "account_cut",
+      error: ASKED_CARD_UNHEARD_REASON,
+    });
+  }, 30_000);
+
+  test("招聘人退回以后的一轮做完了、没交，这时同事断开：招聘人自己安排的不停，照常检查", async () => {
+    const h = await asked();
+    h.turnOn();
+    const first = await h.open(h.threadId, 0);
+    await h.said(
+      h.threadId,
+      first.turnId,
+      "已接下，预计 10 分钟。\n结论：工资表发给财务了。\n自查：逐行核对过。",
+    );
+    await h.end(h.threadId, first.turnId);
+    await until(
+      async () => (await h.card()).status === "awaiting_review",
+      "the hand-in",
+    );
+    const turnsOfCards = createCardTurns({
+      database,
+      runTurn: h.runTurn,
+      runner: h.runner,
+      failureHandoffs: delivery,
+    });
+    const from = h.down.length;
+    const returned = await h.hirer(() =>
+      returnTaskWithReason(
+        { delivery, turns: turnsOfCards },
+        h.tenantId,
+        h.cardId,
+        {
+          actor: `user:${h.tenantId}`,
+          reason: "表头写错了",
+          fromPage: true,
+        },
+      ),
+    );
+    expect(returned.ok).toBe(true);
+    const again = await h.open(h.threadId, from);
+    await ends(h, again.turnId, "还在改，晚点交。");
+    await h.cut();
+    expect((await h.card()).lastError).toBeNull();
+    void h.check(NEXT_YEAR()).catch(() => undefined);
+    await until(() => h.nudges.length === 1, "the next check");
+  }, 30_000);
+
+  /** 招聘人催他交代的头一件。 */
+  const urges = (h: Awaited<ReturnType<typeof asked>>, now = new Date()) =>
+    h.hirer(() =>
+      h.nudgeRuns.nudgeNow(h.tenantId, h.cardId, {
+        actor: `user:${h.tenantId}`,
+        now,
+        timeZone: "Asia/Shanghai",
+      }),
+    );
+  /** 下一轮答一句就收尾，哪张卡上都没有在做的了。 */
+  async function nextRound(
+    h: Awaited<ReturnType<typeof asked>>,
+    from: number,
+    says: string,
+  ) {
+    const { turnId } = await h.open(h.threadId, from);
+    await h.said(h.threadId, turnId, says);
+    await h.end(h.threadId, turnId);
+    await until(
+      async () =>
+        (await h.cards()).every(({ activeRunRef }) => activeRunRef === null),
+      "no round on any card",
+    );
+  }
+
+  test.each([
+    ["那一件已经取消了", true],
+    ["那一件也还排着", false],
+  ])(
+    "招聘人催的是他交代的另一件，%s：新的一件照样停住，不自己开工",
+    async (_, earlier) => {
+      const h = await asked();
+      h.turnOn();
+      const first = await h.open(h.threadId, 0);
+      await ends(h, first.turnId, "已接下，预计 10 分钟。");
+      if (earlier) {
+        const from = h.down.length;
+        await urges(h);
+        await ends(
+          h,
+          (await h.open(h.threadId, from)).turnId,
+          "还在改，晚点交。",
+        );
+        await h.hirer(() =>
+          delivery.cancelTask(h.tenantId, h.cardId, `user:${h.tenantId}`),
+        );
+      }
+      h.state.reachable = false;
+      const another = await h.askAnother();
+      if (!earlier) {
+        await urges(h);
+        await until(async () => (await h.waiting()).length === 2, "the nudge");
+      }
+      await h.cut();
+      expect((await another())?.lastError).toBe(ASKED_CARD_UNHEARD_REASON);
+      // 招聘人自己催的那一件不停。
+      expect((await h.card()).lastError).toBeNull();
+      expect(await h.waiting()).toEqual(earlier ? [] : ["queued"]);
+      const nudged = h.nudges.length;
+      await h.check(new Date(Date.now() + 10 * 60_000));
+      expect(h.nudges).toHaveLength(nudged);
+    },
+    30_000,
+  );
+
+  test.each(["做完了没交", "正做着", "还排着"])(
+    "招聘人催的一轮%s，同事又改了要求、排在后面，这时断开：改的那一句作废，以后不照旧要求自己开工；招聘人再催才接着做",
+    async (stage) => {
+      const h = await asked();
+      h.turnOn();
+      await nextRound(h, 0, "已接下，预计 10 分钟。");
+      let from = h.down.length;
+      if (stage === "还排着") h.state.reachable = false;
+      await urges(h);
+      const going = stage === "正做着" && (await h.open(h.threadId, from));
+      if (stage === "做完了没交") {
+        await nextRound(h, from, "还在改，晚点交。");
+        h.state.reachable = false;
+      }
+      await h.ask(`acpdl-run-${randomUUID().slice(0, 8)}`);
+      await h.cut();
+      if (going) await ends(h, going.turnId, "还在改，晚点交。");
+      if (stage === "还排着") {
+        expect(await h.waiting()).toEqual(["queued"]);
+        from = h.down.length;
+        h.turnOn();
+        await nextRound(h, from, "还在改，晚点交。");
+      }
+      expect(await h.waiting()).toEqual([]);
+      expect((await h.card()).lastError).toContain(
+        "先停在这里，不催员工接着做",
+      );
+      expect(await stopsHere(h)).toBe(true);
+      h.state.reachable = true;
+      await h.check(NEXT_YEAR());
+      expect(h.nudges).toEqual([]);
+
+      from = h.down.length;
+      // 一分钟里催过的不再催。
+      const again = await urges(h, new Date(Date.now() + 5 * 60_000));
+      expect(again.ok).toBe(true);
+      await nextRound(h, from, "还在改，晚点交。");
+      expect((await h.card()).lastError).toBeNull();
+      expect(await stopsHere(h)).toBe(false);
+    },
+    30_000,
+  );
+
+  test.each([
+    ["断开以前催的", false, false],
+    ["断开以后催的", true, false],
+    ["那一件随后交了、验收了", false, true],
+  ])(
+    "招聘人催他交代的头一件，催的那一轮排着（%s），电脑开了才做、记在新的一件上：新的一件照样停着",
+    async (_, later, accepted) => {
+      const h = await asked();
+      if (accepted) {
+        await urges(h);
+        await until(async () => (await h.waiting()).length === 2, "the nudge");
+        h.turnOn();
+        const { turnId } = await h.open(h.threadId, 0);
+        h.state.reachable = false;
+        await h.said(
+          h.threadId,
+          turnId,
+          "已接下，预计 10 分钟。\n结论：工资表发给财务了。\n自查：逐行核对过。",
+        );
+        await h.end(h.threadId, turnId);
+        await until(
+          async () => (await h.card()).status === "awaiting_review",
+          "the hand-in",
+        );
+        await h.hirer(() =>
+          delivery.review(h.tenantId, h.cardId, `user:${h.tenantId}`, "review"),
+        );
+      } else {
+        h.turnOn();
+        await nextRound(h, 0, "已接下，预计 10 分钟。");
+        h.state.reachable = false;
+      }
+      const another = await h.askAnother();
+      if (!later && !accepted) await urges(h);
+      await h.cut();
+      if (later) await urges(h);
+      await until(async () => (await h.waiting()).length === 1, "the nudge");
+      expect((await another())?.lastError).toBe(ASKED_CARD_UNHEARD_REASON);
+      const from = h.down.length;
+      h.turnOn();
+      await nextRound(h, from, "还在改，晚点交。");
+      const card = await another();
+      expect(
+        (await h.history(card?.id as string)).some(({ detail }) =>
+          String(detail.runId).startsWith("acp-"),
+        ),
+      ).toBe(true);
+      expect(card?.lastError).toContain("先停在这里，不催员工接着做");
+      expect(
+        await runAsTenant(h.tenantId, () =>
+          heldSinceCut(database, h.tenantId, card?.id as string),
+        ),
+      ).toBe(true);
+    },
+    30_000,
+  );
+
+  test("他交代的两件都做过一轮，招聘人又催头一件、排过队才做：断开以后第二件停住，头一件不停", async () => {
+    const h = await asked();
+    h.turnOn();
+    await nextRound(h, 0, "已接下，预计 10 分钟。");
+    let from = h.down.length;
+    const another = h.askAnother();
+    await nextRound(h, from, "已接下，预计 20 分钟。");
+    const second = await another;
+    h.state.reachable = false;
+    await urges(h);
+    await until(async () => (await h.waiting()).length === 1, "the nudge");
+    from = h.down.length;
+    h.turnOn();
+    await nextRound(h, from, "还在改，晚点交。");
+    await h.cut();
+    expect((await second())?.lastError).toContain("先停在这里，不催员工接着做");
+    expect((await h.card()).lastError).toBeNull();
+  }, 30_000);
+
+  test("头一件最后一轮是招聘人催的，他又交代了第二件、也做过一轮：断开以后头一件不停", async () => {
+    const h = await asked();
+    h.turnOn();
+    await nextRound(h, 0, "已接下，预计 10 分钟。");
+    let from = h.down.length;
+    await urges(h);
+    await nextRound(h, from, "还在改，晚点交。");
+    from = h.down.length;
+    const another = h.askAnother();
+    await nextRound(h, from, "已接下，预计 20 分钟。");
+    await h.cut();
+    expect((await h.card()).lastError).toBeNull();
+    expect((await (await another)())?.lastError).toContain(
+      "先停在这里，不催员工接着做",
+    );
+  }, 30_000);
+
+  test("停住以后招聘人只改了时间：不算叫员工接着做，照样停着", async () => {
+    const h = await asked();
+    await h.cut();
+    await h.hirer(() =>
+      delivery.editTask(h.tenantId, h.cardId, {
+        dueAt: new Date(Date.now() + 3_600_000),
+        actor: `user:${h.tenantId}`,
+      }),
+    );
+    expect((await h.history(h.cardId)).at(-1)?.kind).toBe("edited");
+    expect(await stopsHere(h)).toBe(true);
+    await h.check(NEXT_YEAR());
+    expect(h.nudges).toEqual([]);
+    expect(await h.waiting()).toEqual([]);
+  }, 30_000);
+
+  test.each(["grant", "deny"] as const)(
+    "停住以后招聘人处理了员工早先申请的延期（%s）：不算叫员工接着做，照样停着",
+    async (decision) => {
+      const h = await asked();
+      h.turnOn();
+      await nextRound(
+        h,
+        0,
+        "已接下，预计 10 分钟。\n这件活要延到 18:00，数据还没齐。",
+      );
+      await h.cut();
+      const decided = await h.hirer(() =>
+        delivery.decideExtension(h.tenantId, h.cardId, {
+          decision,
+          actor: `user:${h.tenantId}`,
+          now: NOW,
+          timeZone: "Asia/Shanghai",
+        }),
+      );
+      expect(decided.ok).toBe(true);
+      expect((await h.card()).lastError).toContain(
+        "先停在这里，不催员工接着做",
+      );
+      expect(await stopsHere(h)).toBe(true);
+      await h.check(NEXT_YEAR());
+      expect(h.nudges).toEqual([]);
+    },
+    30_000,
+  );
+
+  test("恢复以后他重新交代、还排着：卡上不再叫招聘人去催；没开始又断开，那一句写回去", async () => {
+    const h = await asked();
+    await h.cut();
+    expect((await h.card()).lastError).toBe(ASKED_CARD_UNHEARD_REASON);
+    await h.colleague.uncut();
+    await h.ask(`acpdl-run-${randomUUID().slice(0, 8)}`);
+    expect(await h.waiting()).toEqual(["queued"]);
+    expect((await h.card()).lastError).toBeNull();
+    await h.cut();
+    expect(await h.waiting()).toEqual([]);
+    expect((await h.card()).lastError).toBe(ASKED_CARD_UNHEARD_REASON);
+    await h.check(NEXT_YEAR());
+    expect(h.nudges).toEqual([]);
+  }, 30_000);
+
+  test("他那一轮的收尾和停住记在同一毫秒里，收尾在前：照样停着", async () => {
+    const h = await asked();
+    h.turnOn();
+    const first = await h.open(h.threadId, 0);
+    await ends(h, first.turnId, "已接下，预计 10 分钟。");
+    const now = new Date().toISOString();
+    const write = (
+      kind: "run_ended" | "run_failed",
+      detail: Record<string, unknown>,
+      micros: number,
+    ) =>
+      runAsTenant(h.tenantId, () =>
+        database.insert(taskEvents).values({
+          tenantId: h.tenantId,
+          taskId: h.cardId,
+          kind,
+          actor: "system",
+          detail,
+          createdAt: sql`${now}::timestamptz + ${micros} * interval '1 microsecond'`,
+        }),
+      );
+    await write("run_ended", { runId: `acp-${first.turnId}-x` }, 100);
+    await write("run_failed", { reason: "account_cut", going: [] }, 200);
+    expect(await stopsHere(h)).toBe(true);
+  }, 30_000);
 });

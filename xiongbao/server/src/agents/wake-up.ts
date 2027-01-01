@@ -15,6 +15,7 @@
  * Bot are bound when the tools are built.
  */
 import { randomUUID } from "node:crypto";
+import { FOLLOW_UP_OPENS } from "@xiongbao/shared/routine-firing";
 import { RUN_ENDED_EARLY } from "@xiongbao/shared/run-stop";
 import type { GrantedTool } from "@xiongbao/toolkit/granted-tool";
 import { HeadlessToolSuspension } from "@xiongbao/toolkit/headless-tools";
@@ -469,7 +470,7 @@ export function wakeUpTools(options: {
 /** The message the Bot wakes up to. The reason is its own words, quoted back to it. */
 export function wakeUpInstruction(payload: WakeUpPayload): string {
   const lines = [
-    `You scheduled this follow-up for yourself on ${payload.scheduledAt}. Your reason: ${payload.reason}`,
+    `${FOLLOW_UP_OPENS}${payload.scheduledAt}. Your reason: ${payload.reason}`,
   ];
   if (payload.instruction)
     lines.push(`What you meant to do: ${payload.instruction}`);
@@ -689,7 +690,7 @@ export function createWakeUpRunner(options: {
                 { source: "routine", triggerSource: "wake_up" },
                 () =>
                   signIn
-                    ? withWorkSignIn(payload.ownerUserId, signIn.via, turn)
+                    ? withWorkSignIn(payload.ownerUserId, signIn, turn)
                     : turn(),
               );
               // Its person stopped it: what it had said so far is not news to bring them.

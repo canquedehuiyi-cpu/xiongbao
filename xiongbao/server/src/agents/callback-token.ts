@@ -145,6 +145,12 @@ export type RunAssertion = {
    * them, and the Bot's call may be answered by another, or by this one after a restart.
    */
   endsWithAccount?: string;
+  /**
+   * When that run was accepted. A Bot can take seconds to get ready before its assertion is signed, and
+   * a cut in between ended the run all the same: judged by when it was signed, the assertion would work
+   * again once the account is back. One signed before this existed is judged by that.
+   */
+  acceptedAt?: number;
 };
 
 type SignedRun = RunAssertion & { exp: number };
@@ -236,10 +242,22 @@ export function readRunAssertion(
       ...(typeof payload.endsWithAccount === "string" && payload.endsWithAccount
         ? { endsWithAccount: payload.endsWithAccount }
         : {}),
+      ...(typeof payload.acceptedAt === "number"
+        ? { acceptedAt: payload.acceptedAt }
+        : {}),
     };
   } catch {
     return null;
   }
+}
+
+/** When an assertion was minted. For one `readRunAssertion` has just read. */
+export function mintedAt(signed: unknown, encryptionKey: string): number {
+  const value = verify(String(signed), encryptionKey, RUN_LABEL) ?? "";
+  const { exp } = JSON.parse(
+    Buffer.from(value, "base64url").toString("utf8"),
+  ) as SignedRun;
+  return exp - RUN_TTL_MS;
 }
 
 /**
@@ -319,6 +337,8 @@ export type CallVerdict =
       run: RunAssertion;
       /** The token holder's stamp, when a Bot's own token proved the call; see {@link callbackFrameFor}. */
       botTenant?: string;
+      /** When this deployment signed the run. */
+      signedAt: number;
     }
   | { ok: false; status: 401 | 403; reason: string };
 
@@ -452,6 +472,7 @@ export async function authoriseAgentCall(options: {
     initiator: assertion.initiator,
     run: assertion,
     ...(caller.tenantId !== undefined ? { botTenant: caller.tenantId } : {}),
+    signedAt: mintedAt(run, encryptionKey),
   };
 }
 

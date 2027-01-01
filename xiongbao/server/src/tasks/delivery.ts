@@ -29,7 +29,11 @@ import {
 } from "../xiongbao-account/sign-in";
 import {
   ACCOUNT_CUT,
+  askedLineGone,
+  askedOnCardFace,
+  askedRoundOver,
   CARD_CUT_REASON,
+  cutLineGone,
   cutOnCardFace,
   heldSinceCut,
   holdCards,
@@ -66,6 +70,14 @@ export const RETURN_CLAIM_MS = 2 * 60_000;
 const PROGRESS_CHARS = 60;
 /** How long `last_error` may be: one sentence, not a stack trace. */
 const ERROR_CHARS = 200;
+/** On a card that a round took on and broke off before it had begun. */
+const NOT_BEGUN_ON_CARD = "员工接下以后出错停了，还没开始做，什么都没有改动。";
+/** 同上，这段对话里更早动过手：那是不是这件活，只能看话，所以不说什么都没有改动（`work-began.ts`）。 */
+const NOT_BEGUN_THIS_ON_CARD =
+  "员工接下以后出错停了，这次交代的还没开始做；以前做过的不用再交代。";
+/** 同上，停下来等本人的时候另外动过手：可能就是这件活，他换了个办法叫员工做的。 */
+const NOT_BEGUN_ACTED_MEANWHILE =
+  "员工接下以后出错停了；停下来等你的时候，它可能另外动过手，请先看看做到哪了，再决定要不要重新交代。";
 /** Said when a round failed without a message of its own. */
 const UNNAMED_FAILURE = "这一轮出错了";
 
@@ -125,6 +137,11 @@ export type Delivery = {
    */
   detachRun(tenantId: string, taskId: string, runId: string): Promise<void>;
   /**
+   * A round of a followed card waits for its computer: a card held where it was (`holdAskedCard`) no longer
+   * tells its person to ask for one.
+   */
+  roundQueued(tenantId: string, taskId: string): Promise<void>;
+  /**
    * A round on the card ended. The card's status is not moved: a round ending is not a delivery
    * (`deliver_task` is), and a round failing is not the work failing (spec §3). A failure records
    * `last_error` and `run_failed`; a success clears `last_error` and records `run_ended`. With a first
@@ -148,6 +165,16 @@ export type Delivery = {
       firstSentence?: string;
       /** The round's events, when the caller has them: the last of them may not be stored yet. */
       events?: readonly BaseEvent[];
+      /**
+       * It took this card on and broke before it had begun, and its person is told so and asked to hand
+       * the work out anew (`passwords/resume.ts`): a card of the coworker's own making is closed as not
+       * done and not followed any more, or the work would be chased on it as well.
+       */
+      notBegun?: boolean;
+      /** With `notBegun`: something was done in this conversation before they said this. */
+      earlier?: boolean;
+      /** With `notBegun`: something was done in it while this waited for its person. */
+      meanwhile?: boolean;
     },
   ): Promise<void>;
   /**
@@ -748,6 +775,7 @@ export function createDelivery(database: Database): Delivery {
                 ) then ${tasks.criteria} else ${input.criteria} end`,
               ...(input.title ? { title: input.title.slice(0, 200) } : {}),
               activeRunRef: input.runId,
+              lastError: askedLineGone,
               updatedAt: now,
             })
             .where(
@@ -934,7 +962,11 @@ export function createDelivery(database: Database): Delivery {
             return false;
           await transaction
             .update(tasks)
-            .set({ activeRunRef: runId, updatedAt: new Date() })
+            .set({
+              activeRunRef: runId,
+              lastError: askedLineGone,
+              updatedAt: new Date(),
+            })
             .where(and(eq(tasks.tenantId, tenantId), eq(tasks.id, taskId)));
           /*
            * A round still named here never reported its end -- its process died, or a newer turn on the
@@ -952,6 +984,14 @@ export function createDelivery(database: Database): Delivery {
           return true;
         }),
       ),
+
+    roundQueued: (tenantId, taskId) =>
+      runAsTenant(tenantId, async () => {
+        await database
+          .update(tasks)
+          .set({ lastError: askedLineGone })
+          .where(and(eq(tasks.tenantId, tenantId), eq(tasks.id, taskId)));
+      }),
 
     detachRun: (tenantId, taskId, runId) =>
       runAsTenant(tenantId, async () => {
@@ -979,7 +1019,7 @@ export function createDelivery(database: Database): Delivery {
             endedByCut &&
             ((await heldSinceCut(transaction, tenantId, taskId)) ||
               (await holdUnseen(transaction, tenantId, taskId, round.runId)));
-          const error = !round.failed
+          const broke = !round.failed
             ? null
             : cut
               ? CARD_CUT_REASON
@@ -990,17 +1030,42 @@ export function createDelivery(database: Database): Delivery {
            * first wrote. For a card nobody follows this matches nothing, which is what most turns are.
            */
           const [open] = await transaction
-            .select({ id: tasks.id })
+            .select({ status: tasks.status })
             .from(tasks)
             .where(openTracked(tenantId, taskId))
             .for("update");
           if (!open) return;
+          // One the person sent out to be followed stays followed, and so does one that waits on them.
+          const notBegun =
+            broke !== null &&
+            !cut &&
+            round.notBegun === true &&
+            open.status === "running" &&
+            !(await wasDispatched(transaction, tenantId, taskId));
+          const error = !notBegun
+            ? broke
+            : round.meanwhile
+              ? NOT_BEGUN_ACTED_MEANWHILE
+              : round.earlier
+                ? NOT_BEGUN_THIS_ON_CARD
+                : NOT_BEGUN_ON_CARD;
+          // The round a colleague's cut let go on to its end: the card stops here now.
+          const lastRound =
+            error === null &&
+            (await askedRoundOver(transaction, tenantId, taskId, round.runId));
           // The card is followed and open, and this run has not already been recorded on it.
           const [card] = await transaction
             .update(tasks)
             .set({
               // Handed in, or waiting on the person, it waits for them as any other does.
-              lastError: cut ? cutOnCardFace(null) : error,
+              lastError: cut
+                ? cutOnCardFace(null)
+                : lastRound
+                  ? askedOnCardFace(null)
+                  : error,
+              ...(notBegun
+                ? { status: "failed" as const, tracked: false }
+                : {}),
               // The round is over; a later round of the card writes its own.
               activeRunRef: sql`case when ${tasks.activeRunRef} = ${round.runId} then null else ${tasks.activeRunRef} end`,
               updatedAt: new Date(),
@@ -1039,7 +1104,7 @@ export function createDelivery(database: Database): Delivery {
               error === null
                 ? {
                     runId: round.runId,
-                    ...(cut ? { reason: ACCOUNT_CUT } : {}),
+                    ...(cut || lastRound ? { reason: ACCOUNT_CUT } : {}),
                   }
                 : {
                     runId: round.runId,
@@ -1052,7 +1117,8 @@ export function createDelivery(database: Database): Delivery {
                       : { error }),
                   },
           });
-          if (error === null) return;
+          // Nothing of a round that never began is there to go on from.
+          if (error === null || notBegun) return;
           /*
            * What the next round is told about this one: the round's events, read without a model.
            * Optional, unlike the lines above: built and written in a savepoint of its own, so a hand-over
@@ -1387,8 +1453,7 @@ export function createDelivery(database: Database): Delivery {
             .set({
               status: "cancelled",
               activeRunRef: null,
-              // 断开时留的「点再催就接着做」，取消了就不再作数。
-              lastError: sql`nullif(${tasks.lastError}, ${CARD_CUT_REASON})`,
+              lastError: cutLineGone,
               updatedAt: new Date(),
             })
             .where(and(eq(tasks.tenantId, tenantId), eq(tasks.id, taskId)));
@@ -1754,6 +1819,7 @@ export function createDelivery(database: Database): Delivery {
             .update(tasks)
             .set({
               nudges: sql`${tasks.nudges} + 1`,
+              lastError: cutLineGone,
               lastNudgedAt: input.at,
               nudgedCount: sql`case when ${tasks.nudgedOn} = ${input.day}::date then ${tasks.nudgedCount} + 1 else 1 end`,
               nudgedOn: input.day,
@@ -1868,9 +1934,11 @@ async function reviewTrackedCard(
  * link, file path or line not twice.
  */
 export function mergeDeliverables(
-  held: DeliverableRef | undefined,
+  before: DeliverableRef | undefined,
   added: DeliverableRef,
 ): DeliverableRef {
+  // 「只答了一段话，还没有做完」 said of an earlier turn is no longer so.
+  const held = before?.wordsOnly ? undefined : before;
   const unique = <T>(items: T[], key: (item: T) => string) => {
     const seen = new Set<string>();
     return items.filter((item) => {
@@ -1880,7 +1948,9 @@ export function mergeDeliverables(
       return true;
     });
   };
-  const both = <K extends Exclude<keyof DeliverableRef, "kind">>(key: K) =>
+  const both = <K extends Exclude<keyof DeliverableRef, "kind" | "wordsOnly">>(
+    key: K,
+  ) =>
     [...(held?.[key] ?? []), ...(added[key] ?? [])] as NonNullable<
       DeliverableRef[K]
     >;
@@ -2069,6 +2139,26 @@ async function storedRunEvents(
       ? (JSON.parse(row.event) as BaseEvent)
       : (row.event as BaseEvent),
   );
+}
+
+/** Whether its person sent the card out to be followed, rather than a coworker taking it on. */
+async function wasDispatched(
+  database: Pick<Database, "select">,
+  tenantId: string,
+  taskId: string,
+): Promise<boolean> {
+  const [line] = await database
+    .select({ id: taskEvents.id })
+    .from(taskEvents)
+    .where(
+      and(
+        eq(taskEvents.tenantId, tenantId),
+        eq(taskEvents.taskId, taskId),
+        eq(taskEvents.kind, "dispatched"),
+      ),
+    )
+    .limit(1);
+  return line !== undefined;
 }
 
 /** The card's latest progress line (at or before `until`, when given): its words, or null. */

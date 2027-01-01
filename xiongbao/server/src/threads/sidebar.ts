@@ -247,6 +247,9 @@ const STATUS_WORDS: Readonly<Record<SidebarGoalStatus, string>> = {
   cancelled: "已取消",
 };
 
+/** 员工只答了一段话就交了的（`tasks/answer-only.ts`）：本人看过以前，不说「已完成」。 */
+const WORDS_ONLY_TO_REVIEW = "只答了一段话，待查收";
+
 /** 「上次检查」里员工回复第一句的长度上限（字）。 */
 const LAST_CHECK_SENTENCE_LIMIT = 60;
 /**
@@ -863,6 +866,7 @@ export function createConversationSidebar(
         dueAt: tasks.dueAt,
         overdueAt: tasks.overdueAt,
         returns: tasks.returns,
+        deliverableRef: tasks.deliverableRef,
       })
       .from(tasks)
       .where(
@@ -905,19 +909,26 @@ export function createConversationSidebar(
       rounds: Number(runs?.value ?? 0),
       lastCheck: card.tracked
         ? await lastLineOf(viewer, card.id, card.status)
-        : await statusAndReply(card.status, reply),
+        : await statusAndReply(
+            card.status === "awaiting_review" &&
+              isDeliverableRef(card.deliverableRef) &&
+              card.deliverableRef.wordsOnly
+              ? WORDS_ONLY_TO_REVIEW
+              : STATUS_WORDS[card.status],
+            reply,
+          ),
       pendingApprovalId: await pendingApproval(viewer, refs),
     };
   }
 
   /** 不在跟的卡的「上次检查」：状态一句话，加员工最近一条回复的第一句。 */
   async function statusAndReply(
-    status: SidebarGoalStatus,
+    status: string,
     reply: () => Promise<string | null>,
   ): Promise<string> {
     const said = await reply();
     const sentence = said ? firstSentence(said) : "";
-    return [STATUS_WORDS[status], sentence].filter(Boolean).join(" · ");
+    return [status, sentence].filter(Boolean).join(" · ");
   }
 
   /**

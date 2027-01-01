@@ -223,6 +223,7 @@ const SRC_DOORS: Record<string, Record<string, number>> = {
   // 跨租户认领到期的已绑定账号（加租约），`renewLease` 只续自己持有的租约。处理每条消息都在
   // `runAsTenant(account.tenantId, …)` 里，不在 `platform` 帧写别的表。
   "src/delivery/wechat/store.ts": { 'runAsTenant("platform"': 3 },
+  "src/devices/asked-elsewhere.ts": { "asPlatform(": 1 },
   "src/devices/store.ts": { 'runAsTenant("platform"': 4 },
   // The third is the background translator (migration 0145): it reads and writes only
   // `text_translations`, a deployment-wide cache with no tenant column and no row security, and
@@ -331,6 +332,8 @@ const SRC_DOORS: Record<string, Record<string, number>> = {
     'runAsTenant("system"': 2,
   },
   "src/tenant/access.ts": { 'runAsTenant("platform"': 1 },
+  // `actAs` itself: one transaction's statements, moved into the frame its caller names.
+  "src/tenant/act-as.ts": { "set_config('app.tenant_id', ${tenant}": 1 },
   // `asPlatform` itself.
   "src/tenant/context.ts": { 'runAsTenant("platform"': 1 },
   // 群组挂接（设计稿 group-unify 3.1、4.5）：`facts()` 以 `platform` 读一行频道的 tenant_id、
@@ -362,11 +365,8 @@ const SRC_DOORS: Record<string, Record<string, number>> = {
   // 管理员按编号邀请熊宝账号前，问这个编号是不是已经是成员：只读对应的用户 id，答的只有「已是成员」或「已停用」。
   "src/xiongbao-account/invitee.ts": { "asPlatform(": 1 },
   // 绑定现有账户：没走完的绑定、登录和停用名单是部署的表，谁占着一个账号要跨人看，所以整笔在 `platform` 帧。
-  // `set_config` 只在那笔事务里换帧：问让出账号的空工作区用没用过，和给绑定的人留痕，都在各自的帧里。
-  "src/xiongbao-account/link.ts": {
-    "asPlatform(": 7,
-    "set_config('app.tenant_id', ${tenant}": 1,
-  },
+  // `actAs` 只在那笔事务里换帧：问让出账号的空工作区用没用过，和给绑定的人留痕，都在各自的帧里。
+  "src/xiongbao-account/link.ts": { "asPlatform(": 7 },
   "src/xiongbao-account/link-routes.ts": { "asPlatform(": 2 },
   "src/xiongbao-account/service.ts": { "asPlatform(": 10 },
   // 会话和登录用的一次性码是部署的身份表，没有 tenant；认会话时还没有人的帧。只按会话 id、一次性码或用户 id

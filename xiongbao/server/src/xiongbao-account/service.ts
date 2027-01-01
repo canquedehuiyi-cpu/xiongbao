@@ -27,6 +27,7 @@ import {
   users,
   xiongbaoAccountLinks,
 } from "../db/schema";
+import { takeBackAskedElsewhere } from "../devices/asked-elsewhere";
 import { closedBySelf } from "../people/self-closure";
 import {
   ACCOUNT_REVOKER,
@@ -35,6 +36,7 @@ import {
 } from "../platform/store";
 import { endWikiAtCut } from "../project-wiki/account-cut";
 import { isAccessRevoked } from "../tenant/access";
+import { actAs } from "../tenant/act-as";
 import { asPlatform, runAsTenant } from "../tenant/context";
 import {
   type AccountClient,
@@ -44,8 +46,7 @@ import {
 } from "./client";
 import { voidCodes } from "./codes";
 import { accountEmail, asAccountProvisioner, isAccountEmail } from "./identity";
-import { actAs } from "./link";
-import { endRunsAtCut, hasLiveWork, ownAlsoEnds } from "./sign-in";
+import { endRunsAtCut, hasLiveWork, noteCutAt, ownAlsoEnds } from "./sign-in";
 
 /**
  * 熊宝账号和本站用户的对应：第一次来就建好用户和工作区，之后按账号 id 认人。
@@ -214,6 +215,10 @@ export function createAccountService(deps: {
           await endWikiAtCut(transaction, userId);
           const after = await deps.takeBackUndone?.(transaction, userId);
           await actAs(transaction, "platform");
+          await takeBackAskedElsewhere(transaction, userId, {
+            keepOwn: !(await ownAlsoEnds(userId, transaction)),
+          });
+          await noteCutAt(transaction, userId);
           return after ?? (() => {});
         }),
       ),
@@ -411,6 +416,10 @@ export function createAccountService(deps: {
     }
     if (link.disabled && bound) {
       await deps.pauseWork?.(userId);
+      // 断开它的那个版本还不记时刻的，恢复以前补上：最近一次核对时还断开着，那以前收下的都到此为止。
+      await runAsTenant(userId, () =>
+        noteCutAt(database, userId, link.checkedAt.getTime()),
+      );
       // 断开那一刻正在写的邀请，也不跟着他回来。
       if (await ownAlsoEnds(userId))
         await asPlatform(() => withdrawInvitationsOf(database, userId));

@@ -78,6 +78,29 @@ describe("todayStats", () => {
     expect(result.doneToday).toBe(2);
   });
 
+  test("员工只答了一段话就交了的：等你查收以前不算做完，动态里也不写，查收了才算", () => {
+    const now = at(14, 15);
+    const words = {
+      kind: "deliverable",
+      wordsOnly: true,
+      notes: ["员工接着做的这一轮只答了一段话，没有动手，也没有交文件。"],
+    };
+    const tasks = [
+      task({ status: "awaiting_review", deliverableRef: words }),
+      task({ status: "done", deliverableRef: words, title: "查收了的" }),
+      task({
+        status: "awaiting_review",
+        title: "有结论的",
+        deliverableRef: { kind: "deliverable", notes: ["结论"] },
+      }),
+    ];
+    expect(stats({ now, tasks }).doneToday).toBe(2);
+    expect(todayFeed(tasks, ["a1"], now).map(({ title }) => title)).toEqual([
+      "查收了的",
+      "有结论的",
+    ]);
+  });
+
   test("今日完成跨零点：23:59 完成的算昨天，00:00 完成的算今天", () => {
     const now = at(14, 0, 30);
     const result = stats({

@@ -243,6 +243,24 @@ export function refusalSentence(
   }
 }
 
+/** Which refusal a sentence of {@link refusalSentence} tells of, for a reader that has only the sentence. */
+const TOLD: readonly (readonly [RefusalKind, RegExp])[] = [
+  ["key", / didn't accept (?:your sign-in|the API key)\. /],
+  ["billing", / didn't answer: the account is out of credit /],
+  ["rate_limit", / is limiting how many requests this account can send\. /],
+  ["model", / doesn't offer the model this Bot uses, /],
+  [
+    "too_many_tools",
+    / because this Bot has more tools than the model accepts\. /,
+  ],
+  ["too_long", / because this conversation is too long for the model\. /],
+  ["too_large", / turned down the request because it was too large\. /],
+  ["provider_down", / is having problems right now\. /],
+  ["other", / turned down the request\. /],
+];
+export const refusalToldBy = (sentence: string): RefusalKind | undefined =>
+  TOLD.find(([, pattern]) => pattern.test(sentence))?.[0];
+
 export class ModelRefusedError extends Error {
   constructor(sentence: string, options: { cause: unknown }) {
     super(sentence, options);

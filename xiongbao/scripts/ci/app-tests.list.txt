@@ -40,6 +40,7 @@ tests/agent-dialog-built-in-edit.test.tsx
 tests/agent-roster-error.test.tsx
 tests/agent-shared-with-you.test.ts
 tests/agents.test.ts
+tests/answer-drafts.test.tsx
 tests/answer-width.test.tsx
 tests/app-access-action.test.tsx
 tests/app-access-card.test.tsx
@@ -182,6 +183,7 @@ tests/carousel-keyboard.test.ts
 tests/channel-avatar-portrait.test.tsx
 tests/channel-chat-next-step.test.tsx
 tests/channel-chat.test.ts
+tests/channel-connection-lost.test.tsx
 tests/channel-dispatch-composer.test.tsx
 tests/channel-event-patch.test.ts
 tests/channel-failed-run-restore.test.tsx
@@ -349,6 +351,7 @@ tests/group-question.test.tsx
 tests/group-settings.test.tsx
 tests/group-start-discard.test.tsx
 tests/group-step-limit.test.tsx
+tests/group-unsent.test.tsx
 tests/group-waiting-approval-link.test.tsx
 tests/group-write-invalidation.test.tsx
 tests/handoff-answer-attribution.test.tsx
@@ -573,6 +576,7 @@ tests/staffing-card-envelope.test.ts
 tests/staffing-proposal-card.test.tsx
 tests/stage-progress.test.tsx
 tests/start-chosen.test.ts
+tests/start-kept.test.tsx
 tests/start-model.test.ts
 tests/start-placeholder.test.tsx
 tests/starter-tour-route.test.tsx
@@ -652,6 +656,8 @@ tests/turn-notice.test.ts
 tests/turn-stop-chat.test.tsx
 tests/typed-reveal.test.ts
 tests/unoffered-tool-step.test.tsx
+tests/unsent-messages.test.tsx
+tests/unsent-store.test.ts
 tests/update-feed-guard.test.ts
 tests/update-routing-configured.test.tsx
 tests/update-routing-settings.test.tsx
@@ -681,6 +687,7 @@ tests/wakers-screen.test.tsx
 tests/web-visible-names.test.ts
 tests/wechat-binding.test.tsx
 tests/what-if.test.tsx
+tests/work-queue-restore.test.tsx
 tests/workbench-chat-style.test.tsx
 tests/workbench-command-palette.test.tsx
 tests/workbench-contacts.test.tsx

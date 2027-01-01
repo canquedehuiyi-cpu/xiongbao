@@ -1,11 +1,21 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
 import type { NextStepEnding } from "@xiongbao/shared/next-steps";
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { Streamdown } from "streamdown";
 import { ExternalMark } from "@/components/agents/external/external-marks";
 import {
+  answerIdOf,
+  isAnswerId,
   QuestionNotice,
+  questionAnsweredBefore,
   type WaitingQuestion,
 } from "@/components/approvals/question-notice";
 import { GroupTurnArtifacts } from "@/components/channels/turn-artifacts";
@@ -26,6 +36,7 @@ import {
   answerPersonQuestionMutationOptions,
   approvalInboxOptions,
 } from "@/lib/approvals";
+import { usePageAccount } from "@/lib/auth/page-account";
 import { currentUserQueryOptions } from "@/lib/auth/queries";
 import { ConversationWorkingContext } from "@/lib/channels/conversation-working";
 import { requestNextStepsMutationOptions } from "@/lib/channels/mutations";
@@ -36,6 +47,16 @@ import {
 } from "@/lib/channels/next-step-ending";
 import { nextStepsQueryOptions } from "@/lib/channels/queries";
 import { CONTINUE_TEXT } from "@/lib/channels/step-limit";
+import {
+  newUnsent,
+  type Sending,
+  type Settled,
+  sendUnsent,
+  type UnsentMessage,
+  type UnsentPlace,
+} from "@/lib/channels/unsent";
+import { useUnsent } from "@/lib/channels/use-unsent";
+import { RequestError } from "@/lib/client";
 import {
   type GroupMessage,
   groupKeys,
@@ -59,7 +80,7 @@ import {
 } from "@/skins/xiongbao/delivery-chat";
 import { AcpGroupPermissionLine } from "./acp-group-line";
 import { ChannelAvatar } from "./avatar";
-import { WorkingSpinner } from "./chat-transcript";
+import { Queued, WorkingSpinner } from "./chat-transcript";
 import {
   Composer,
   type ComposerFill,
@@ -69,10 +90,15 @@ import {
   withGroupMembers,
 } from "./composer";
 import { NextStepChips } from "./composer/next-step-chips";
+import { SendFailureError } from "./composer/queue-recovery";
 import { GroupPlans } from "./pinned-plans";
 import { StepLimitNote } from "./step-limit-note";
 import { TeamBotConsentCard } from "./team-bot-consent";
 import { ThinkingBlock } from "./thinking-block";
+
+/** 启动流程没有编号可问，断在路上时只能请人自己去看一眼。 */
+const CREW_UNCLEAR =
+  "说不准流程开始了没有。先到「组团流程」里看一眼有没有新的一次运行，再决定要不要重新发送。";
 
 /** Whether `groupId` is the group this channel is the chat of. */
 function isThisChat(
@@ -195,16 +221,13 @@ export function GroupChat({ channelId }: { channelId: string }) {
     setContinuedFrom(limit.messageId);
     const name = names.get(limit.agentId) ?? "";
     watchFromHere();
-    void send
-      .mutateAsync({
-        id: newId(),
-        text: name ? `@${name} ${CONTINUE_TEXT}` : CONTINUE_TEXT,
-        agentId: limit.agentId,
-      })
-      .catch(() => {
-        unwatch();
-        setContinuedFrom(null);
-      });
+    const go = newUnsent({
+      text: name ? `@${name} ${CONTINUE_TEXT}` : CONTINUE_TEXT,
+      agentId: limit.agentId,
+    });
+    void post(go, async ({ id }) => {
+      await send.mutateAsync({ id, text: go.text, agentId: limit.agentId });
+    }).catch(() => setContinuedFrom(null));
   };
 
   const inbox = useQuery(approvalInboxOptions());
@@ -215,19 +238,136 @@ export function GroupChat({ channelId }: { channelId: string }) {
     (bot) => bot.id === askerId,
   );
   const answer = useMutation(answerPersonQuestionMutationOptions(queryClient));
-  const answerTo = async (text: string, asked: WaitingQuestion) => {
+  const answerTo = async (
+    text: string,
+    asked: WaitingQuestion,
+    sending: Sending,
+  ) => {
+    sending.as(answerIdOf(asked));
     watchFromHere();
-    await answer
-      .mutateAsync({ id: asked.id, response: text })
-      .catch((error: unknown) => {
-        unwatch();
-        throw error;
-      });
+    await answer.mutateAsync({ id: asked.id, response: text });
     // The answer is in the transcript now, and the Bot's turn on it is queued.
     await queryClient.invalidateQueries({
       queryKey: groupKeys.detail(channelId),
     });
   };
+
+  /** 一句话怎么发：启动流程、回答员工的提问、或者发到群里。从输入框来的、本人按了重新发送的都走这里。 */
+  const dispatch = async (
+    {
+      text,
+      agentId,
+      crewTemplateId,
+    }: Pick<UnsentMessage, "text" | "agentId" | "crewTemplateId">,
+    sending: Sending,
+  ) => {
+    /*
+     * A crew answers nothing on its own, so this is not a turn: the words become the task the
+     * flow runs with, the crew's own steps decide who speaks, and nothing is posted into this
+     * transcript as a reply to this message. The mention is cut out by its exact label because
+     * a crew or flow name may contain a space, which no prefix pattern could strip safely.
+     */
+    if (crewTemplateId) {
+      const option = crewOptions.find(
+        (entry) => entry.templateId === crewTemplateId,
+      );
+      const run = await startRun
+        .mutateAsync({
+          templateId: crewTemplateId,
+          task: option ? text.replace(`@${option.label}`, "").trim() : text,
+        })
+        .catch((error: unknown) => {
+          if (error instanceof RequestError) throw error;
+          // It answered, and the answer was cut short: the flow may well have started.
+          throw new SendFailureError(CREW_UNCLEAR, {
+            outcome: "unknown",
+          });
+        });
+      setStarted({ label: option?.label ?? "群组", runId: run.runId });
+      return;
+    }
+    setStarted(null);
+    const again = sending.before.some(isAnswerId);
+    const asked = again
+      ? questionAnsweredBefore(
+          await queryClient
+            .fetchQuery({ ...approvalInboxOptions(), staleTime: 0 })
+            .catch(() => inbox.data),
+          channelId,
+          sending.before,
+        )
+      : !agentId || agentId === askerId
+        ? question
+        : undefined;
+    if (asked) {
+      await answerTo(text, asked, sending);
+      return;
+    }
+    // An answer whose question is over goes as a message of its own, under an id of its own.
+    const id = isAnswerId(sending.id) ? newId() : sending.id;
+    sending.as(id);
+    watchFromHere();
+    await send.mutateAsync({ id, text, agentId: agentId ?? null });
+  };
+
+  /*
+   * 一句话从发出到确认送到都留着（`lib/channels/unsent.ts`）。服务器拒绝了的，字还给输入框；断在路上的，留成
+   * 对话末尾的一条，问过服务器没收到，才由本人重新发送。
+   */
+  const mounted = useRef(true);
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
+  const accountId = usePageAccount();
+  const place = useMemo<UnsentPlace>(
+    () =>
+      accountId
+        ? { accountId, channelId }
+        : { accountId: "", channelId, pageOnly: true },
+    [accountId, channelId],
+  );
+  const tell = useCallback(
+    (settled: Settled) => {
+      if (settled.taken.length > 0)
+        void queryClient.invalidateQueries({
+          queryKey: groupKeys.detail(channelId),
+        });
+    },
+    [queryClient, channelId],
+  );
+  const post = async (
+    message: UnsentMessage,
+    go: (sending: Sending) => Promise<void>,
+    /** 从哪儿来就还给哪儿；重新发送的没有地方还。 */
+    back = true,
+  ) => {
+    try {
+      const outcome = await sendUnsent(place, [message], go, {
+        ...(back
+          ? { box: () => (mounted.current ? message.id : undefined) }
+          : {}),
+        sameId: true,
+        tell,
+      });
+      if (outcome === "sent") return;
+      // 那一条自己写着怎么了，输入框上方不再说一遍。
+      unwatch();
+      send.reset();
+      answer.reset();
+      startRun.reset();
+    } catch (error) {
+      unwatch();
+      throw error;
+    }
+  };
+  const unsent = useUnsent(place, {
+    send: (message) =>
+      post(message, (sending) => dispatch(message, sending), false),
+    tell,
+  });
 
   /*
    * 下一步提示：一轮走完后，输入框里一句灰字、上方两个按钮，按一下只把字填进输入框，从不发送。
@@ -380,6 +520,12 @@ export function GroupChat({ channelId }: { channelId: string }) {
       atBottom.current = true;
     }
   }, [lastKey, newestIsMine]);
+  // One that did not go stands at the end: the person just pressed Send and is looking for it there.
+  const newestUnsent = unsent.kept.at(-1)?.id;
+  useLayoutEffect(() => {
+    const element = viewportRef.current;
+    if (newestUnsent && element) element.scrollTop = element.scrollHeight;
+  }, [newestUnsent]);
 
   if (group.isPending) return null;
   if (group.isError)
@@ -456,6 +602,22 @@ export function GroupChat({ channelId }: { channelId: string }) {
               steps={stepLimit.steps}
             />
           ) : null}
+          {unsent.kept.map((message) => (
+            <Queued
+              attachments={message.attachments}
+              key={message.id}
+              hereOnly={message.hereOnly}
+              lostFiles={message.lostFiles}
+              onRemove={() => unsent.remove(message.id)}
+              onRetry={() => void unsent.resend(message.id)}
+              {...(message.reason ? { reason: message.reason } : {})}
+              retryDisabled={
+                unsent.resending || send.isPending || answer.isPending
+              }
+              status={message.status}
+              text={message.text}
+            />
+          ))}
         </div>
       </div>
       <div className="mx-auto w-full max-w-3xl px-4 pb-4">
@@ -493,7 +655,11 @@ export function GroupChat({ channelId }: { channelId: string }) {
               botName={
                 (askerId && names.get(askerId)) || asker?.name || "一位员工"
               }
-              onAnswered={(text) => answerTo(text, question)}
+              onAnswered={(text) =>
+                post(newUnsent({ text }), (sending) =>
+                  answerTo(text, question, sending),
+                )
+              }
               question={question}
             />
           </div>
@@ -521,45 +687,22 @@ export function GroupChat({ channelId }: { channelId: string }) {
           compact
           crews={crewOptions}
           {...(offeredNextSteps ? { suggestion: offeredNextSteps[0] } : {})}
+          draftId={channelId}
+          {...(accountId ? { accountId } : {})}
           fillRef={composerFill}
           onEmptyChange={setComposerEmpty}
           onSubmit={async (draft) => {
-            /*
-             * A crew answers nothing on its own, so this is not a turn: the words become the task the
-             * flow runs with, the crew's own steps decide who speaks, and nothing is posted into this
-             * transcript as a reply to this message. The mention is cut out by its exact label because
-             * a crew or flow name may contain a space, which no prefix pattern could strip safely.
-             */
-            if (draft.crewTemplateId) {
-              const option = crewOptions.find(
-                (entry) => entry.templateId === draft.crewTemplateId,
-              );
-              const run = await startRun.mutateAsync({
-                templateId: draft.crewTemplateId,
-                task: option
-                  ? draft.text.replace(`@${option.label}`, "").trim()
-                  : draft.text,
-              });
-              setStarted({ label: option?.label ?? "群组", runId: run.runId });
-              return;
-            }
             if (!draft.text) return;
-            setStarted(null);
-            if (question && (!draft.agentId || draft.agentId === askerId)) {
-              await answerTo(draft.text, question);
-              return;
-            }
-            watchFromHere();
-            await send
-              .mutateAsync({
-                id: newId(),
+            await post(
+              newUnsent({
                 text: draft.text,
                 agentId: draft.agentId,
-              })
-              .catch((error: unknown) => {
-                unwatch();
-                throw error;
-              });
+                crewTemplateId: draft.crewTemplateId,
+                commandIds: draft.commandIds,
+                ...(draft.crewTemplateId ? { untraceable: CREW_UNCLEAR } : {}),
+              }),
+              (sending) => dispatch(draft, sending),
+            );
           }}
         />
       </div>

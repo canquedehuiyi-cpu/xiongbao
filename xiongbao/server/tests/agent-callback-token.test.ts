@@ -139,6 +139,7 @@ describe("who may call a tool back, and as whom", () => {
         depth: 0,
         initiator: { kind: "person" },
       },
+      signedAt: expect.any(Number),
     });
   });
 
@@ -199,6 +200,7 @@ describe("who may call a tool back, and as whom", () => {
         depth: 0,
         initiator: { kind: "person" },
       },
+      signedAt: expect.any(Number),
     });
   });
 
