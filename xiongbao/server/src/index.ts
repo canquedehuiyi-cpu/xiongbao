@@ -4096,9 +4096,9 @@ await startupLifecycle.run(async (startup) => {
     threadId: string;
     id: string;
     text: string;
-  }) =>
+  }) => {
     // Not the turn it speaks about: said from a queue item that may start no turn any more.
-    (await withWorkSignIn(input.tenantId, "unknown", () =>
+    const outcome = await withWorkSignIn(input.tenantId, "unknown", () =>
       postThreadResult({
         tenantId: input.tenantId,
         origin: {
@@ -4109,7 +4109,18 @@ await startupLifecycle.run(async (startup) => {
         runId: input.id,
         text: input.text,
       }),
-    )) !== "busy";
+    );
+    // Nobody is told, and nobody tries again: a conversation that was deleted, or none at all.
+    if (outcome === "gone")
+      console.warn(
+        JSON.stringify({
+          type: "bot-line-nowhere",
+          line: input.id,
+          threadId: input.threadId,
+        }),
+      );
+    return outcome !== "busy";
+  };
   /** The same, in the group when that is where it was asked: a Bot's thread there is read by nobody. */
   const sayWhereAsked = async (line: Parameters<typeof sayAsBot>[0]) =>
     (await runAsTenant(line.tenantId, () =>

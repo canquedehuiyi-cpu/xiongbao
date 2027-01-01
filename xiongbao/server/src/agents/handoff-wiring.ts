@@ -138,7 +138,9 @@ const HANDED_OVER = /^(?:之前排队|转交出去)的这件活/;
 /**
  * Says that an external employee's waiting turn was given up, where it was asked: for work handed to
  * it, the conversation that handed it on, by the card its hop opened there, and not the scratch thread
- * nobody reads; for work given with @, the conversation it was given in, whoever's that is. Its hop, over
+ * nobody reads; for work given with @, the conversation it was given in, whoever's that is. Work one
+ * employee hands another in a group is filed the same way, but under the group: said there, as every other
+ * line of it. Its hop, over
  * since the turn was queued, then no longer reads as delivered. Queued by a second try, some of it may be
  * done: it is not said to be unbegun.
  */
@@ -150,9 +152,10 @@ export const sayWhereTurnWasAsked =
     const asked =
       runRef &&
       (await runAsTenant(tenantId, async () => {
-        const [card] = await database
-          .select()
+        const [found] = await database
+          .select({ card: tasks, threadId: threads.id })
           .from(tasks)
+          .innerJoin(threads, eq(threads.id, tasks.channelRef))
           .where(
             and(
               eq(tasks.tenantId, tenantId),
@@ -161,7 +164,8 @@ export const sayWhereTurnWasAsked =
             ),
           )
           .limit(1);
-        if (!card?.channelRef) return null;
+        if (!found) return null;
+        const { card } = found;
         const hops = await database
           .select({ key: workItems.key, attempts: workItems.attempts })
           .from(workItems)
@@ -213,7 +217,7 @@ export const sayWhereTurnWasAsked =
               ),
             );
         }
-        return { threadId: card.channelRef, text: why };
+        return { threadId: found.threadId, text: why };
       }));
     return sayWhereHopWasAsked(
       database,
