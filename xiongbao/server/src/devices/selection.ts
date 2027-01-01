@@ -226,9 +226,11 @@ export function createDeviceSelector(
     },
     forBot,
     use(botId, target) {
-      const own = `${target.tenantId}/bot:${botId}`;
-      for (const key of new Set([own, latestTask.get(botId) ?? own]))
-        pin(key, botId, target);
+      // Each of its tasks keeps a machine of its own, so each of them is told.
+      for (const [key, held] of [...pins])
+        if (held.botId === botId && held.tenantId === target.tenantId)
+          pin(key, botId, target);
+      pin(`${target.tenantId}/bot:${botId}`, botId, target);
     },
     peek(botId, tenantId, devices) {
       const registered = (pin: Pin | undefined): pin is Pin =>

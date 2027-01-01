@@ -236,6 +236,34 @@ describe("each task picks its own machine", () => {
     expect((await selector.forBot("bot-3")).deviceId).toBe("desktop");
   });
 
+  test("the earlier of a Bot's two conversations goes on with the machine picked on its card too", async () => {
+    const devices = [
+      { deviceId: "laptop", online: true },
+      { deviceId: "desktop", online: true },
+    ];
+    const selector = selectorFor(devices, () => true);
+
+    // Two conversations of one Bot wait for the person at once, each on a machine of its own, and the
+    // card answered is the earlier one's: the latest task is not the one the person is talking about.
+    const earlier = await selector.forTask("bot-1", "run-a");
+    const later = await selector.forTask("bot-1", "run-b");
+    expect(later.deviceId).not.toBe(earlier.deviceId);
+    selector.use("bot-1", later);
+
+    // Neither its next step nor the call that was allowed may run on the machine they left.
+    const goesOn = selector.forCall("bot-1", {
+      taskRef: "run-a",
+      allowedOn: earlier.deviceId,
+    });
+    expect((await goesOn).deviceId).toBe(later.deviceId);
+    expect((await selector.forTask("bot-1", "run-a")).deviceId).toBe(
+      later.deviceId,
+    );
+    expect((await selector.forTask("bot-1", "run-b")).deviceId).toBe(
+      later.deviceId,
+    );
+  });
+
   test("peek answers what forBot would, and picks nothing", async () => {
     const devices = [
       { deviceId: "laptop", online: true },
