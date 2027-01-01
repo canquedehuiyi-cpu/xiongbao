@@ -28,7 +28,10 @@ export async function endOnCard(
   },
   turn: Pick<AcpClosedTurn, "tenantId" | "agentId" | "turnId" | "runRef">,
   error?: string,
-  /** 电脑还没开始做它：已经交了成果、等本人看的卡，不说它没做成。 */
+  /**
+   * 电脑还没开始做它：已经交了成果、等本人看的卡，不说它没做成。有人接下做过的卡，没开始的只是后来补的那一句，卡上写请先
+   * 核对，不说整件活没开始、叫本人重新交代。
+   */
   { begun = true }: { begun?: boolean } = {},
 ): Promise<void> {
   const { database } = deps;
@@ -41,6 +44,8 @@ export async function endOnCard(
       .select({
         id: tasks.id,
         round: tasks.activeRunRef,
+        // 不看 `acceptedAt`：换人接手时它会清掉，前一位做过的还在。`${tasks.id}` 在这里会被当成流水自己的编号。
+        taken: sql<boolean>`exists (select 1 from ${taskEvents} where ${taskEvents.tenantId} = ${tenantId} and ${taskEvents.taskId} = ${tasks}.id and ${taskEvents.kind} = 'accepted')`,
         live: sql<boolean>`exists (select 1 from ${threadRunLiveness} where ${threadRunLiveness.runId} = ${tasks.activeRunRef} and ${threadRunLiveness.status} = 'running')`,
       })
       .from(tasks)
@@ -80,7 +85,7 @@ export async function endOnCard(
       runId:
         card.round && (own || !card.live) ? card.round : endingOf(turn.turnId),
       failed: error !== undefined,
-      error,
+      error: !begun && card.taken ? LEFT_WORK.removed : error,
     });
   });
 }
