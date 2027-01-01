@@ -22,7 +22,6 @@ import {
 } from "../db/schema";
 import { runAsTenant } from "../tenant/context";
 import { reasonsOfWork } from "../tenant/void-actions";
-import { cardSays } from "../tenant/void-records";
 import { VOIDED_REASON } from "../tenant/voided";
 import { workOf } from "../threads/stopped-runs";
 import {
@@ -33,7 +32,10 @@ import {
 } from "../xiongbao-account/sign-in";
 import {
   ACCOUNT_CUT,
+  askedOnCardFace,
+  askedRoundOver,
   CARD_CUT_REASON,
+  cutLineGone,
   cutOnCardFace,
   heldSinceCut,
   holdCards,
@@ -1116,7 +1118,19 @@ export function createDelivery(database: Database): Delivery {
             .update(tasks)
             .set({
               // Handed in, or waiting on the person, it waits for them as any other does.
-              lastError: held ?? (cut ? cutOnCardFace(null) : error),
+              lastError:
+                held ??
+                (cut
+                  ? cutOnCardFace(null)
+                  : error === null &&
+                      (await askedRoundOver(
+                        transaction,
+                        tenantId,
+                        taskId,
+                        round.runId,
+                      ))
+                    ? askedOnCardFace(null)
+                    : error),
               ...(notBegun
                 ? { status: "failed" as const, tracked: false }
                 : {}),
@@ -1510,8 +1524,7 @@ export function createDelivery(database: Database): Delivery {
             .set({
               status: "cancelled",
               activeRunRef: null,
-              // 断开时留的「点再催就接着做」，取消了就不再作数。
-              lastError: sql`case when ${cardSays([CARD_CUT_REASON])} then null else ${tasks.lastError} end`,
+              lastError: cutLineGone,
               updatedAt: new Date(),
             })
             .where(and(eq(tasks.tenantId, tenantId), eq(tasks.id, taskId)));
@@ -1877,6 +1890,7 @@ export function createDelivery(database: Database): Delivery {
             .update(tasks)
             .set({
               nudges: sql`${tasks.nudges} + 1`,
+              lastError: cutLineGone,
               lastNudgedAt: input.at,
               nudgedCount: sql`case when ${tasks.nudgedOn} = ${input.day}::date then ${tasks.nudgedCount} + 1 else 1 end`,
               nudgedOn: input.day,

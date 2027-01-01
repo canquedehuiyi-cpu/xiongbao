@@ -23,7 +23,7 @@ import {
   readWorkHours,
   type WorkHours,
 } from "../user-preferences";
-import { heldSinceCut } from "./account-cut";
+import { heldNobodyAtIt, heldSinceCut } from "./account-cut";
 import { TurnNotStarted } from "./card-turns";
 import { createDelivery, type Delivery } from "./delivery";
 import { EXTERNAL_DELIVERY_GUIDE } from "./delivery-tools";
@@ -286,6 +286,7 @@ const checkedColumns = {
   nudgedOn: tasks.nudgedOn,
   nudgedCount: tasks.nudgedCount,
   handoverPendingAt: tasks.handoverPendingAt,
+  lastError: tasks.lastError,
   createdAt: tasks.createdAt,
 };
 
@@ -695,7 +696,9 @@ async function checkCard(
     );
     const due = dueOn(card, schedule, now, { inHours, today, startBriefing });
     // Its person's account was disabled or disconnected under it: they are still reminded, but no round starts by itself.
-    const held = await heldSinceCut(transaction, tenantId, taskId);
+    const held = queued
+      ? await heldSinceCut(transaction, tenantId, taskId)
+      : await heldNobodyAtIt(transaction, tenantId, taskId, card.lastError);
     if (askerOut && !held)
       await holdAskedCards(transaction, tenantId, eq(tasks.id, taskId));
     if (queued || held || askerOut) due.nudge = false;

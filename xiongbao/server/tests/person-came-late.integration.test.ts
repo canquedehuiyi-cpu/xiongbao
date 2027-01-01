@@ -11,7 +11,10 @@ import {
   type Message,
   type RunAgentInput,
 } from "@ag-ui/client";
+import { DECLINED_BY_PERSON } from "@xiongbao/shared/approval-outcomes";
 import { PUT_TO } from "@xiongbao/shared/handoff-markers";
+import { SUBAGENT_TOOL } from "@xiongbao/shared/subagent";
+import { HeadlessToolSuspension } from "@xiongbao/toolkit/headless-tools";
 import { and, eq } from "drizzle-orm";
 import { from, Observable } from "rxjs";
 import { createPersonResponseTick } from "../src/approvals/person-response-sweep";
@@ -19,7 +22,7 @@ import { createApprovalQuestions } from "../src/approvals/questions";
 import { createApprovalResumeTick } from "../src/approvals/resume-sweep";
 import { createApprovalService } from "../src/approvals/service";
 import { createApprovalStore } from "../src/approvals/store";
-import { approvalAction } from "../src/approvals/types";
+import { approvalAction, currentApprovalContext } from "../src/approvals/types";
 import type { AuditInitiator } from "../src/audit";
 import { automationFiringInitiator } from "../src/automations/initiator";
 import { createAutomationStore } from "../src/automations/store";
@@ -54,6 +57,8 @@ import {
   signInRequests,
   taskEvents,
   tasks,
+  threadRunLiveness,
+  threadRuns,
   users,
   wakerGroupMembers,
   wakerGroups,
@@ -89,8 +94,12 @@ import {
   type DeliverableRef,
 } from "../src/tasks/projector";
 import { asPlatform, runAsTenant } from "../src/tenant/context";
-import { NeverBeganError } from "../src/threads/one-at-a-time";
-import { PostgresAgentRunner } from "../src/threads/postgres-runner";
+import { NeverBeganError, oneAtATime } from "../src/threads/one-at-a-time";
+import {
+  PostgresAgentRunner,
+  whenRunPersisted,
+} from "../src/threads/postgres-runner";
+import { RunEventWriter } from "../src/threads/run-event-writer";
 import { createWorkQueue } from "../src/work/queue";
 import { TEST_POOL, testDatabaseUrl } from "./support/database";
 
@@ -192,6 +201,7 @@ const SAYS = {
 type Says = keyof typeof SAYS;
 type Calls =
   | "请他来"
+  | "请他来，同时派子代理"
   | "请他登录"
   | "打开网页"
   | "看一眼"
@@ -205,10 +215,11 @@ const CALLS: Record<Calls, [name: string, args: object]> = {
   看一眼: ["computer_snapshot", {}],
   更新计划: ["update_plan", { items: [] }],
   发邮件: ["mail_send", { to: "客户" }],
-  派子代理: ["agent", { task: "把报价发给客户" }],
+  派子代理: [SUBAGENT_TOOL, { task: "把报价发给客户" }],
   接下活: ["accept_task", { title: "整理报价", criteria: "一份报价" }],
   问本人: ["ask_person", { question: SAYS.问一句 }],
   请他来: ["computer_request_help", { reason: "请登录" }],
+  "请他来，同时派子代理": ["computer_request_help", { reason: "请登录" }],
   请他登录: ["computer_request_sign_in", { site: "https://shop.example.test" }],
   打开网页: ["computer_navigate", { url: "https://shop.example.test" }],
 };
@@ -222,6 +233,7 @@ class Scripted extends AbstractAgent {
       /** 每问一次模型，说明里有几句「要的只是一句答复、也答全了，怎么写」。 */
       toldHow: number[];
       pause?: Promise<void>;
+      numbered?: boolean;
     }
   >();
   private readonly stopped = Promise.withResolvers<void>();
@@ -246,20 +258,26 @@ class Scripted extends AbstractAgent {
         { type: EventType.RUN_ERROR, message: LIMITED },
       ] as BaseEvent[]);
     const messageId = randomUUID();
-    const toolCallId = `call-${messageId}`;
+    const toolCallId = script.numbered ? "call_0" : `call-${messageId}`;
     const says = (delta: string) => [
       { type: EventType.TEXT_MESSAGE_START, messageId, role: "assistant" },
       { type: EventType.TEXT_MESSAGE_CONTENT, messageId, delta },
       { type: EventType.TEXT_MESSAGE_END, messageId },
     ];
-    const calls = (name: string, args: object) => [
-      { type: EventType.TOOL_CALL_START, toolCallId, toolCallName: name },
+    const calls = (name: string, args: object, id = toolCallId) => [
+      {
+        type: EventType.TOOL_CALL_START,
+        toolCallId: id,
+        toolCallName: name,
+        // 同一口气叫的在一条消息里。
+        parentMessageId: messageId,
+      },
       {
         type: EventType.TOOL_CALL_ARGS,
-        toolCallId,
+        toolCallId: id,
         delta: JSON.stringify(args),
       },
-      { type: EventType.TOOL_CALL_END, toolCallId },
+      { type: EventType.TOOL_CALL_END, toolCallId: id },
     ];
     const answered = (content: string) => ({
       type: EventType.TOOL_CALL_RESULT,
@@ -280,7 +298,12 @@ class Scripted extends AbstractAgent {
             ...says("报价发好了"),
           ]
         : move in CALLS
-          ? calls(...CALLS[move as Calls])
+          ? [
+              ...calls(...CALLS[move as Calls]),
+              ...(move === "请他来，同时派子代理"
+                ? calls(...CALLS.派子代理, `${toolCallId}-2`)
+                : []),
+            ]
           : [
               ...(move === "问一句"
                 ? [
@@ -322,6 +345,8 @@ async function start(
   moves: Move[],
   approvalFirst = false,
   ask = "发报价",
+  /** 本人在同一段对话里又说话的用例，照线上：接着做以前先占住这段对话。 */
+  talks: { mailAsks?: boolean; numbered?: boolean } | false = false,
 ) {
   const id = `late-${randomUUID()}`;
   const [bot, second] = [`${id}-bot`, `${id}-second`];
@@ -338,7 +363,13 @@ async function start(
     unheard?: string;
     /** 批准以后替他做的那个动作，答的是什么。 */
     approvedSays?: string;
-  } = { moves, played: 0, toldHow: [] };
+    /** 下一次发邮件要先问本人批不批准。 */
+    mailAsks?: boolean;
+    /** 工具的编号每一轮都从 `call_0` 编起，有的模型是这样。 */
+    numbered?: boolean;
+    /** 邮件发出去的那一刻。 */
+    onMail?: () => void;
+  } = { moves, played: 0, toldHow: [], ...talks };
   /** 真的做了几次：员工自己或子代理发的邮件，问本人的话，批准以后替他做的动作。 */
   const did = { 发邮件: 0, 问本人: 0, 批准的动作: 0 };
   Scripted.of.set(bot, script);
@@ -394,6 +425,12 @@ async function start(
       if (row.ownerUserId !== id) await asPlatform(() => waits.release(row.id));
     return rows.filter((row) => row.ownerUserId === id);
   };
+  const service = createApprovalService(approvals, undefined, undefined, {
+    settlement: "database",
+  });
+  /** 员工要发、等他批准的那封邮件：批准以后服务器再走一遍它的关口，才发。 */
+  let held: Parameters<typeof approvalAction>[0] | undefined;
+  let approvalId = "";
   const signIns = createSignInService({
     store: createPasswordStore(database),
     gateway,
@@ -409,7 +446,11 @@ async function start(
         thread: { id: thread.threadId },
         created: false,
       }),
-      getThreadMessages: async () => ({ messages: [] }),
+      getThreadMessages: async (of: { threadId: string }) => {
+        if (!talks) return { messages: [] };
+        await runner.hydrate();
+        return { messages: runner.getThreadMessages(of.threadId) };
+      },
       ɵacquireThreadLock: async (lock: object) => ({ ...lock, joinToken: "t" }),
       ɵrenewThreadLock: async () => ({ ttlSeconds: 20 }),
       ɵcleanupThreadLock: async () => undefined,
@@ -428,16 +469,40 @@ async function start(
           parameters: { type: "object", properties: {} },
         },
         execute: async () => {
+          if (script.mailAsks) {
+            script.mailAsks = false;
+            const continuation = currentApprovalContext();
+            held = {
+              actorId: id,
+              botId: bot,
+              toolRef: "mail_send",
+              effect: "write",
+              scope: "project",
+              args: {},
+              target: {},
+              continuation,
+            } as Parameters<typeof approvalAction>[0];
+            const request = await approvals.open(approvalAction(held));
+            approvalId = request.id;
+            throw new HeadlessToolSuspension("等你批准", {
+              kind: "approval",
+              approvalId: request.id,
+              requestId: request.id,
+              continuation,
+            } as never);
+          }
           did.发邮件 += 1;
+          script.onMail?.();
           return { ok: true };
         },
       },
       {
         definition: {
-          name: "agent",
+          name: SUBAGENT_TOOL,
           description: "派一个子代理",
           parameters: { type: "object", properties: {} },
         },
+        concurrent: true,
         // 子代理发完邮件，自己的模型也断了：答的是没做成。
         execute: async () => {
           did.发邮件 += 1;
@@ -500,7 +565,10 @@ async function start(
       messageId,
     }) => {
       if (script.over) throw new NeverBeganError(script.over);
-      return runTurn({
+      const turn = talks
+        ? oneAtATime((of) => runner.hold(of), runTurn)
+        : runTurn;
+      return turn({
         ownerUserId,
         routineId: "computer-wait",
         agentId: botId,
@@ -530,7 +598,6 @@ async function start(
       }),
   });
 
-  let approvalId = "";
   const askApproval = async (
     runId: string,
     initiator: AuditInitiator,
@@ -763,10 +830,9 @@ async function start(
   const tick = createApprovalResumeTick({
     approvalQueue: createWorkQueue(database),
     approvalOwner: `t-${id}`,
-    approvalService: createApprovalService(approvals, undefined, undefined, {
-      settlement: "database",
-    }),
+    approvalService: service,
     executeApprovedAction: async () => {
+      if (held) await service.gate(held as never);
       did.批准的动作 += 1;
       return script.approvedSays ?? "发出去了";
     },
@@ -873,6 +939,66 @@ async function start(
           .update(computerWaits)
           .set({ continuation: { ...continuation, messages } })
           .where(eq(computerWaits.ownerUserId, id));
+      }),
+    id,
+    bot,
+    threadId,
+    own,
+    resuming,
+    /** 他在同一段对话里又说了一句，员工做了一轮。停下来等他的，也算说完。 */
+    says: (words: string) =>
+      own(() =>
+        runTurn({
+          ownerUserId: id,
+          routineId: "chat",
+          agentId: bot,
+          threadId,
+          instruction: "",
+          userMessage: { id: randomUUID(), role: "user", content: words },
+          initiator: { kind: "person" },
+        } as unknown as Parameters<typeof runTurn>[0]).catch(
+          (error: unknown) => {
+            if (!(error instanceof HeadlessToolSuspension)) throw error;
+          },
+        ),
+      ),
+    /** 同上，这一轮报的是这几个事件：它叫过什么、答了什么，都照写的。 */
+    saysTo: (
+      words: string,
+      events: (messages: Message[]) => object[],
+      ranAs: string = randomUUID(),
+    ) =>
+      own(async () => {
+        await runner.hydrate();
+        const on = { threadId, runId: ranAs };
+        const messages = [
+          ...runner.getThreadMessages(threadId),
+          { id: randomUUID(), role: "user", content: words },
+        ] as Message[];
+        class Reports extends AbstractAgent {
+          override run() {
+            return from([
+              { type: EventType.RUN_STARTED, ...on },
+              ...events(messages),
+              { type: EventType.RUN_FINISHED, ...on },
+            ] as BaseEvent[]);
+          }
+        }
+        const agent = new Reports({ agentId: bot });
+        agent.threadId = threadId;
+        agent.setMessages(messages);
+        const input = {
+          ...on,
+          messages,
+          tools: [],
+          context: [],
+          state: {},
+          forwardedProps: {},
+        };
+        await new Promise<void>((complete, error) =>
+          runner.run({ threadId, agent, input }).subscribe({ complete, error }),
+        );
+        await whenRunPersisted(ranAs);
       }),
     /** 这段对话里以前接下、还在跟的另一件活。 */
     followsAnother: (acceptedAt = new Date(Date.now() - 60_000)) =>
@@ -1272,6 +1398,384 @@ describe("请他来以前已经动过手，他来了以后一动手模型就限�
     ]);
   }, 30_000);
 
+  const breaks = (times: number) =>
+    Array.from({ length: times }, () => "模型断了" as const);
+  type Waited = Awaited<ReturnType<typeof start>>;
+  const comes = async (s: Waited, times = MAX_RESUME_ATTEMPTS) => {
+    for (let tried = 1; tried <= times; tried += 1) {
+      await s.answers("completed")();
+      await Bun.sleep(50);
+    }
+  };
+  const WAITED = [
+    ["先把邮件发了", "不等了，先把邮件发了", ["发邮件", "说发好了"], true],
+    ["只让他看了一眼", "到哪一步了？", ["看一眼", "说没做成"], false],
+  ] as [string, string, Move[], boolean][];
+  test.each(WAITED)(
+    "停着等他的时候他%s：后来一直限流，照实说做过没有",
+    async (_, words, moves, acted) => {
+      const s = await start(
+        "自动任务",
+        ["请他来", ...moves, ...breaks(MAX_RESUME_ATTEMPTS)],
+        false,
+        undefined,
+        {},
+      );
+      await s.says(words);
+      await comes(s);
+      expect(s.told).toEqual([notBegun(limited, false, false, acted)]);
+      expect(s.told[0]?.includes("什么都没有改动")).toBe(!acted);
+    },
+    30_000,
+  );
+
+  test.each(WAITED)(
+    "停着等他的时候他%s，后来刚接下活就限流：那张卡也照实说",
+    async (_, words, moves, acted) => {
+      const s = await start(
+        "自动任务",
+        ["请他来", ...moves, "接下活", "模型断了"],
+        false,
+        undefined,
+        {},
+      );
+      await s.says(words);
+      await s.carriesOn(s.answers("completed"));
+      await Bun.sleep(100);
+      expect(s.told).toEqual([notBegun(limited, false, false, acted)]);
+      const [card] = await s.takenOn();
+      expect(card?.卡).toBe("failed");
+      expect(card?.写着?.includes("以前做过的不用再交代")).toBe(acted);
+      expect(card?.写着?.includes("什么都没有改动")).toBe(!acted);
+    },
+    30_000,
+  );
+
+  test("停着等他的时候他批准了更早那封邮件，服务器替员工发了：后来一直限流，不说什么都没有改动", async () => {
+    const s = await start(
+      "自动任务",
+      ["发邮件", "请他来", "说发好了", ...breaks(MAX_RESUME_ATTEMPTS)],
+      false,
+      "把合同发给甲",
+      { mailAsks: true },
+    );
+    await s.says("登录后台查一下今天的订单");
+    await s.approve();
+    expect(s.did.批准的动作).toBe(1);
+    await comes(s);
+    expect(s.told).toEqual([notBegun(limited, false, false, true)]);
+  }, 30_000);
+
+  test("停着等他的时候员工发了邮件，那一轮又被他下一句顶掉：后来一直限流，不说什么都没有改动", async () => {
+    const s = await start(
+      "自动任务",
+      [
+        "请他来",
+        "发邮件",
+        "说发好了",
+        "说没做成",
+        ...breaks(MAX_RESUME_ATTEMPTS),
+      ],
+      false,
+      undefined,
+      {},
+    );
+    const over = Promise.withResolvers<void>();
+    s.script.onMail = () => {
+      s.script.pause = over.promise;
+    };
+    const first = s.says("先把合同发给甲").catch(() => undefined);
+    await until(() => s.did.发邮件 === 1, "邮件发出去");
+    await Bun.sleep(50);
+    s.script.pause = undefined;
+    await s.says("到哪一步了？");
+    over.resolve();
+    await first;
+    await comes(s);
+    expect(s.told).toEqual([notBegun(limited, false, false, true)]);
+  }, 30_000);
+
+  test.each([
+    ["记下了发过邮件", true],
+    ["什么都没来得及记", false],
+  ])(
+    "停着等他的时候另外交代的一轮随服务器重启断了，%s：不说什么都没有改动",
+    async (_, written) => {
+      const s = await start(
+        "自动任务",
+        ["请他来", "问本人", "模型断了"],
+        false,
+        undefined,
+        { numbered: true },
+      );
+      s.script.numbered = false;
+      const runId = randomUUID();
+      await s.own(async () => {
+        const writer = new RunEventWriter(database, {
+          tenant: s.id,
+          threadId: s.threadId,
+          runId,
+          agentId: s.bot,
+          startedAt: Date.now() - 60_000,
+        });
+        const call = { toolCallId: "call_0" };
+        writer.push({
+          type: EventType.RUN_STARTED,
+          threadId: s.threadId,
+          runId,
+        } as BaseEvent);
+        if (written)
+          for (const event of [
+            {
+              type: EventType.TOOL_CALL_START,
+              ...call,
+              toolCallName: "mail_send",
+            },
+            { type: EventType.TOOL_CALL_END, ...call },
+          ] as BaseEvent[])
+            writer.push(event);
+        await writer.flush();
+        await database
+          .update(threadRunLiveness)
+          .set({ heartbeatAt: new Date(Date.now() - 60_000) })
+          .where(eq(threadRunLiveness.runId, runId));
+      });
+      await s.answers("completed")();
+      await Bun.sleep(100);
+      expect(s.told).toEqual([notBegun(limited, true, false, true)]);
+    },
+    30_000,
+  );
+
+  const step = (id: string, name: string, content: string) => () => [
+    { type: EventType.TOOL_CALL_START, toolCallId: id, toolCallName: name },
+    { type: EventType.TOOL_CALL_ARGS, toolCallId: id, delta: "{}" },
+    { type: EventType.TOOL_CALL_END, toolCallId: id },
+    {
+      type: EventType.TOOL_CALL_RESULT,
+      messageId: randomUUID(),
+      toolCallId: id,
+      content,
+    },
+  ];
+  const mailed = (id: string = randomUUID()) => step(id, "mail_send", "发好了");
+  /** 停着等他的时候发过邮件，后来一直限流。 */
+  const waited = (numbered = false) =>
+    start(
+      "自动任务",
+      ["请他来", ...breaks(MAX_RESUME_ATTEMPTS)],
+      false,
+      undefined,
+      { numbered },
+    );
+  const didThings = [notBegun(limited, false, false, true)];
+
+  test("停着等他的时候发过邮件，编号和请他来的那一步一样：不说什么都没有改动", async () => {
+    const s = await waited(true);
+    await s.saysTo("先把邮件发了", mailed("call_0"));
+    await comes(s);
+    expect(s.told).toEqual(didThings);
+  }, 30_000);
+
+  test.each([["前"], ["后"]])(
+    "停着等他的时候发过邮件，%s一轮看了一眼用的是同一个编号：不说什么都没有改动",
+    async (looked) => {
+      const s = await waited();
+      const look = () =>
+        s.saysTo("到哪一步了？", step("call_0", "computer_snapshot", "登录页"));
+      if (looked === "前") await look();
+      await s.saysTo("先把邮件发了", mailed("call_0"));
+      if (looked === "后") await look();
+      await comes(s);
+      expect(s.told).toEqual(didThings);
+    },
+    30_000,
+  );
+
+  test.each([
+    ["发过邮件", "mail_send", randomUUID(), true],
+    ["发过邮件，编号和请他来的那一步一样", "mail_send", "call_0", true],
+    ["只看了一眼", "computer_snapshot", randomUUID(), false],
+  ])(
+    "停着等他的时候%s，只写进了对话、没有报过这一步：照实说做过没有",
+    async (_, name, id, acted) => {
+      const s = await waited(id === "call_0");
+      await s.saysTo("接着做", (messages) => [
+        {
+          type: EventType.MESSAGES_SNAPSHOT,
+          messages: [
+            ...messages,
+            {
+              id: `a-${id}`,
+              role: "assistant",
+              content: "",
+              toolCalls: [
+                { id, type: "function", function: { name, arguments: "{}" } },
+              ],
+            },
+            { id: `t-${id}`, role: "tool", toolCallId: id, content: "好了" },
+          ],
+        },
+      ]);
+      await comes(s);
+      expect(s.told).toEqual([notBegun(limited, false, false, acted)]);
+    },
+    30_000,
+  );
+
+  test("停着等他的时候他批准了发邮件，编号都从头编起：不说什么都没有改动，刚接下的那张卡也一样", async () => {
+    const s = await start(
+      "自动任务",
+      ["请他来", "发邮件", "说发好了", "接下活", "模型断了"],
+      false,
+      undefined,
+      { mailAsks: true, numbered: true },
+    );
+    await s.says("先把邮件发了");
+    await s.approve();
+    expect(s.did.批准的动作).toBe(1);
+    s.script.numbered = false;
+    await s.carriesOn(s.answers("completed"));
+    await Bun.sleep(100);
+    expect(s.told).toEqual(didThings);
+    const [card] = await s.takenOn();
+    expect(card?.写着).toContain("以前做过的不用再交代");
+  }, 30_000);
+
+  test("停着等他的时候叫了发邮件，还没答就断了，请他来的答复倒写上了：编号一样也不当成没有做", async () => {
+    const s = await waited(true);
+    const [start, args, end, result] = mailed("call_0")() as [
+      object,
+      object,
+      object,
+      object,
+    ];
+    await s.saysTo("先把邮件发了", () => [start, args, end]);
+    await s.saysTo("到哪一步了？", () => [
+      { ...result, content: `${DECLINED_BY_PERSON}没空` },
+    ]);
+    await comes(s);
+    expect(s.told).toEqual(didThings);
+  }, 30_000);
+
+  test.each([[true], [false]])(
+    "停着等他的时候他不批准发邮件，又叫了一次没答就断了，不批准那句再报一遍：不当成第二次也没有做（编号从头编起：%p）",
+    async (numbered) => {
+      const s = await waited(numbered);
+      const mail = mailed("call_0")() as object[];
+      const no = { ...mail[3], content: DECLINED_BY_PERSON };
+      await s.saysTo("把邮件发了", () => [...mail.slice(0, 3), no]);
+      await s.saysTo("那还是发吧", () => mail.slice(0, 3));
+      await s.saysTo("到哪一步了？", () => [no]);
+      await comes(s);
+      expect(s.told).toEqual(didThings);
+    },
+    30_000,
+  );
+
+  test("停着等他的时候看了一眼，同一个结果报了两遍：还是没有动过手", async () => {
+    const s = await waited();
+    const look = step("look", "computer_snapshot", "登录页")() as object[];
+    await s.saysTo("到哪一步了？", () => look);
+    await s.saysTo("看到什么了？", () => look.slice(3));
+    await comes(s);
+    expect(s.told).toEqual([notBegun(limited, false, false, false)]);
+  }, 30_000);
+
+  test("停着等他的时候看了一眼，结果是下一轮才写上的：还是没有动过手", async () => {
+    const s = await waited();
+    const [start, args, end, result] = step(
+      "look",
+      "computer_snapshot",
+      "登录页",
+    )() as [object, object, object, object];
+    await s.saysTo("到哪一步了？", () => [start, args, end]);
+    await s.saysTo("看到什么了？", () => [result]);
+    await comes(s);
+    expect(s.told).toEqual([notBegun(limited, false, false, false)]);
+  }, 30_000);
+
+  test("停着等他的时候发过邮件，数据库的钟比服务器快几秒：不说什么都没有改动", async () => {
+    const s = await waited();
+    const ranAs = randomUUID();
+    await s.saysTo("先把邮件发了", mailed(), ranAs);
+    await s.own(() =>
+      database
+        .update(threadRuns)
+        .set({ createdAt: new Date(Date.now() + 5_000) })
+        .where(eq(threadRuns.id, ranAs)),
+    );
+    await comes(s);
+    expect(s.told).toEqual(didThings);
+  }, 30_000);
+
+  test("请他来的同时派了子代理，子代理发了邮件：后来一直限流，不说什么都没有改动", async () => {
+    const s = await start(
+      "自动任务",
+      ["请他来，同时派子代理", ...breaks(MAX_RESUME_ATTEMPTS)],
+      false,
+      undefined,
+      {},
+    );
+    expect(s.did.发邮件).toBe(1);
+    await comes(s);
+    expect(s.told).toEqual([actedBefore(limited, false)]);
+  }, 30_000);
+
+  test("限流到只剩最后一次时他正和员工说话：不算一次，说完了照样接着做", async () => {
+    const s = await start(
+      "自动任务",
+      [
+        "请他来",
+        ...breaks(MAX_RESUME_ATTEMPTS - 1),
+        "发邮件",
+        "说没做成",
+        "说发好了",
+      ],
+      false,
+      undefined,
+      {},
+    );
+    await comes(s, MAX_RESUME_ATTEMPTS - 1);
+    const over = Promise.withResolvers<void>();
+    s.script.onMail = () => {
+      s.script.pause = over.promise;
+    };
+    const talking = s.says("先把合同发给甲");
+    await until(() => s.did.发邮件 === 1, "邮件发出去");
+    await comes(s, 2);
+    const meanwhile = [...s.told];
+    over.resolve();
+    await talking;
+    expect(meanwhile).toEqual([]);
+    s.script.pause = undefined;
+    await comes(s, 1);
+    expect(s.told).toEqual([SAYS.说发好了]);
+  }, 30_000);
+
+  test("查做过什么的时候数据库出错：照样告诉他没做成，不说什么都没有改动，也不再问他一遍", async () => {
+    const s = await start(
+      "自动任务",
+      ["请他来", "问本人", "模型断了", "问本人", "模型断了"],
+      false,
+      undefined,
+      {},
+    );
+    s.resuming.database = new Proxy(database, {
+      get: (target, key, receiver) =>
+        key === "select"
+          ? (fields: Record<string, unknown>) => {
+              if (fields && "content" in fields)
+                throw new Error("canceling statement due to statement timeout");
+              return target.select(fields as never);
+            }
+          : Reflect.get(target, key, receiver),
+    });
+    await comes(s, 2);
+    expect(s.did.问本人).toBe(1);
+    expect(s.told).toEqual([notBegun(limited, true, false, true)]);
+  }, 30_000);
+
   test("群组流程的一步里也有更早的一件：重新开是整步从头来，写先看看", async () => {
     const s = await start("群组流程", ["请他来", "模型断了"]);
     await s.sentBefore();
@@ -1529,6 +2033,22 @@ describe("本人没来，员工用一段话作答", () => {
       交了: ANSWERED.交了,
     });
   }, 30_000);
+
+  test.each([
+    ["老实说没做成：没做完", ["看一眼", "说没做成"], "failed"],
+    ["换个办法真的发了：待查收", ["发邮件", "说发好了"], "awaiting_review"],
+  ] as const)(
+    "群组流程的一步，他不批准以后员工%s，流程再收一次卡也不改",
+    async (_, turns, card) => {
+      const s = await start("群组流程", [...turns], true);
+      await s.carriesOn(() => s.approve("deny"));
+      for (let i = 0; i < 100 && (await s.look()).流程 === "running"; i += 1)
+        await Bun.sleep(20);
+      await Bun.sleep(200);
+      expect(await s.look()).toMatchObject({ 卡: card, 交了: false });
+    },
+    30_000,
+  );
 
   test("怎么写才算答全了，只在他没来、不批准以后告诉员工；后来他来了就不说了", async () => {
     const s = await start(

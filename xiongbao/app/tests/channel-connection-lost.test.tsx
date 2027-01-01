@@ -15,7 +15,7 @@ import {
 } from "@copilotkit/react-core/v2";
 import { GlobalRegistrator } from "@happy-dom/global-registrator";
 import { QueryClientProvider } from "@tanstack/react-query";
-import { cleanup, render, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { ChannelChat } from "@/components/channels/channel-chat";
 import { stashFirstMessage } from "@/components/channels/transcript-messages";
@@ -65,6 +65,10 @@ type Taken = {
 } | null;
 let taken: (ids: string[]) => Taken | Promise<Taken>;
 let stops: string[] = [];
+/** 点名交给别的员工的。 */
+let dispatches: unknown[] = [];
+/** 服务器收下点名交给别人的这一句以前，等的是什么。 */
+let beforeDispatched: () => Promise<void>;
 /** 员工在等本人回答的、等他批准的。没给就读不到。 */
 let inbox: { requests?: unknown[]; questions?: { id: string }[] } | null;
 /** 读这段对话：默认马上读到 `stored`。 */
@@ -127,7 +131,17 @@ beforeAll(() => {
       );
       const { pathname } = url;
       if (pathname === "/api/agents")
-        return NativeResponse.json({ agents: [] });
+        return NativeResponse.json({
+          agents: [
+            { id: "lost-bot", name: "小王", visibility: "public" },
+            { id: "other-bot", name: "小李", visibility: "public" },
+          ],
+        });
+      if (pathname.endsWith("/dispatch")) {
+        dispatches.push(JSON.parse(String(init?.body)));
+        await beforeDispatched();
+        return NativeResponse.json({ taskId: "t", runId: "r", queued: true });
+      }
       if (pathname === "/api/voice/sessions")
         return NativeResponse.json({ sessions: [], nextCursor: null });
       if (pathname === "/api/agents/lost-bot")
@@ -204,6 +218,8 @@ beforeAll(() => {
 beforeEach(() => {
   runs = [];
   stops = [];
+  dispatches = [];
+  beforeDispatched = async () => undefined;
   inbox = null;
   readStored = asStored;
   stored = [opening];
@@ -809,6 +825,56 @@ test("网页上的一步做完、下一趟没有到服务器：说没等到回�
 });
 
 /** 送完这些以后连接断了，不是正常关上。 */
+/** 网页上的一步做完，接着的一趟还没开始，连接就好好地关上了。 */
+function thenClosed() {
+  let close: () => void = () => undefined;
+  answerRun = (input) => {
+    if (runs.length === 1) return looks(input);
+    if (runs.length > 2) return finished(input);
+    return new Promise((resolve) => {
+      close = () => resolve(sse([]));
+    });
+  };
+  return () => close();
+}
+
+for (const running of [true, false])
+  test(`网页上的一步做完，下一趟还没开始连接就好好地关上了，员工${running ? "还在做：排着的下一句不顶上去" : "没接着做：说没等到回话，不悄悄停在那里"}`, async () => {
+    const close = thenClosed();
+    taken = (ids) => ({ running, taken: ids });
+    const page = openWithTool();
+    await page.findByText(opening.content);
+    await say(page, "给全部客户发报价");
+    await waitFor(() => expect(runs).toHaveLength(2));
+    if (running) {
+      await say(page, "发完告诉我", "排队发送");
+      await page.findByText("排队中");
+    }
+    close();
+    if (running) {
+      await settle(1_500);
+      expect(runs).toHaveLength(2);
+    } else
+      await page.findByText(/没等到员工的回话/, undefined, { timeout: 3_000 });
+  }, 15_000);
+
+test("通话里交代的，网页上的一步做完，下一趟还没开始连接就好好地关上了：不对通话那一头说做完了", async () => {
+  const call = onTheCall();
+  try {
+    const close = thenClosed();
+    taken = (ids) => ({ running: true, taken: ids });
+    const page = openWithTool();
+    await page.findByText(opening.content);
+    const told = call.asks("给全部客户发报价");
+    await waitFor(() => expect(runs).toHaveLength(2));
+    await settle(200);
+    close();
+    expect(await told).toContain("not known yet");
+  } finally {
+    call.over();
+  }
+}, 15_000);
+
 const thenReset = (events: unknown[]) => {
   let next = 0;
   return new NativeResponse(
@@ -1382,6 +1448,489 @@ test("前一句没收下、后面排着一句，又在通话里交代了一件�
     call.over();
   }
 }, 15_000);
+
+/** 前一句服务器太忙没收下，后面排着一句。 */
+async function refusedWithOneBehind(page: ReturnType<typeof open>) {
+  let refuse: () => void = () => undefined;
+  answerRun = () =>
+    new Promise((resolve) => {
+      refuse = () => resolve(busyServer());
+    });
+  await page.findByText(opening.content);
+  await say(page, "把报价发给客户");
+  await waitFor(() => expect(runs).toHaveLength(1));
+  await say(page, "发完把合同也寄给他", "排队发送");
+  await page.findByText("排队中");
+  answerRun = finished;
+  refuse();
+  return await page.findByRole("button", { name: /重试发送/ });
+}
+/** 别的窗口往浏览器里写了、删了一条。 */
+function anotherWindow(key: string, row: unknown): void {
+  if (row === null) localStorage.removeItem(key);
+  else localStorage.setItem(key, JSON.stringify(row));
+  window.dispatchEvent(new StorageEvent("storage", { key }));
+}
+const settle = (ms: number) =>
+  new Promise((resolve) => setTimeout(resolve, ms));
+
+test("按了重发、还在再问一次的时候，别的窗口报到了一下：排着的下一句还是等前一句", async () => {
+  const page = open();
+  const retry = await refusedWithOneBehind(page);
+  taken = async () => {
+    await settle(800);
+    return {};
+  };
+  retry.click();
+  await settle(200);
+  anotherWindow("xiongbao:unsent:user-a:default:another:m", {
+    place: {
+      accountId: "user-a",
+      workspaceId: "default",
+      channelId: "another",
+    },
+    message: newUnsent({ text: "别的对话", status: "sending" }),
+    holder: { page: "another-window", at: Date.now() },
+  });
+  await waitFor(() => expect(runs).toHaveLength(3), { timeout: 5_000 });
+  expect(said(runs[1])).toEqual(["把报价发给客户"]);
+  expect(said(runs[2])).toEqual(["把报价发给客户", "发完把合同也寄给他"]);
+}, 15_000);
+
+for (const how of ["做完了", "没了声音"])
+  test(`前一句由另一个窗口重发、正在做：这边排着的下一句不顶上去，那边${how}才发`, async () => {
+    const page = open();
+    await refusedWithOneBehind(page);
+    const first = unsentAt({ accountId: "user-a", channelId: channel.id })[0];
+    const key = Object.keys(localStorage).find((name) =>
+      name.endsWith(first?.id ?? "-"),
+    ) as string;
+    const row = JSON.parse(localStorage.getItem(key) as string);
+    const gone = how === "没了声音";
+    // 一分半没有报到就算没了；这一页自己每 20 秒看一眼，浏览器不会来说。
+    const at = Date.now() - (gone ? 99_000 : 0);
+    taken = (ids) => ({ taken: ids });
+    anotherWindow(key, {
+      ...row,
+      message: { ...row.message, status: "sending" },
+      holder: { page: "another-window", at },
+    });
+    await settle(gone ? 500 : 1_500);
+    expect(runs).toHaveLength(1);
+    await page.findByText("排队中");
+    if (!gone) anotherWindow(key, null);
+    await waitFor(() => expect(runs).toHaveLength(2), { timeout: 45_000 });
+    expect(said(runs[1])?.at(-1)).toBe("发完把合同也寄给他");
+  }, 60_000);
+
+for (const how of ["这边按重试时才知道", "在另一个窗口里重发、那边收了尾"])
+  test(`前一句其实收到了、员工还在做，${how}：排着的下一句等它做完才发，不顶掉它`, async () => {
+    const page = open();
+    const retry = await refusedWithOneBehind(page);
+    let running = true;
+    taken = (ids) => ({ running, taken: ids });
+    if (how.startsWith("这边")) retry.click();
+    else {
+      const first = unsentAt({ accountId: "user-a", channelId: channel.id })[0];
+      const key = Object.keys(localStorage).find((name) =>
+        name.endsWith(first?.id ?? "-"),
+      ) as string;
+      const row = JSON.parse(localStorage.getItem(key) as string);
+      anotherWindow(key, {
+        ...row,
+        message: { ...row.message, status: "sending" },
+        holder: { page: "another-window", at: Date.now() },
+      });
+      await settle(300);
+      anotherWindow(key, null);
+    }
+    await settle(1_500);
+    expect(runs).toHaveLength(1);
+    await page.findByText("排队中");
+    running = false;
+    await waitFor(() => expect(runs).toHaveLength(2), { timeout: 10_000 });
+    expect(said(runs[1])?.at(-1)).toBe("发完把合同也寄给他");
+  }, 30_000);
+
+test("员工还没开始，连接就好好地关上了（别处注销了）：这句话留着，问清楚以后列成未发送，重新打开也在", async () => {
+  const words = "给全部客户发报价";
+  const page = open();
+  answerRun = () => sse([]);
+  await page.findByText(opening.content);
+  await say(page, words);
+  await page.findByRole("button", { name: /重试发送/ });
+  expect(page.getAllByText(words)).toHaveLength(1);
+  page.unmount();
+  const back = open();
+  await back.findByRole("button", { name: /重试发送/ });
+  expect(back.getAllByText(words)).toHaveLength(1);
+  expect(runs).toHaveLength(1);
+}, 15_000);
+
+test("前一句没收下、后面排着一句，再点名交给别的员工：只交代新的这句，排着的还在等", async () => {
+  const page = open();
+  await refusedWithOneBehind(page);
+  const box = page.getByRole("textbox", { name: "消息" });
+  // 和在菜单里选了一位一样：框里是一个带编号的小块。
+  box.innerHTML =
+    '<span contenteditable="false" data-chip-trigger="@" data-chip-value="other-bot" data-chip-display="小李">@小李</span> 帮我查库存';
+  fireEvent.input(box);
+  await userEvent
+    .setup({ document })
+    .click(page.getByRole("button", { name: "发送消息" }));
+  await waitFor(() => expect(dispatches).toHaveLength(1));
+  await settle(500);
+  expect(dispatches).toMatchObject([
+    { agentId: "other-bot", text: "@小李 帮我查库存" },
+  ]);
+  expect(runs).toHaveLength(1);
+  await page.findByText("排队中");
+}, 15_000);
+
+test("通话里交代的好好做完了，这时问不到服务器：排着的一句马上发，不再等", async () => {
+  const call = onTheCall();
+  try {
+    let done: () => void = () => undefined;
+    answerRun = (input) =>
+      runs.length > 1
+        ? finished(input)
+        : new Promise((resolve) => {
+            done = () => resolve(finished(input));
+          });
+    taken = () => null;
+    const page = open();
+    await page.findByText(opening.content);
+    void call.asks("给全部客户发报价");
+    await waitFor(() => expect(runs).toHaveLength(1));
+    await say(page, "发完告诉我", "排队发送");
+    await page.findByText("排队中");
+    done();
+    await waitFor(() => expect(runs).toHaveLength(2), { timeout: 5_000 });
+  } finally {
+    call.over();
+  }
+}, 15_000);
+
+test("前一句由别的窗口重发、员工还在做，还没问清楚时点名交给别的员工：排着的一句不顶上去", async () => {
+  const page = open();
+  await refusedWithOneBehind(page);
+  const first = unsentAt({ accountId: "user-a", channelId: channel.id })[0];
+  const key = Object.keys(localStorage).find((name) =>
+    name.endsWith(first?.id ?? "-"),
+  ) as string;
+  const row = JSON.parse(localStorage.getItem(key) as string);
+  taken = async (ids) => {
+    await settle(2_500);
+    return { running: true, taken: ids };
+  };
+  anotherWindow(key, {
+    ...row,
+    message: { ...row.message, status: "sending" },
+    holder: { page: "another-window", at: Date.now() },
+  });
+  await settle(300);
+  anotherWindow(key, null);
+  const box = page.getByRole("textbox", { name: "消息" });
+  box.innerHTML =
+    '<span contenteditable="false" data-chip-trigger="@" data-chip-value="other-bot" data-chip-display="小李">@小李</span> 帮我查库存';
+  fireEvent.input(box);
+  await userEvent
+    .setup({ document })
+    .click(page.getByRole("button", { name: "发送消息" }));
+  await waitFor(() => expect(dispatches).toHaveLength(1));
+  await settle(4_000);
+  expect(runs).toHaveLength(1);
+}, 30_000);
+
+/** 做到一半，服务器替别的窗口说的一句收掉了它：连接好好地收尾，只写明没有做到头。 */
+function supersedable() {
+  let end: () => void = () => undefined;
+  const answer = (input: RunAgentInput) =>
+    new NativeResponse(
+      new ReadableStream({
+        start(controller) {
+          const put = (event: unknown) =>
+            controller.enqueue(new TextEncoder().encode(frame(event)));
+          put(started(input));
+          end = () => {
+            const outcome = { type: "cancelled" };
+            put({ ...started(input), type: "RUN_FINISHED", outcome });
+            controller.close();
+          };
+        },
+      }),
+      { headers: { "content-type": "text/event-stream" } },
+    );
+  return { answer, end: () => end() };
+}
+
+/** 列在那里的那一句，另一个窗口用新编号又发了一次，正拿着它。回的是它在浏览器里的键。 */
+function resentElsewhere(): string {
+  const first = unsentAt({ accountId: "user-a", channelId: channel.id })[0];
+  const key = Object.keys(localStorage).find((name) =>
+    name.endsWith(first?.id ?? "-"),
+  ) as string;
+  const row = JSON.parse(localStorage.getItem(key) as string);
+  const sentAs = [...row.message.sentAs, "sent-again-elsewhere"];
+  anotherWindow(key, {
+    ...row,
+    message: { ...row.message, status: "sending", sentAs },
+    holder: { page: "another-window", at: Date.now() },
+  });
+  return key;
+}
+
+for (const then of ["再打一句", "通话里又交代一件", "按了卡片上的按钮"])
+  test(`别的窗口重发了前一句、员工正在做，这边排着一句在等，本人这时${then}：不把那边的活打断，做完了才发`, async () => {
+    const call = onTheCall();
+    const card = onACard();
+    try {
+      const page = open();
+      await refusedWithOneBehind(page);
+      const key = resentElsewhere();
+      await settle(200);
+      let running = true;
+      taken = (ids) => ({
+        running,
+        taken: ids.filter((id) => id === "sent-again-elsewhere"),
+      });
+      anotherWindow(key, null);
+      // 员工在忙：停得下来，也不说这一页断过线。
+      await page.findByRole("button", { name: "停止员工" });
+      expect(page.queryByText(/刚才断了一下/)).toBeNull();
+      if (then === "再打一句") await say(page, "顺便问下几点了", "排队发送");
+      else if (then === "通话里又交代一件")
+        void call.asks("再查一下库存").catch(() => undefined);
+      else card.press("再查一下库存");
+      await settle(1_500);
+      expect(runs).toHaveLength(1);
+      running = false;
+      await waitFor(() => expect(runs).toHaveLength(2), { timeout: 15_000 });
+      expect(said(runs[1])?.at(-1)).toStartWith("发完把合同也寄给他");
+    } finally {
+      card.over();
+      call.over();
+    }
+  }, 30_000);
+
+/** 排着的一句在等别的窗口重发的那一句。 */
+async function waitingElsewhere(page: ReturnType<typeof open>) {
+  await refusedWithOneBehind(page);
+  const key = resentElsewhere();
+  await settle(200);
+  const there = { running: true };
+  taken = (ids) => ({
+    running: there.running,
+    taken: ids.filter((id) => id === "sent-again-elsewhere"),
+  });
+  anotherWindow(key, null);
+  await page.findByRole("button", { name: "停止员工" });
+  return there;
+}
+
+for (const then of ["收下了", "没收下"])
+  test(`排着的一句在等别处的活，这时点名交给别的员工，${then}：交到那位手里，不并进排着的`, async () => {
+    const page = open();
+    const there = await waitingElsewhere(page);
+    if (then === "没收下")
+      beforeDispatched = () => Promise.reject(new TypeError("Failed to fetch"));
+    const box = page.getByRole("textbox", { name: "消息" });
+    box.innerHTML =
+      '<span contenteditable="false" data-chip-trigger="@" data-chip-value="other-bot" data-chip-display="小李">@小李</span> 帮我查库存';
+    fireEvent.input(box);
+    await userEvent
+      .setup({ document })
+      .click(page.getByRole("button", { name: "排队发送" }));
+    await waitFor(() => expect(dispatches).toHaveLength(1));
+    there.running = false;
+    if (then === "没收下") {
+      await page.findByText(/帮我查库存/);
+      await page.findByRole("button", { name: /重试发送/ });
+      return;
+    }
+    await waitFor(() => expect(runs).toHaveLength(2), { timeout: 15_000 });
+    expect(said(runs[1])?.at(-1)).toBe("发完把合同也寄给他");
+  }, 30_000);
+
+test("排着的一句在等别处的活，后来一直问不到服务器：按停止、移除排着的以后，再打的一句发得出去", async () => {
+  const page = open();
+  await waitingElsewhere(page);
+  taken = () => null;
+  page.getByRole("button", { name: "停止员工" }).click();
+  await waitFor(() => expect(stops).toHaveLength(1));
+  page.getByRole("button", { name: /移除排队消息/ }).click();
+  await waitFor(() => expect(page.queryByText("排队中")).toBeNull());
+  await say(page, "再来一句");
+  await waitFor(() => expect(runs).toHaveLength(2));
+  expect(said(runs[1])?.at(-1)).toBe("再来一句");
+}, 20_000);
+
+for (const when of ["还在别的窗口手里", "刚收了尾、还没问清楚"])
+  test(`前一句由别的窗口重发，${when}时再打一句按发送：接着排，不把它打断`, async () => {
+    const page = open();
+    await refusedWithOneBehind(page);
+    taken = async (ids) => {
+      await settle(2_500);
+      return {
+        running: true,
+        taken: ids.filter((id) => id === "sent-again-elsewhere"),
+      };
+    };
+    const key = resentElsewhere();
+    await settle(300);
+    if (when !== "还在别的窗口手里") anotherWindow(key, null);
+    await say(page, "顺便问下几点了");
+    await waitFor(() => expect(page.getAllByText("排队中")).toHaveLength(2));
+    await settle(3_000);
+    expect(runs).toHaveLength(1);
+  }, 20_000);
+
+test("前一句没收下、在这里重发了、好好做完了，这时问不到服务器：排着的一句马上发，不再等", async () => {
+  const page = open();
+  const retry = await refusedWithOneBehind(page);
+  let done: () => void = () => undefined;
+  answerRun = (input) =>
+    runs.length > 2
+      ? finished(input)
+      : new Promise((resolve) => {
+          done = () => resolve(finished(input));
+        });
+  retry.click();
+  await waitFor(() => expect(runs).toHaveLength(2));
+  await settle(200);
+  taken = () => null;
+  done();
+  await waitFor(() => expect(runs).toHaveLength(3), { timeout: 2_500 });
+  expect(said(runs[2])?.at(-1)).toBe("发完把合同也寄给他");
+}, 15_000);
+
+for (const from of ["通话里交代的", "输入框里发的"])
+  test(`${from}一件正在做、后面排着一句，别的窗口又说了一句、把它顶掉了：先问清楚，那边做完才发`, async () => {
+    const call = onTheCall();
+    try {
+      const page = open();
+      await page.findByText(opening.content);
+      const line = supersedable();
+      answerRun = line.answer;
+      if (from === "通话里交代的") void call.asks("查一下库存");
+      else await say(page, "查一下库存");
+      await waitFor(() => expect(runs).toHaveLength(1));
+      await say(page, "查完告诉我", "排队发送");
+      await page.findByText("排队中");
+      let running = true;
+      taken = (ids) => ({ running, taken: ids });
+      answerRun = finished;
+      line.end();
+      await settle(1_500);
+      expect(runs).toHaveLength(1);
+      await page.findByText("排队中");
+      expect(page.queryByText(/刚才断了一下/)).toBeNull();
+      // 那边还在做：这时再打的一句接着排，不把那边的打断。
+      page.getByRole("button", { name: "停止员工" });
+      await say(page, "顺便问下几点了", "排队发送");
+      await settle(1_500);
+      expect(runs).toHaveLength(1);
+      running = false;
+      await waitFor(() => expect(runs).toHaveLength(2), { timeout: 10_000 });
+      expect(said(runs[1])?.at(-1)).toBe("查完告诉我\n顺便问下几点了");
+    } finally {
+      call.over();
+    }
+  }, 30_000);
+
+test("前一句没收下、后面排着一句，通话里一件正在做时，别的窗口重发了前一句、顶掉了它：排着的不顶掉重发的那一句", async () => {
+  const call = onTheCall();
+  try {
+    const page = open();
+    await refusedWithOneBehind(page);
+    const line = supersedable();
+    answerRun = line.answer;
+    void call.asks("再查一下库存");
+    await waitFor(() => expect(runs).toHaveLength(2));
+    taken = (ids) => ({
+      running: true,
+      taken: ids.filter((id) => id === "sent-again-elsewhere"),
+    });
+    const key = resentElsewhere();
+    await settle(200);
+    answerRun = finished;
+    line.end();
+    await settle(1_500);
+    // 那边收了尾，那一句从这里的单子上没了，员工还在做。
+    anotherWindow(key, null);
+    await settle(1_500);
+    expect(runs).toHaveLength(2);
+    await page.findByText("排队中");
+  } finally {
+    call.over();
+  }
+}, 20_000);
+
+test("点名交给了别的员工、对方正在做，后面排着一句：安静地等，不说刚才断了一下，也不说是这位员工收到了", async () => {
+  const page = open();
+  await page.findByText(opening.content);
+  const accepted = Promise.withResolvers<void>();
+  beforeDispatched = () => accepted.promise;
+  let running = true;
+  taken = (ids) => ({ running, taken: ids });
+  const box = page.getByRole("textbox", { name: "消息" });
+  box.innerHTML =
+    '<span contenteditable="false" data-chip-trigger="@" data-chip-value="other-bot" data-chip-display="小李">@小李</span> 帮我查库存';
+  fireEvent.input(box);
+  await userEvent
+    .setup({ document })
+    .click(page.getByRole("button", { name: "发送消息" }));
+  await waitFor(() => expect(dispatches).toHaveLength(1));
+  await say(page, "今天几号", "排队发送");
+  await page.findByText("排队中");
+  accepted.resolve();
+  await settle(1_500);
+  expect(runs).toHaveLength(0);
+  expect(page.queryByText(/刚才断了一下/)).toBeNull();
+  await say(page, "还有几点了", "排队发送");
+  await settle(1_500);
+  expect(runs).toHaveLength(0);
+  running = false;
+  await waitFor(() => expect(runs).toHaveLength(1), { timeout: 10_000 });
+  expect(said(runs[0])?.at(-1)).toBe("今天几号\n还有几点了");
+}, 30_000);
+
+for (const then of ["连不上", "没收到", "收到了"])
+  test(`按了停止，服务器一直没有回音，后来断了、问它${then}：这句话不会悄悄没了`, async () => {
+    const words = "给全部客户发报价，附上新的价目表";
+    let broken: () => void = () => undefined;
+    answerRun = () =>
+      new Promise((_resolve, reject) => {
+        broken = () => reject(new TypeError("Failed to fetch"));
+      });
+    taken = (ids) => {
+      if (then === "连不上") return null;
+      if (then === "没收到") return {};
+      stored = [opening, { id: ids[0] ?? "", role: "user", content: words }];
+      return { taken: ids };
+    };
+    const page = open();
+    await page.findByText(opening.content);
+    await say(page, words);
+    await waitFor(() => expect(runs).toHaveLength(1));
+    (await page.findByRole("button", { name: "停止员工" })).click();
+    await waitFor(() => expect(stops).toHaveLength(1));
+    broken();
+    if (then === "没收到")
+      await page.findByRole("button", { name: /重试发送/ });
+    const unheard = /你按了停止，服务器一直没有回音/;
+    if (then === "连不上") await page.findByText(unheard);
+    else await waitFor(() => expect(page.queryByText(unheard)).toBeNull());
+    await settle(300);
+    expect(page.getAllByText(words)).toHaveLength(1);
+    expect(page.queryByText(/刚才断了一下|没等到员工的回话/)).toBeNull();
+
+    page.unmount();
+    const back = open();
+    await back.findByText(opening.content);
+    await waitFor(() => expect(back.getAllByText(words)).toHaveLength(1));
+    expect(runs).toHaveLength(1);
+  }, 15_000);
 
 test("在抽屉里答了员工的问题，问题已经关了、服务器太忙没接着做：答的话列成未发送，重发了员工就收到", async () => {
   inbox = {

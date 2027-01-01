@@ -103,12 +103,13 @@ export const serverTurnAnswered: TurnAnswered = async ({
 
 /** 接着做的是什么：本人答成了没有，挂着的是谁的卡。 */
 const howCarriedOn = ({
-  snapshot: { initiator, toolName },
+  snapshot: { runId, toolCallId, toolName, initiator },
   result,
 }: NonNullable<Parameters<TurnScope>[0]["continuation"]>): CarriedOn => ({
   // 拒绝、没批成的，答复里带着原因；请他到电脑前、登录网站，他取消了或者没来的，答的是没做成。
   undone: result.error !== undefined || answerFailed(result.content),
   atComputer: asksPersonOver(toolName),
+  stopped: { runId, toolCallId, toolName },
   crewRunId: crewRunOf(initiator),
   firing: firingOfInitiator(initiator) !== null,
 });

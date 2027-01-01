@@ -283,6 +283,8 @@ function report(): void {
       else holding.delete(key);
     }
     report();
+    // 拿着某一条的窗口没了声音，浏览器不会来说：顺便看一眼，排在它后面的才有人去问。
+    changed();
   }, REPORT_MS);
 }
 
@@ -479,6 +481,8 @@ export type Settled = {
   running: boolean;
   /** 服务器上这段对话什么都没在跑。在跑的是别的一轮时，两样都是 false。 */
   idle: boolean;
+  /** 只是排着的那一句在等：别处的一轮还在跑，不是这一页断了线。 */
+  elsewhere?: true;
 };
 
 const NOTHING: Settled = {
@@ -536,6 +540,31 @@ export async function askAfter(
   settled.running =
     answer.running && settled.taken.length + settled.waiting.length > 0;
   return settled;
+}
+
+/** 隔一会儿问一次这几条，直到服务器上这段对话什么都没在跑。连不上就接着等。 */
+export function untilOver(
+  channelId: string,
+  asked: ReadonlyMap<string, number>,
+  tell: (settled: Settled) => void,
+): () => void {
+  let stopped = false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const look = async () => {
+    const answer = await askAfter(channelId, asked).catch((error) =>
+      error instanceof RequestError && error.status === 404
+        ? CONVERSATION_GONE
+        : undefined,
+    );
+    if (stopped) return;
+    if (!answer?.idle) timer = setTimeout(() => void look(), 5_000);
+    if (answer) tell(answer);
+  };
+  void look();
+  return () => {
+    stopped = true;
+    clearTimeout(timer);
+  };
 }
 
 /**
@@ -719,22 +748,68 @@ function sentFrom(channelId: string): Map<string, string> {
   return sent;
 }
 
+/** 每段对话里，这一页知道做完了的那几轮，各是哪个编号的一句叫起来的。 */
+const wentThrough = new Map<string, Set<string>>();
+const NONE: ReadonlySet<string> = new Set();
+export const turnsThrough = (channelId: string): ReadonlySet<string> =>
+  wentThrough.get(channelId) ?? NONE;
+
 /** 这个编号的一句，员工接下做完了：本人已经往下走了，以前没送到的那些不再拦着后面的。没收下的不算，照样拦着。 */
 export function turnWentThrough(channelId: string, sentAs: string): void {
+  wentThrough.set(channelId, new Set([...turnsThrough(channelId), sentAs]));
   const sent = sentFromHere.get(channelId);
   for (const [id, as] of sent ?? []) if (as !== sentAs) sent?.delete(id);
+  takenOver.delete(channelId);
 }
 
 /**
- * 排着的这一句还不能自己走：比它先打的一句没送到，或者说不准。等那一句送到了、删掉了，或者又做完了别的一轮。
+ * 每段对话里，员工接下了、可是没做到头就被别处的一句顶掉了的那几轮，各是哪个编号的一句、什么时候说的。顶掉它的那一轮可能还在做，
+ * 这一页看不见，排着的要先问过。
  */
-export function waitsBehind(place: UnsentPlace, id: string): boolean {
-  const sent = sentFromHere.get(place.channelId);
-  if (!sent?.size) return false;
-  const at = read(keyOf(place, id))?.message.at ?? Number.POSITIVE_INFINITY;
-  return unsentAt(place).some(
-    (message) => sent.has(message.id) && message.at <= at,
+const takenOver = new Map<string, Map<string, number>>();
+export const turnsTakenOver = (
+  channelId: string,
+): ReadonlyMap<string, number> => takenOver.get(channelId) ?? NOTHING_OVER;
+const NOTHING_OVER: ReadonlyMap<string, number> = new Map();
+export function turnTakenOver(
+  channelId: string,
+  sentAs: string,
+  at: number,
+): void {
+  takenOver.set(
+    channelId,
+    new Map([...turnsTakenOver(channelId), [sentAs, at]]),
   );
+}
+/** 问过了：这段对话里什么都没在跑。 */
+export const nothingTakenOver = (channelId: string): void => {
+  takenOver.delete(channelId);
+};
+
+/**
+ * 排着的这一句还不能自己走：比它先打的这几句没送到，或者说不准。等它们送到了、删掉了，或者又做完了别的一轮。
+ */
+export function inFrontOf(place: UnsentPlace, id: string): UnsentMessage[] {
+  const sent = sentFromHere.get(place.channelId);
+  if (!sent?.size) return [];
+  const at = read(keyOf(place, id))?.message.at ?? Number.POSITIVE_INFINITY;
+  // 正拿在手里的也算：按了「重试」还在问的，别的窗口正在重发的。它们不在 `unsentAt` 里，可是还没有送到。
+  return keysUnder(prefixOf(place)).flatMap((key) => {
+    const message = read(key)?.message;
+    return message !== undefined &&
+      message.id !== id &&
+      message.status !== "queued" &&
+      sent.has(message.id) &&
+      message.at <= at
+      ? [message]
+      : [];
+  });
+}
+
+/** 这一条正在别的窗口手里。 */
+export function inOtherHands(place: UnsentPlace, id: string): boolean {
+  const stored = read(keyOf(place, id));
+  return stored !== null && isHeld(stored) && stored.holder?.page !== page;
 }
 
 /** 这一页上还有排着队的。 */

@@ -885,8 +885,9 @@ test("同事招聘的外部员工正在开工，提问的人断开了熊宝：�
       sql`select kind, detail from task_events where task_id = ${cardId}`,
     )) as unknown as object[]),
   ]);
+  // 断开时卡已经停住了；没排上的这一轮不算有人接着做，卡上那句还在。
   expect(card).toEqual({
-    last_error: expect.stringContaining("这件活停在这里"),
+    last_error: expect.stringContaining("这件活先停在这里，不催员工接着做"),
   });
   expect(JSON.stringify([card, lines])).not.toMatch(TELLS);
 }, 30_000);

@@ -40,7 +40,7 @@ import {
   sentFrom,
   writeTakenBack,
 } from "../threads/called-off";
-import { refusedAtCut } from "../xiongbao-account/sign-in";
+import { refusedAtCut, refusedSinceAsked } from "../xiongbao-account/sign-in";
 import type { DispatchTarget } from "./channel";
 
 export function runnerQueueKind(target: DispatchTarget): string {
@@ -886,15 +886,23 @@ export function createDeviceQueue(
       const fingerprint = actionFingerprint(item.action, item.payload);
       const origin = await stamped(item.origin);
       const { signedInWith } = item;
+      const asker = item.askedWith && origin?.actorId;
       /*
        * 凭熊宝登录要做的，先等得到正在提交的断开，再拿电脑的锁：断开时也是这个顺序。断开以后排进来的，就没有谁再来
-       * 作废它了。
+       * 作废它了。别人请这台电脑的员工做的，等的是他那边的断开。
        */
       let refused = false;
       const asksFirst =
-        signedInWith === "xiongbao"
+        signedInWith === "xiongbao" || asker
           ? async (tx: Transaction) => {
-              refused = await refusedAtCut(tx, target.tenantId, signedInWith);
+              refused =
+                (signedInWith === "xiongbao" &&
+                  (await refusedAtCut(tx, target.tenantId, signedInWith))) ||
+                (asker !== undefined &&
+                  (await refusedSinceAsked(tx, target.tenantId, {
+                    userId: asker,
+                    via: item.askedWith ?? "unknown",
+                  })));
             }
           : undefined;
       return withDevice(
@@ -919,7 +927,11 @@ export function createDeviceQueue(
             return "already";
           }
           // Not before: one that is there already may have been sent, and done, before the cut.
-          if (refused) throw new DeviceDeliveryError(ACTION_CUT, false);
+          if (refused)
+            throw new DeviceDeliveryError(
+              asker ? ASKED_ACTION_CUT : ACTION_CUT,
+              false,
+            );
           await assertUnpaused(tx, target);
           const off =
             origin?.askedAt &&

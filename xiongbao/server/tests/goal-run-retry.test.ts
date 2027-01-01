@@ -4,6 +4,7 @@ import { Observable } from "rxjs";
 import {
   askedForAToolBefore,
   createTurnRunner,
+  runThatFailed,
 } from "../../toolkit/src/run-turn";
 import { worthTryingAgain } from "../src/provider-error";
 import {
@@ -104,6 +105,7 @@ describe("which failures pass", () => {
   test("a failure no turn recorded may have asked for a tool, so it is not tried again", () => {
     const error = refusal("模型供应商那边出了错（HTTP 500）。");
     expect(askedForAToolBefore(error)).toBeUndefined();
+    expect(runThatFailed(error)).toBeUndefined();
     expect(passedBeforeAnyTool(error)).toBe(false);
   });
 });
@@ -228,7 +230,8 @@ describe("what a failed turn records", () => {
   });
 
   test("a refusal after a tool is marked as asking for one, and is not tried again", async () => {
-    const { error } = await failedTurn({ tool: true });
+    const { error, requests } = await failedTurn({ tool: true });
+    expect(runThatFailed(error)).toBe(requests[0]?.runId as string);
     expect(worthTryingAgain(error)).toBe(true);
     expect(askedForAToolBefore(error)).toBe(true);
     expect(passedBeforeAnyTool(error)).toBe(false);

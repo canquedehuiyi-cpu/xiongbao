@@ -4,31 +4,57 @@
  *
  * 只收还没开始的。已经在同事电脑上做着的那一步、那一轮，照常做完。
  */
-import { and, eq, inArray, isNull, ne, sql } from "drizzle-orm";
-import { CUT_MARKS, cutMark, promptMarked } from "../agents/acp/turns";
+import {
+  and,
+  eq,
+  inArray,
+  isNotNull,
+  isNull,
+  ne,
+  notInArray,
+  sql,
+} from "drizzle-orm";
+import {
+  acpRunsOf,
+  CUT_MARKS,
+  cutMark,
+  FINAL_ACP_TURN_STATUSES,
+  promptMarked,
+} from "../agents/acp/turns";
 import type { Database } from "../db/client";
-import { acpTurns, groupBotThreads, workItems } from "../db/schema";
+import { againIfDeadlocked } from "../db/deadlock";
+import { acpTurns, groupBotThreads, tasks, workItems } from "../db/schema";
+import { threadRunLiveness } from "../db/schema/thread-run-liveness";
+import { RUN_STALE_MS } from "../recovery/interrupted-runs";
+import { holdAskedCard } from "../tasks/account-cut";
 import { isAccessRevoked } from "../tenant/access";
 import { asPlatform } from "../tenant/context";
 import { deviceLock } from "./queue";
 
 type Handle = Pick<
   Database,
-  "select" | "selectDistinct" | "update" | "execute"
+  "select" | "selectDistinct" | "update" | "insert" | "execute"
 >;
+
+/** 他在各个群里和员工的对话。 */
+const groupThreadsOf = (handle: Pick<Database, "select">, userId: string) =>
+  handle
+    .select({ id: groupBotThreads.threadId })
+    .from(groupBotThreads)
+    .where(eq(groupBotThreads.ownerUserId, userId));
 
 /** 他在群里请同事的外部员工做的：那一轮算在招聘人名下，在哪段对话里问的还是他的。 */
 const askedInGroups = (handle: Pick<Database, "select">, userId: string) =>
   and(
     ne(acpTurns.tenantId, userId),
-    inArray(
-      acpTurns.threadId,
-      handle
-        .select({ id: groupBotThreads.threadId })
-        .from(groupBotThreads)
-        .where(eq(groupBotThreads.ownerUserId, userId)),
-    ),
+    inArray(acpTurns.threadId, groupThreadsOf(handle, userId)),
   );
+
+/**
+ * 招聘人自己在卡上交代的（退回、再催）：不是断开的这个人要的。在网页上按的记着他自己的登录；飞书、企业微信里按的没有登录
+ * 可记，排进去时另外记着是他按的（`turns.enqueue`）。
+ */
+const askedByHirer = sql`(coalesce(${acpTurns.prompt}->>'signedInWith', 'unknown') <> 'unknown' or ${acpTurns.prompt} @> '{"byHirer": true}'::jsonb)`;
 
 /**
  * 在平台帧的一笔事务里调。`keepOwn`：凭他原来的登录请的照做，看不出的不做；群里问的从来不记是凭哪种登录，都算看不出
@@ -89,8 +115,86 @@ export async function takeBackAskedElsewhere(
       updatedAt: sql`now()`,
     })
     .where(
-      and(eq(acpTurns.status, "queued"), askedInGroups(transaction, userId)),
+      and(
+        eq(acpTurns.status, "queued"),
+        askedInGroups(transaction, userId),
+        sql`not ${askedByHirer}`,
+      ),
     );
+  await holdAskedCards(transaction, userId);
+}
+
+/** 员工说完了、服务器还在替它交活的那几秒：排的那一轮已经收了，卡上的这一轮还没有。进程没了的不算。 */
+async function stillSettling(
+  handle: Pick<Database, "select">,
+  runId: string,
+): Promise<boolean> {
+  const [live] = await handle
+    .select({ runId: threadRunLiveness.runId })
+    .from(threadRunLiveness)
+    .where(
+      and(
+        eq(threadRunLiveness.runId, runId),
+        eq(threadRunLiveness.status, "running"),
+        sql`${threadRunLiveness.heartbeatAt} > now() - (${RUN_STALE_MS} * interval '1 millisecond')`,
+      ),
+    )
+    .limit(1);
+  return live !== undefined;
+}
+
+/** 招聘人那边跟着的卡也停住（`holdAskedCard`）。招聘人自己又交代了、还没做完的不停。 */
+async function holdAskedCards(
+  transaction: Handle,
+  userId: string,
+): Promise<void> {
+  const followed = await transaction
+    .select({
+      id: tasks.id,
+      tenantId: tasks.tenantId,
+      threadId: tasks.threadRef,
+      agentId: tasks.executorAgentId,
+      runId: tasks.activeRunRef,
+    })
+    .from(tasks)
+    .where(
+      and(
+        ne(tasks.tenantId, userId),
+        eq(tasks.tracked, true),
+        inArray(tasks.status, ["running", "needs_action"]),
+        isNotNull(tasks.executorAgentId),
+        inArray(tasks.threadRef, groupThreadsOf(transaction, userId)),
+      ),
+    )
+    .orderBy(tasks.id)
+    .for("update");
+  for (const { id, tenantId, threadId, agentId, runId } of followed) {
+    if (!threadId || !agentId) continue;
+    const open = await transaction
+      .select({
+        turnId: acpTurns.turnId,
+        prompt: acpTurns.prompt,
+        byHirer: sql<boolean>`${askedByHirer}`,
+      })
+      .from(acpTurns)
+      .where(
+        and(
+          eq(acpTurns.tenantId, tenantId),
+          eq(acpTurns.threadId, threadId),
+          eq(acpTurns.agentId, agentId),
+          notInArray(acpTurns.status, [...FINAL_ACP_TURN_STATUSES]),
+        ),
+      );
+    if (open.some(({ byHirer }) => byHirer)) continue;
+    await holdAskedCard(
+      transaction,
+      tenantId,
+      id,
+      [...(runId ? [runId] : []), ...open.flatMap(acpRunsOf)],
+      open.length > 0 ||
+        (runId !== null && (await stillSettling(transaction, runId))),
+    );
+  }
 }
 
 /** 停下他的对话以前那一刻又排进去的也收回来。答还有哪些招聘人名下的没在群里说过作废了。 */
@@ -99,20 +203,22 @@ export async function endAskedElsewhere(
   userId: string,
   how: { keepOwn: boolean },
 ): Promise<string[]> {
-  return asPlatform(() =>
-    database.transaction(async (transaction) => {
-      await takeBackAskedElsewhere(transaction, userId, how);
-      const untold = await transaction
-        .selectDistinct({ hirer: acpTurns.tenantId })
-        .from(acpTurns)
-        .where(
-          and(
-            eq(acpTurns.status, "cancelled"),
-            sql`${cutMark} = ${CUT_MARKS.untold}`,
-            askedInGroups(transaction, userId),
-          ),
-        );
-      return untold.map(({ hirer }) => hirer);
-    }),
+  return againIfDeadlocked(() =>
+    asPlatform(() =>
+      database.transaction(async (transaction) => {
+        await takeBackAskedElsewhere(transaction, userId, how);
+        const untold = await transaction
+          .selectDistinct({ hirer: acpTurns.tenantId })
+          .from(acpTurns)
+          .where(
+            and(
+              eq(acpTurns.status, "cancelled"),
+              sql`${cutMark} = ${CUT_MARKS.untold}`,
+              askedInGroups(transaction, userId),
+            ),
+          );
+        return untold.map(({ hirer }) => hirer);
+      }),
+    ),
   );
 }

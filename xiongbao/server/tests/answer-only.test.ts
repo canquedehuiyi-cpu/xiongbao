@@ -672,7 +672,184 @@ Open the promo, see if it works
 Fix whatever is broken
 Is it possible to refund this?
 Why is this still listed? Do unlist it
-Check my calendar, move whatever is on Friday`;
+Check my calendar, move whatever is on Friday
+看看订单到哪了，到了就确认收货
+把商品价格调成 99，告诉我现在多少钱
+登录后台点一下续费按钮，看看多少钱
+点击『确认』按钮，然后告诉我结果
+统计一下上个月的销量，放到表格里
+统计上个月的销量，填表
+看看有没有新订单，有的话接单
+查一下库存，不够就补货
+查查他在不在线，在的话叫他来开会
+看看有没有人加我，都同意了
+帮我选一个最便宜的套餐，切换过去
+查一下谁没交作业，挨个打电话
+看看余额多少，全部提现
+查一下账单，抄送给李总
+看看这条视频讲什么，点个赞
+看看有没有可疑登录，有就拉黑
+查一下哪个域名快到期，续上
+看看哪些评论是广告，屏蔽掉
+查一下服务器，卡住了就杀掉进程
+看看有没有发票没报销的，报销一下
+看看购物车，结账
+查一下快递，到了就签收
+看看今天的任务，勾选已完成的
+看看简历，合适的约面试
+看看哪些合同快到期，续签
+看一下张三的权限，给他加上管理员
+把会议挪到下午三点，看看谁有空
+查一下这笔钱到账没有，到账了就放款
+看看违规商品，下架
+看看新商品，上架三款
+查一下未读消息，标成已读
+核对发票金额，对不上就驳回
+帮我看看邮箱，把垃圾邮件清掉
+看看哪家便宜，帮我选好锁定
+把这份合同的要点列出来，做成一页纸
+总结会议纪要，给我 Word 版
+把数据分析一下，给我图
+查一下竞品，给我个表
+给我一张对比图，看看哪家便宜
+总结一下，出个 PDF
+查一下资料，弄个 PPT
+截图看看首页长什么样
+截个图告诉我后台现在多少订单
+Click the confirm button and tell me the result
+Find Bob's number and call him
+Check the stock and restock if it is low
+Look up the invoice and mark it as paid
+Find the best plan and switch to it
+Summarize the meeting and share it with the team
+Find the spam comments and remove them
+Check which accounts are inactive and disable them
+Look at the PR and merge it
+Compare the vendors and give me a spreadsheet
+What is the price? Put it in the sheet
+看看后台有没有新订单，有就接一下
+查一下余额，不足就充值
+查一下哪些客户到期了，续一下
+看看有没有差评，回一下
+看看谁没交费，催一下
+查一下库存够不够，不够就补
+看看哪个便宜，就买哪个
+查一下还有没有票，有票就抢一张
+看看几点有会，到点叫我
+告诉我多少钱，然后付掉
+查一下张三在不在，在就转给他
+看看有没有人申请加群，有就过
+看看哪个航班便宜，帮我占个座
+看看有没有积分，有就兑了
+看看今天签到没有，没有就签一下
+看看有没有红包，有就领了
+查一下哪个会议冲突了，错开
+看看直播开了没，没开就开
+查查哪些链接失效了，换成新的
+看看电脑卡不卡，卡就重启
+看看空调开没开，开着就关了
+看看后台有几个人在排队，叫下一个
+查一下这周排班，有空档就补上
+看看有几个客户没跟进，跟进一下
+查一下有没有更便宜的，有的话换过去
+看看这个月业绩怎么样，跟老板说一声
+看看有没有漏发的，漏的补寄
+看看客服在不在，问问他能不能便宜点
+看看哪些没盖章，盖一下
+查一下哪几单没发货，发一下
+看看库存，少的进点货
+看看库存还有多少，低于10件的下单补上
+看看抖音评论，好的点赞
+看看群里有没有人发广告，踢了
+看看报名的人，合适的录用
+登录后台，看看有没有待办，顺手办了
+看看今天的价格，比昨天低就下手
+看看有没有空位，有就占上
+查一下工资发了没，没发问一下财务
+看看有没有异常登录，有就踢下线
+看看有没有新版本，有就升
+看看谁的生日，送个祝福
+看看有没有错别字，有就纠正
+看看这句英文对不对，翻成中文
+看看房间定了没有，没有就定一间
+看看有几个文件夹，归拢一下
+看看哪些订单超时了，赔付
+查一下会员到期没有，到期了就再开一年
+看看有没有优惠，有就用上
+看看哪个仓库近，从那儿调货
+看看哪些是老客户，打个标
+看看这个号码是谁的，拉进通讯录
+看看积分多少，换杯咖啡
+看看店开没开门，没开就打烊
+看看有几个没交作业，点名批评
+查一下他回了没有，没回再跟他说说
+看看哪些没签收，签掉
+看看有哪些要审核，过掉
+看看有几个申请，放行
+看看几个人要来，订位
+看看哪个好，下单
+看看余额，提现
+看看门锁了没，没锁就锁上
+看看有没有到货，到了就入库
+看看有哪些没开票，开了
+看看有没有人点错，纠正过来
+看看还有没有名额，报上
+看看几号能约上，约好
+看看几点有号，挂一个
+看看到账没有，到了就销账
+看看他在不在，在就请他来
+看看多少钱，合适就拿下
+看看多少钱，合适就要了
+看看多少钱，便宜就来一个
+看看多少钱，不贵就整一个
+看看多少钱，行就走流程
+看看多少钱，没问题就走付款
+看看谁没到把他们名字念一遍
+看看有没有人在线客服接一下
+看看有没有人排号叫一声
+查一下谁的生日快到了买束花
+看看哪几个账号没人用停用
+查一下哪几张图没人用腾出来
+看看哪个快用哪个寄
+看看几点的票便宜抢几点的
+看看有没有人要就卖给他
+看看哪个接口挂了拉起来
+看看哪个服务卡住了杀掉
+看看有没有漏水关一下阀门
+查一下快递到哪了到了签收
+看看有没有漏掉的补齐
+看看这个月的房租交了没没交交一下
+看看有没有人投诉安抚一下
+看看有没有人投诉哄哄他
+看看哪个客户快流失了挽回一下
+看看老板在不在在的话找他签字
+看看门开着没开着就锁
+看看直播间有没有人问价报一下价
+看看哪个最便宜拿一个
+看看还有几天到期提前弄好
+看看哪个域名没人要抢注
+看看谁还没加群拉进来
+看看哪条没读读给我听
+看看哪些没核销核掉
+看看哪个仓缺货调过去
+看看多少钱划算就来两件
+看看有没有差价差价退我
+Check who is late and ping them
+Look at the calendar and block an hour
+Check the cart, and check out
+See which seats are free and grab one
+Check what is trending and retweet it
+Look at the queue and drain it
+Check whether the build is red and rerun it
+What is the cheapest flight? Grab it
+Which tickets are stale? Nudge the owners
+Who is on call? Page them
+How many are left? Top up to 100
+Check the balance, top up
+See who replied; thank them
+Look up the SKU, bump it to 20
+Which ones are spam? Nuke them
+Who hasn't paid? Chase them`;
 const linesOf = (text: string) => text.trim().split("\n");
 
 describe("要的不只是一句答复，写了也不算", () => {

@@ -98,7 +98,14 @@ export type QueueAction =
    * a send starting and the agent reporting itself as running, which is precisely when somebody
    * typing fast needs the answer to be right.
    */
-  | { type: "submit"; id: string; draft: ComposerDraft; busy: boolean }
+  | {
+      type: "submit";
+      id: string;
+      draft: ComposerDraft;
+      busy: boolean;
+      /** It names another coworker, who is handed it: what is parked here was said to this one. */
+      handsOff?: boolean;
+    }
   /** The turn is over, however it ended: finished, failed, or stopped. */
   | { type: "settle" }
   /**
@@ -196,6 +203,14 @@ export function reduceQueue(
       if (!action.busy) {
         const standalone = queue.filter(isHeldMessage);
         const joinable = queue.filter((message) => !isHeldMessage(message));
+        // 点名交给别的员工的那一句自己走：排着的是说给这位员工的，不跟着换人。
+        if (joinable.length > 0 && action.handsOff)
+          return {
+            queue,
+            run: action.draft,
+            droppedAttachments: [],
+            restoreIfRunFails: [],
+          };
         if (joinable.length === 0) {
           // Nothing joinable: the run IS the draft in the box, while standalone unsent/unknown
           // entries stay parked untouched until the person explicitly retries or removes them.

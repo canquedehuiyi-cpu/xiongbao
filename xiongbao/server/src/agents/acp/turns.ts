@@ -18,10 +18,21 @@ import {
   tasks,
   threads,
 } from "../../db/schema";
-import { runAsTenant } from "../../tenant/context";
-import type { SignedInWith } from "../../tenant/sign-in-frame";
+import {
+  currentTenant,
+  isPersonTenant,
+  isTenantFramed,
+  runAsTenant,
+} from "../../tenant/context";
+import { isPressedBy, type SignedInWith } from "../../tenant/sign-in-frame";
 import { turnTakenBack } from "../../threads/called-off";
-import { refusedAtCut } from "../../xiongbao-account/sign-in";
+import {
+  AccountCutError,
+  forEveryone,
+  QUEUED_CUT_REASON,
+  refusedAtCut,
+  refusedSinceAsked,
+} from "../../xiongbao-account/sign-in";
 
 /**
  * The turns of external employees (Codex, Claude Code, Hermes on the owner's computer), one row
@@ -73,6 +84,8 @@ export type AcpTurnRow = typeof acpTurns.$inferSelect;
  * A stored turn's prompt: `{content, runRef?}` (`runRef`: the card of the run that queued it), or
  * the bare content of a turn stored before it carried one. `signedInWith` is the sign-in it was asked
  * through (none stored: unknown); `accountCut` says the 熊宝 account was cut since (account-cut.ts).
+ * `byHirer`: the employee's hirer asked for it on the card themselves, wherever they pressed it
+ * ({@link askedByHirer}).
  */
 export function acpPromptOf(row: Pick<AcpTurnRow, "prompt">): {
   content: unknown[];
@@ -151,6 +164,17 @@ export function acpPromptOf(row: Pick<AcpTurnRow, "prompt">): {
   }
   return { content: [] };
 }
+
+/**
+ * What the ids of the runs that do this turn begin with: the run that asked for it, or one started from
+ * the queue (`createAcpTurnStarter`), a new one each time the turn is taken up again.
+ */
+export const acpRunsOf = (
+  row: Pick<AcpTurnRow, "turnId" | "prompt">,
+): string[] => {
+  const { runRef } = acpPromptOf(row);
+  return [`acp-${row.turnId}-`, ...(runRef ? [runRef] : [])];
+};
 
 /**
  * What a cut of the 熊宝 account wrote on a turn (`prompt.accountCut`): `stopped` was with the computer
@@ -286,6 +310,11 @@ export function createAcpTurnStore(
     async enqueue(turn) {
       const { signedInWith, runRef } = acpPromptOf(turn);
       const { tenantId, turnId } = turn;
+      // Asked for in a group by somebody who did not hire this employee: queued in the hirer's name.
+      const here = isTenantFramed() ? currentTenant() : undefined;
+      const asker =
+        here !== tenantId && isPersonTenant(here) ? here : undefined;
+      const byHirer = !asker && isPressedBy(tenantId);
       const stopped = async (handle: Pick<Database, "execute">) =>
         runRef !== undefined && (await turnTakenBack(handle, tenantId, runRef));
       const never = () =>
@@ -299,6 +328,14 @@ export function createAcpTurnStore(
             (await refusedAtCut(transaction, turn.tenantId, signedInWith))
           )
             throw new Error("the 熊宝 account that asked for this turn is cut");
+          if (
+            asker &&
+            (await refusedSinceAsked(transaction, turn.tenantId, {
+              userId: asker,
+              via: "unknown",
+            }))
+          )
+            throw new AccountCutError(forEveryone(QUEUED_CUT_REASON));
           if (await stopped(transaction)) throw never();
           const [hop] = runRef
             ? await transaction
@@ -323,9 +360,14 @@ export function createAcpTurnStore(
               deviceId: turn.deviceId,
               turnId: turn.turnId,
               status: "queued",
-              prompt: hop
-                ? { ...(turn.prompt as object), askedIn: hop.askedIn }
-                : turn.prompt,
+              prompt:
+                hop || byHirer
+                  ? {
+                      ...(turn.prompt as object),
+                      ...(hop ? { askedIn: hop.askedIn } : {}),
+                      ...(byHirer ? { byHirer } : {}),
+                    }
+                  : turn.prompt,
             })
             .onConflictDoNothing({ target: acpTurns.turnId });
         });
