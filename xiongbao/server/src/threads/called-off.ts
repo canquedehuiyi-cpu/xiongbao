@@ -553,13 +553,14 @@ export async function handedOn(
     turn: by.resumed?.turn,
     decidedAt: by.resumed?.at,
   });
+  // A `Date` of it has lost what came after the millisecond.
   const allowed = sql`${by.allowedAt ?? null}::text`;
   await handle.execute(sql`
     insert into ${workItems} (tenant_id, kind, key, finished_at, payload)
     values (${tenantId}, ${HANDED_ON}, ${runId},
       greatest(${moment(asked)}, ${allowed}::timestamptz),
       jsonb_strip_nulls(jsonb_build_object('sentAt', ${by.sentAt?.toISOString() ?? null}::text,
-        'allowedAt', case when ${allowed}::timestamptz >= ${moment(asked)} then ${allowed} end)))
+        'allowedAt', case when ${allowed}::timestamptz >= date_trunc('milliseconds', ${moment(asked)}) then ${allowed} end)))
     on conflict (kind, key) do nothing`);
 }
 
