@@ -8,6 +8,7 @@
 import type { BaseEvent } from "@ag-ui/client";
 import { EventType } from "@ag-ui/client";
 import { askedPerson } from "../agents/ask-end";
+import { answerFailed } from "../learning/tool-outcome";
 import { acceptedDelivery } from "./delivery-end";
 
 type ToolEvent = BaseEvent & {
@@ -75,6 +76,29 @@ export function endsOnQuestion(
           (type === EventType.TEXT_MESSAGE_CONTENT ||
             type === EventType.TEXT_MESSAGE_CHUNK)),
     );
+}
+
+/** 这一轮里做成了的工具，照模型看到的名字。没认出名字的是空的。 */
+export function toolsDone(events: readonly BaseEvent[]): ReadonlySet<string> {
+  const done = new Set<string>();
+  resultIndexes(events, (tool, result) => {
+    if (mayHaveWorked(result)) done.add(tool);
+    return false;
+  });
+  return done;
+}
+
+/** 这个工具做成了，或者没等到确认：发出去了，对方有没有照做不知道（`outcomeUnknown`）。 */
+function mayHaveWorked(result: string): boolean {
+  if (!answerFailed(result)) return true;
+  try {
+    return (
+      (JSON.parse(result) as { outcomeUnknown?: unknown } | null)
+        ?.outcomeUnknown === true
+    );
+  } catch {
+    return false;
+  }
 }
 
 /** 模型的输出或工具调用：说明这一轮在错误之后还继续了。 */

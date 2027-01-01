@@ -58,7 +58,7 @@ import {
   EXTERNAL_UNATTENDED_REFUSAL,
   isExternalEmployee,
 } from "./acp/external";
-import { BotPausedError, voidedAt, workVoided } from "./lifecycle";
+import { BotPausedError, voidedAt, voidedWhy, workVoided } from "./lifecycle";
 import { WAKE_UP_KIND } from "./light-model";
 import type { AgentActor } from "./profile-types";
 
@@ -742,8 +742,14 @@ export function createWakeUpRunner(options: {
             } catch (error) {
               // Whatever it ended with, one whose person was disabled under it is void.
               if (await workVoided(payload.ownerUserId)) {
-                if (voidedAt(error) === "not begun") await notBegun();
-                await done("skipped", VOIDED_REASON);
+                const begun = voidedAt(error) === "begun";
+                if (!begun) await notBegun();
+                await done(
+                  "skipped",
+                  begun
+                    ? await voidedWhy(payload.ownerUserId, runId)
+                    : VOIDED_REASON,
+                );
                 report.skipped.push(item.key);
               } else if (await waitsItsTurn(error)) {
                 report.deferred = [...(report.deferred ?? []), item.key];

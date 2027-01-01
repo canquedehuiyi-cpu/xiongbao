@@ -51,7 +51,7 @@ import {
 import { routineRunsGoal } from "../responsibilities/types";
 import { describeCron } from "../routines/schedule";
 import { listedTask } from "../tasks/store";
-import { VOIDED_REASON } from "../tenant/voided";
+import { saysVoided } from "../tenant/voided";
 import { DEFAULT_MAX_ATTEMPTS } from "../work/queue";
 import { QUEUED_CUT_REASON } from "../xiongbao-account/sign-in";
 
@@ -111,7 +111,6 @@ const STOPPED_BY_PERSON = "Stopped by the person";
 /** A hop that is over without the asked Bot having run: what `last_error` says for each. */
 const NOT_DELIVERED = new Set<string | null>([
   STOPPED_BY_PERSON,
-  VOIDED_REASON,
   BOT_PAUSED_REASON,
   QUEUED_CUT_REASON,
 ]);
@@ -422,13 +421,13 @@ export function createActivityStore(database: Database) {
           kind: "handoff",
           title: clip(work.task, 120) ?? "Delegated task",
           detail:
-            hop.lastError === VOIDED_REASON
-              ? VOIDED_REASON
+            hop.lastError && saysVoided(hop.lastError)
+              ? hop.lastError
               : asked
                 ? `Delegated to ${other}`
                 : `Asked by ${other}`,
           status: hop.finishedAt
-            ? NOT_DELIVERED.has(hop.lastError)
+            ? NOT_DELIVERED.has(hop.lastError) || saysVoided(hop.lastError)
               ? "stopped"
               : "delivered"
             : gaveUp

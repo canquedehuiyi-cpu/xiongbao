@@ -10,6 +10,7 @@ import { HeadlessToolSuspension } from "../computer/headless-tools";
 import { markUntrusted } from "../untrusted-content";
 // M5: app-access（应用卡片）留给 X 系列。
 import { withAccountArgument } from "./account-argument";
+import { REFUSAL_MARKER } from "./refusal";
 import { appCallsOfRun, sameArguments } from "./run-calls";
 import type { SelectableSkill } from "./selection";
 import {
@@ -18,6 +19,9 @@ import {
   type PluginStore,
   refFromToolName,
 } from "./store";
+
+// In `./refusal` so that whoever only reads answers does not load the plugins with it.
+export { REFUSAL_MARKER } from "./refusal";
 
 /**
  * The tools a Bot may call, as the runtime's own tool definitions, executed on the server.
@@ -34,16 +38,6 @@ import {
  * Read at run time rather than captured, so a grant an administrator adds or revokes applies to the
  * next run rather than after a restart.
  */
-/**
- * What a refused call answers with.
- *
- * The transcript draws a refusal differently from a result, and it has only the tool's answer to go
- * on. Guessing from the wording would break the first time an administrator rephrased a policy
- * message, so the answer says which it is. The model reads this too, and "Refused." in front of a
- * reason is what it should be told anyway.
- */
-export const REFUSAL_MARKER = "Refused.";
-
 /**
  * What a model is told a vendor answered: its result as written, or its error named as one.
  *

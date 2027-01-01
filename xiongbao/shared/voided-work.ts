@@ -40,6 +40,14 @@ export const VOIDED_WORDS: readonly string[] = [
 export const saysVoided = (reason: string | null | undefined): boolean =>
   typeof reason === "string" && VOIDED_WORDS.includes(reason);
 
+/**
+ * What one step of void work says for itself: a decision or a question that waited for its person, an action
+ * that waited for their computer. That one was not done; what the work had done before is not known here,
+ * and asked for again only for this, it would be done twice.
+ */
+export const VOIDED_STEP =
+  "账号停用过，停用前留下的这一条已经作废，没有照它做。要重新交代的话，请先看看前面做到哪里。";
+
 /** What an approval says that came up to be carried out while its person was out. */
 export const APPROVAL_ACCESS_REVOKED =
   "这个账号的访问权限已被收回，这一步没有执行。";

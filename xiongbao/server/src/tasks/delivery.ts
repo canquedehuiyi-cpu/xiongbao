@@ -21,6 +21,7 @@ import {
   threadRunEvents,
 } from "../db/schema";
 import { runAsTenant } from "../tenant/context";
+import { reasonsOfWork } from "../tenant/void-actions";
 import { cardSays } from "../tenant/void-records";
 import { VOIDED_REASON } from "../tenant/voided";
 import { workOf } from "../threads/stopped-runs";
@@ -1018,8 +1019,12 @@ export function createDelivery(database: Database): Delivery {
               ),
             )
             .for("update");
+          if (cards.length === 0) return;
+          const why =
+            (await reasonsOfWork(transaction, tenantId, [runId])).get(runId) ??
+            VOIDED_REASON;
           for (const { id } of cards)
-            await holdUnseen(transaction, tenantId, id, runId, VOIDED_REASON);
+            await holdUnseen(transaction, tenantId, id, runId, why);
         }),
       ),
 

@@ -35,6 +35,7 @@ import {
 import { TEAM_TENANT } from "../db/schema/tenant";
 import { forEveryone } from "../xiongbao-account/sign-in";
 import { actedBeforeRound, actedNearTurn } from "./acted-nearby";
+import { roundsActedBefore } from "./acted-steps";
 import { runAsTenant } from "./context";
 import {
   GROUP_WAITING_ENDED,
@@ -95,24 +96,35 @@ export const sayInGroup = (
 
 /**
  * The list of conversations says a dispatch waits for its person until something else is said there. Of a
- * dispatch by one of these runs, which is void, it says that instead. In the platform's frame: a group its
- * person shares with colleagues is none of their own rows.
+ * dispatch by one of these runs, which is void, it says that instead. `did`: what those say that had done
+ * something (`reasonsOfWork`). In the platform's frame: a group its person shares with colleagues is none of
+ * their own rows.
  */
-export const dispatchWaitsNoMore = (
+export async function dispatchWaitsNoMore(
   database: Pick<Database, "update">,
   runIds: readonly string[],
-) =>
-  database
-    .update(channels)
-    .set({
-      lastMessage: sql`case when ${channels.tenantId} = ${TEAM_TENANT} then ${VOIDED_IN_GROUP} else ${VOIDED_REASON} end`,
-    })
-    .where(
-      inArray(
-        channels.lastMessageSourceId,
-        runIds.map((runId) => `dispatch:${runId}`),
-      ),
-    );
+  did: ReadonlyMap<string, string> = new Map(),
+): Promise<void> {
+  const say = (reason: string, of: readonly string[]) =>
+    of.length === 0
+      ? undefined
+      : database
+          .update(channels)
+          .set({
+            lastMessage: sql`case when ${channels.tenantId} = ${TEAM_TENANT} then ${reason === VOIDED_REASON ? VOIDED_IN_GROUP : GROUP_WAITING_ENDED} else ${reason} end`,
+          })
+          .where(
+            inArray(
+              channels.lastMessageSourceId,
+              of.map((runId) => `dispatch:${runId}`),
+            ),
+          );
+  await say(
+    VOIDED_REASON,
+    runIds.filter((runId) => !did.has(runId)),
+  );
+  for (const [runId, reason] of did) await say(reason, [runId]);
+}
 
 /** Whether this conversation is an employee's in a group others are in, who would read what it says there. */
 export const isInSharedGroup = (threadId: SQLWrapper | string): SQL<boolean> =>
@@ -127,6 +139,7 @@ export const isInSharedGroup = (threadId: SQLWrapper | string): SQL<boolean> =>
  */
 export async function sayTurnsVoid(
   tx: Transaction,
+  userId: string,
   turns: readonly { turnId: string; threadId: string }[],
   acted: ReadonlySet<string> = new Set(),
 ): Promise<void> {
@@ -152,13 +165,22 @@ export async function sayTurnsVoid(
         turns.map(({ threadId }) => threadId),
       ),
     );
+  const before = await roundsActedBefore(
+    tx,
+    userId,
+    turns.flatMap(({ turnId, threadId }) =>
+      groups.some((one) => one.threadId === threadId) ? turnId : [],
+    ),
+  );
   for (const { turnId, threadId } of turns) {
     const group = groups.find((one) => one.threadId === threadId);
     if (group)
       await sayInGroup(tx, {
         id: `${turnId}:voided`,
         ...group,
-        ...(acted.has(turnId) || after.some((one) => one.turnId === turnId)
+        ...(acted.has(turnId) ||
+        before.has(turnId) ||
+        after.some((one) => one.turnId === turnId)
           ? { text: GROUP_WAITING_ENDED }
           : {}),
       });
@@ -170,13 +192,19 @@ export async function sayTurnsVoid(
  * would start by themselves: marked, it hears that they do not (`createDroppedTurnNotices`,
  * agents/acp/account-cut.ts). A group has heard it already (`sayTurnsVoid`), in the same frame.
  */
-export const dropQueuedTurns = (
-  database: Pick<Database, "select" | "update">,
+export async function dropQueuedTurns(
+  database: Pick<Database, "select" | "update" | "execute">,
+  userId: string,
   turnIds: readonly string[],
-) =>
-  database
+): Promise<void> {
+  const before = await roundsActedBefore(database, userId, turnIds);
+  await database
     .update(acpTurns)
-    .set({ prompt: promptDropped(actedNearTurn) })
+    .set({
+      prompt: promptDropped(
+        sql<boolean>`(${among(acpTurns.turnId, [...before])} or ${actedNearTurn})`,
+      ),
+    })
     .where(
       and(
         among(acpTurns.turnId, turnIds),
@@ -188,6 +216,7 @@ export const dropQueuedTurns = (
         ),
       ),
     );
+}
 
 /**
  * What had stopped for the person's decision about an action, and was not gone on with: its run and its

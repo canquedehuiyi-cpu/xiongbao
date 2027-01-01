@@ -1003,6 +1003,7 @@ tests/tool-selection-environment-restoration-driver.test.ts
 tests/tool-selection-environment-restoration.test.ts
 tests/tool-selection.integration.test.ts
 tests/toolkit-imports.test.ts
+tests/turn-acted.integration.test.ts
 tests/turn-artifacts-chat.integration.test.ts
 tests/turn-artifacts-replay.integration.test.ts
 tests/turn-artifacts-turns.test.ts
@@ -1056,6 +1057,8 @@ tests/void-said-all-queue.integration.test.ts
 tests/void-said-all.integration.test.ts
 tests/void-said-late.integration.test.ts
 tests/void-taken-on.integration.test.ts
+tests/void-unasked-action-queue.integration.test.ts
+tests/void-unasked-action.integration.test.ts
 tests/void-unattended.integration.test.ts
 tests/void-waiting.integration.test.ts
 tests/void-while-out.integration.test.ts

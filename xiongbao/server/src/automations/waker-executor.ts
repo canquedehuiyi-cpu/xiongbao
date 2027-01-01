@@ -28,6 +28,7 @@ import type { WakerFlowPlan } from "../../../shared/wakerflows";
 import {
   isBotPaused as defaultIsBotPaused,
   voidedAt,
+  voidedWhy,
 } from "../agents/lifecycle";
 import type { AgentActor } from "../agents/profile-types";
 import type { AgentChannel, ChannelStore } from "../channels/routes";
@@ -667,7 +668,13 @@ export function createWakerAutomationExecutor(
       }
       // Void, whatever it had stopped for, and nothing for the breaker to count.
       if (voided) {
-        await store.finishFiring(firing.id, "skipped", VOIDED_REASON);
+        await store.finishFiring(
+          firing.id,
+          "skipped",
+          voidedAt(error) === "begun"
+            ? await voidedWhy(ownerUserId, runRef)
+            : VOIDED_REASON,
+        );
         await closeCard({ failed: true, voided: voidedAt(error) });
         return;
       }

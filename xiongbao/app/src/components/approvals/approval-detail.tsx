@@ -1,6 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
-import { isVoided, VOIDED_REASON } from "@xiongbao/shared/voided-work";
+import { isVoided, VOIDED_STEP } from "@xiongbao/shared/voided-work";
 import { useState } from "react";
 import {
   ACP_CHOICES,
@@ -143,7 +143,7 @@ function OneApproval({ id }: { id: string }) {
             data-slot="approval-voided"
             role="status"
           >
-            {VOIDED_REASON}
+            {VOIDED_STEP}
           </p>
         </div>
       ) : !card && elsewhere ? (
@@ -278,7 +278,7 @@ function OneApproval({ id }: { id: string }) {
             ) : (
               <p className="m-0 py-2 text-center" role="status">
                 {voided
-                  ? VOIDED_REASON
+                  ? VOIDED_STEP
                   : answered
                     ? DONE_WORDS[answered]
                     : elsewhere

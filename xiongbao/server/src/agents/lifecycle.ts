@@ -28,7 +28,7 @@ import type { Database } from "../db/client";
 import { botLifecycle, updateRoutingPreferences } from "../db/schema/lifecycle";
 import { CONSENT_DUE_MESSAGE, consentDue } from "../legal/gate";
 import { currentTenant, runAsTenant } from "../tenant/context";
-import { VOIDED_REASON } from "../tenant/voided";
+import { VOIDED_GOING_ON, VOIDED_REASON } from "../tenant/voided";
 import { workingSince } from "../tenant/working-since";
 import { neverBegan } from "../threads/one-at-a-time";
 
@@ -120,10 +120,13 @@ const UNREADABLE_CHECKS_BEFORE_STOP = 3;
 
 /** Whether this person's access is gone, or was at any moment after `since` (`accessLost`, tenant/access.ts). */
 type AccessRevokedOf = (userId: string, since?: number) => Promise<boolean>;
+/** What this person's work of this run says when it is void (`reasonOfRun`, tenant/void-actions.ts). */
+type VoidedReasonOf = (userId: string, runRef: string) => Promise<string>;
 
 const state: {
   database?: Database;
   accessRevokedOf?: AccessRevokedOf;
+  voidedReasonOf?: VoidedReasonOf;
   running: Map<string, Set<RunningTurn>>;
   /** Consecutive failed pause reads per pair, reset by the next read that answers. */
   unreadable: Map<string, number>;
@@ -137,9 +140,11 @@ const keyOf = (ownerUserId: string, agentId: string) =>
 export function configureBotLifecycle(options: {
   database: Database;
   accessRevokedOf?: AccessRevokedOf;
+  voidedReasonOf?: VoidedReasonOf;
 }) {
   state.database = options.database;
   state.accessRevokedOf = options.accessRevokedOf;
+  state.voidedReasonOf = options.voidedReasonOf;
 }
 
 /** For tests: run the cross-replica check now instead of waiting for its interval. */
@@ -149,6 +154,7 @@ export const checkRunningTurnsForTests = () => checkRunningTurns();
 export function resetBotLifecycleForTests() {
   state.database = undefined;
   state.accessRevokedOf = undefined;
+  state.voidedReasonOf = undefined;
   state.running.clear();
   state.unreadable.clear();
   if (state.watcher) clearInterval(state.watcher);
@@ -233,6 +239,31 @@ export async function workVoided(ownerUserId: string): Promise<boolean> {
       }),
     );
     return false;
+  }
+}
+
+/**
+ * What void work that had begun says, by the run or the ref it goes by, and those of its tries before: when
+ * something of it was done, or nobody can tell, never only that it is to be asked for again.
+ */
+export async function voidedWhy(
+  ownerUserId: string,
+  ...runRefs: readonly string[]
+): Promise<string> {
+  try {
+    for (const runRef of runRefs) {
+      const why = await state.voidedReasonOf?.(ownerUserId, runRef);
+      if (why && why !== VOIDED_REASON) return why;
+    }
+    return VOIDED_REASON;
+  } catch (error) {
+    console.error(
+      JSON.stringify({
+        type: "voided-reason-unreadable",
+        error: error instanceof Error ? error.message : String(error),
+      }),
+    );
+    return VOIDED_GOING_ON;
   }
 }
 

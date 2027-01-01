@@ -28,7 +28,7 @@ import {
   currentApprovalContext,
 } from "../approvals/types";
 import { cutAtCodeUnits } from "../channels/text";
-import { isVoided, VOIDED_REASON } from "../tenant/voided";
+import { isVoided, VOIDED_STEP } from "../tenant/voided";
 
 export const PRIVATE_SHARE_TOOL_REF = "xiongbao/share_private_information";
 /**
@@ -211,7 +211,7 @@ export function createPrivateShareCheck(deps: {
         status: "denied",
         message: "You declined sharing this with them. It was not sent.",
       };
-    if (isVoided(request)) return { status: "denied", message: VOIDED_REASON };
+    if (isVoided(request)) return { status: "denied", message: VOIDED_STEP };
     if (request.status !== "pending")
       return { status: "allowed", reason: "You allowed this share." };
     const message = `Waiting for permission to share private information with ${input.audience.label ?? scope}. Nothing was sent.`;

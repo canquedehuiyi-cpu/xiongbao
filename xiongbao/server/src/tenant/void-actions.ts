@@ -1,6 +1,7 @@
 /**
- * What the actions a person had decided on came to, asked by the work they were for: work that is void is
- * never to be asked for whole again when some of it was done, whatever it stopped for after that.
+ * What the actions a person had decided on came to, and what was done without asking them, by the work they
+ * were for: work that is void is never to be asked for whole again when some of it was done, whatever it
+ * stopped for after that.
  */
 import {
   and,
@@ -28,6 +29,11 @@ import {
   workItems,
 } from "../db/schema";
 import { actedInThreads, actedNearCard } from "./acted-nearby";
+import {
+  actedInSteps,
+  cardsActedNear,
+  questionsActedNear,
+} from "./acted-steps";
 import { among, handedInBy, sayInGroup } from "./void-records";
 import {
   GROUP_WAITING_ENDED,
@@ -126,7 +132,7 @@ export const firstOf = (reasons: readonly string[]): string =>
  * nothing was: that is only void.
  */
 export async function reasonsOfWork(
-  database: Pick<Database, "select">,
+  database: Pick<Database, "select" | "execute">,
   userId: string,
   refs: readonly string[],
 ): Promise<Map<string, string>> {
@@ -137,12 +143,15 @@ export async function reasonsOfWork(
     for (const one of begun)
       if (one.reason === reason && !said.has(one.work))
         said.set(one.work, reason);
+  const left = refs.filter((ref) => !said.has(ref));
+  for (const ref of await actedInSteps(database, userId, left))
+    said.set(ref, VOIDED_ACTION_REASONS.maybe);
   return said;
 }
 
 /** What the work of this action says, when the action itself says `reason`: it may have had others. */
 export async function reasonWithOthers(
-  database: Pick<Database, "select">,
+  database: Pick<Database, "select" | "execute">,
   userId: string,
   { id, action }: Pick<ApprovalRecord, "id" | "action">,
   reason: string,
@@ -154,7 +163,11 @@ export async function reasonWithOthers(
     userId,
     and(sql`${workOfAction} = ${work}`, ne(approvalRequests.id, id)),
   );
-  return firstOf([reason, ...others.map((other) => other.reason)]);
+  const said = firstOf([reason, ...others.map((other) => other.reason)]);
+  return said === VOIDED_REASON &&
+    (await actedInSteps(database, userId, [work])).has(work)
+    ? VOIDED_ACTION_REASONS.maybe
+    : said;
 }
 
 /**
@@ -162,7 +175,7 @@ export async function reasonWithOthers(
  * of it before that was done all the same.
  */
 export async function reasonOfRun(
-  database: Pick<Database, "select">,
+  database: Pick<Database, "select" | "execute">,
   userId: string,
   runId: string,
   approvalId: unknown,
@@ -171,14 +184,15 @@ export async function reasonOfRun(
     (await reasonsOfWork(database, userId, [runId])).get(runId) ??
     (await voidedReasonAfter(database, userId, approvalId));
   if (known !== VOIDED_REASON) return known;
+  const ofRun = eq(tasks.runRef, runId);
   const [near] = await database
     .select({ id: tasks.id })
     .from(tasks)
-    .where(
-      and(eq(tasks.tenantId, userId), eq(tasks.runRef, runId), actedNearCard),
-    )
+    .where(and(eq(tasks.tenantId, userId), ofRun, actedNearCard))
     .limit(1);
-  return near ? VOIDED_ACTION_REASONS.maybe : known;
+  return near || (await cardsActedNear(database, userId, ofRun)).length > 0
+    ? VOIDED_ACTION_REASONS.maybe
+    : known;
 }
 
 /**
@@ -189,7 +203,7 @@ export async function reasonOfRun(
  * with the message it answered.
  */
 export async function actedInReplies(
-  database: Pick<Database, "select" | "selectDistinct">,
+  database: Pick<Database, "select" | "selectDistinct" | "execute">,
   userId: string,
   lines: readonly string[],
 ): Promise<Set<string>> {
@@ -225,13 +239,15 @@ export async function actedInReplies(
               among(workItems.key, keys),
             ),
           );
+  const unasked = await questionsActedNear(database, userId, keys);
   return new Set(
     lines.filter((line) => {
       const key = questionOf(line);
       return (
         askedBy(line).some((one) => acted.has(runIdFor(one))) ||
         (key !== undefined &&
-          asked.find((question) => question.key === key)?.acted !== false)
+          (unasked.has(key) ||
+            asked.find((question) => question.key === key)?.acted !== false))
       );
     }),
   );
@@ -260,7 +276,15 @@ export async function voidGroupTurn(
         and(
           inArray(groupMessages.id, ids),
           eq(groupMessages.ownerUserId, turn.ownerUserId),
-          eq(groupMessages.status, "running"),
+          or(
+            eq(groupMessages.status, "running"),
+            // Ended as its person was let back, when its last step was not known yet.
+            and(
+              eq(groupMessages.status, "failed"),
+              eq(groupMessages.text, VOIDED_IN_GROUP),
+              among(groupMessages.id, [...acted]),
+            ),
+          ),
         ),
       )
       .for("update")

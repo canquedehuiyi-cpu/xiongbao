@@ -35,7 +35,7 @@ import { DEFAULT_MAX_ATTEMPTS, type WorkQueue } from "../work/queue";
 import { QUEUED_CUT_REASON } from "../xiongbao-account/sign-in";
 import { isEndpointRefusal } from "./endpoint";
 import { HANDOFF_KIND } from "./handoff";
-import { voidedAt, whyNotRun, workVoided } from "./lifecycle";
+import { voidedAt, voidedWhy, whyNotRun, workVoided } from "./lifecycle";
 
 /** What a hop carries, as `handoff.ts` wrote it. */
 export type HandoffWork = {
@@ -566,6 +566,9 @@ export function createHandoffRunner(options: {
           /** It is not void, however long its person was out. */
           const kept =
             home && !(await answerIsShared?.(work).catch(() => false));
+          const tries = Array.from({ length: item.attempts }, (_, at) =>
+            steadyRunId(HANDOFF_KIND, item.key, at + 1),
+          );
           const runId = steadyRunId(HANDOFF_KIND, item.key, item.attempts);
           // One put back after it had begun, to be told of, is no such try (`givenUpAtCut`).
           const notBegun = async () => {
@@ -575,7 +578,7 @@ export function createHandoffRunner(options: {
           const deliverHop = async () => {
             // A hop to a Bot its person paused, or of somebody whose account was disabled, is dropped, not
             // delivered, and recorded as such. See agents/lifecycle.ts.
-            const refused = await whyNotRun(work.actorId, work.toBotId);
+            let refused = await whyNotRun(work.actorId, work.toBotId);
             // New terms to agree to since it was claimed: it stays, and goes on once they are.
             if (refused === CONSENT_DUE_MESSAGE) {
               ours.delete(item.key);
@@ -595,6 +598,8 @@ export function createHandoffRunner(options: {
               if (refused === VOIDED_REASON) {
                 if (kept) return waitForThem(report, item.key);
                 await notBegun();
+                // A try before this one may have done something.
+                refused = await voidedWhy(work.actorId, ...tries);
               }
               await notDelivered(report, work, item, refused);
               return;
@@ -757,7 +762,7 @@ export function createHandoffRunner(options: {
                   report,
                   work,
                   item,
-                  VOIDED_REASON,
+                  await voidedWhy(work.actorId, ...tries),
                   startedAt,
                 );
                 return;

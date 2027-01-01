@@ -1540,12 +1540,12 @@ export function createAcpTurnStarter(options: {
       ) {
         // Ended last: whatever fails before it leaves the turn queued, to be found void again.
         await runAsTenant("platform", () =>
-          database.transaction((tx) => sayTurnsVoid(tx, [row])),
+          database.transaction((tx) => sayTurnsVoid(tx, row.tenantId, [row])),
         );
         await options.abandoned?.(row, runRef, "void");
         await turns.setStatus(row.tenantId, row.turnId, "cancelled");
         await runAsTenant("platform", () =>
-          dropQueuedTurns(database, [row.turnId]),
+          dropQueuedTurns(database, row.tenantId, [row.turnId]),
         );
         return false;
       }

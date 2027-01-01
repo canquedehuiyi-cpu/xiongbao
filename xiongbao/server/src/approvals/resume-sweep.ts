@@ -38,7 +38,7 @@ import {
   TenantContextError,
 } from "../tenant/context";
 import { stoppedInQueue, withQueuedSignIn } from "../tenant/sign-in-frame";
-import { reasonWithOthers } from "../tenant/void-actions";
+import { reasonsOfWork, reasonWithOthers } from "../tenant/void-actions";
 import {
   dispatchWaitsNoMore,
   endGroupWaiting,
@@ -887,14 +887,12 @@ export function createApprovalResumeTick(deps: {
                 database,
                 input.ownerUserId,
                 approval,
-                voided
-                  ? await reasonWithOthers(
-                      database,
-                      input.ownerUserId,
-                      approval,
-                      voided,
-                    )
-                  : VOIDED_REASON,
+                await reasonWithOthers(
+                  database,
+                  input.ownerUserId,
+                  approval,
+                  voided ?? VOIDED_REASON,
+                ),
                 // Another action of the same work may have been done: what says so is not taken back.
                 voided ? undefined : [VOIDED_REASON],
               );
@@ -905,10 +903,13 @@ export function createApprovalResumeTick(deps: {
               );
               if (!voided) {
                 const { runId } = action.continuation ?? {};
-                if (runId)
-                  await runAsTenant("platform", () =>
-                    dispatchWaitsNoMore(database, [runId]),
-                  );
+                if (!runId) return;
+                const did = await reasonsOfWork(database, input.ownerUserId, [
+                  runId,
+                ]);
+                await runAsTenant("platform", () =>
+                  dispatchWaitsNoMore(database, [runId], did),
+                );
                 return;
               }
               if (inGroup) {

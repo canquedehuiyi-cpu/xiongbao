@@ -5,6 +5,7 @@ import { cleanup, render } from "@testing-library/react";
 import {
   APPROVAL_ACCESS_REVOKED,
   VOIDED_REASON,
+  VOIDED_STEP,
 } from "@xiongbao/shared/voided-work";
 import { InlineApproval } from "@/components/approvals/inline-approval";
 import { settleReactWork } from "./settle-react-work";
@@ -170,7 +171,7 @@ test("账号停用时还没办的：写已作废和怎么办，批准过的也�
   ] as const) {
     const view = drawFresh(call);
     expect(await view.findByText(`已作废：保存文件 ${path}`)).toBeDefined();
-    expect(view.getByText(VOIDED_REASON)).toBeDefined();
+    expect(view.getByText(VOIDED_STEP)).toBeDefined();
     expect(view.queryByText(/已允许/)).toBeNull();
     expect(view.queryByRole("button")).toBeNull();
     cleanup();
