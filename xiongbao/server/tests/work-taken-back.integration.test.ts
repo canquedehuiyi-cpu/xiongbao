@@ -2026,6 +2026,82 @@ test("「暂不」 and another computer picked leave alone what is asked for aft
   expect(here.ran).toEqual(["echo later"]);
 });
 
+test("another computer picked in one conversation takes along what the employee had waiting for the old one in the others", async () => {
+  const here = await world("moved-all");
+  const second = { botId: here.botId, threadId: randomUUID() };
+  await here.as(() =>
+    database.insert(threads).values({
+      id: second.threadId,
+      agentId: here.botId,
+      messagesSnapshot: [],
+    }),
+  );
+  const pick = (deviceId: string) =>
+    store.goesOn(here.tenant, {
+      card: `card-${deviceId}`,
+      conversation: here.channelId,
+      deviceId,
+      choose: false,
+      byItself: false,
+    });
+  const runId = await here.turn(second.threadId);
+  await here.asks("echo elsewhere", { in: second, runId });
+  await here.asks("echo beside", { in: here.beside });
+  await pick("new");
+  // Told at once, not when the old one comes back, which may be never.
+  await poll(async () => (await here.told(second.threadId)).length === 1);
+  expect(await here.told(second.threadId)).toEqual([
+    voided("echo elsewhere", "moved"),
+  ]);
+  // Asked for before, and only now on its way to the old one.
+  expect(
+    await outcome(here.asks("echo on-its-way", { in: second, runId })),
+  ).toBe(notDone("moved"));
+  // Picked again, that turn goes on there.
+  await pick(here.target.deviceId);
+  expect(await outcome(here.asks("echo back", { in: second, runId }))).toBe(
+    "queued",
+  );
+  here.comesOnline();
+  await poll(async () => (await queue.pending(here.target)) === 0);
+  expect(here.ran).toEqual(["echo beside", "echo back"]);
+});
+
+test("the owner picks another computer: what a colleague had waiting for the old one is not done there, and their turn goes on on the new one", async () => {
+  const here = await world("moved-owner");
+  const colleague = await world("moved-colleague");
+  await colleague.as(() =>
+    database
+      .update(threads)
+      .set({ agentId: here.botId })
+      .where(eq(threads.id, colleague.threadId)),
+  );
+  const theirs = {
+    runId: await colleague.turn(colleague.threadId, here.botId),
+    in: { botId: here.botId, threadId: colleague.threadId },
+    person: colleague.tenant,
+  };
+  const pick = (deviceId: string) =>
+    store.goesOn(here.tenant, {
+      card: `card-${deviceId}`,
+      conversation: here.channelId,
+      deviceId,
+      choose: false,
+      byItself: false,
+    });
+  const told = () => here.told(colleague.threadId, colleague.tenant);
+  await here.asks("echo asked", theirs);
+  await pick("new");
+  await poll(async () => (await told()).length === 1);
+  // Which computer the owner uses is not the colleague's to read.
+  expect(await told()).toEqual([voided("echo asked", "withdrawn")]);
+  expect(await outcome(here.asks("echo before", theirs))).toBe(
+    notDone("withdrawn"),
+  );
+  await pick(here.target.deviceId);
+  expect(await outcome(here.asks("echo on-picked", theirs))).toBe("queued");
+});
+
 /** A subagent's model: its first step runs a command, its second says so. */
 class Scripted extends AbstractAgent {
   constructor(private readonly command: string) {

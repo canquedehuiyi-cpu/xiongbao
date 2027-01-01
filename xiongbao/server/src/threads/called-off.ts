@@ -129,7 +129,7 @@ type Scope =
   | `thread:${string}`
   | `turn:${string}`
   | `computer:${string}`
-  /** An employee's work moved to another computer, all of it: read by {@link lastMove} alone. */
+  /** An employee moved to another computer, with all of their work ({@link lastMove}). */
   | `moved:${string}`
   | `goal:${string}`
   | `routine:${string}`
@@ -419,6 +419,9 @@ export async function calledOff(
   // What they said on the computer's card a card asks about itself (`goesOn` in `devices/store.ts`).
   if (about !== "speaking" && about !== "answered" && !work.noComputer)
     scopes.push(`computer:${threadId}`);
+  // An approved one is asked about again instead ({@link movedOff}).
+  if ((about === "waiting" || about === "running") && !work.noComputer)
+    scopes.push(`moved:${agentId}`);
   const keys = scopes.map((scope) => sql`${keyOf(tenantId, scope)}`);
   /** It would begin by itself: not a turn going on, nor a card that speaks. */
   const begins =

@@ -14,7 +14,6 @@ import {
 import type { QuotaService } from "../quota/limits";
 import { accessNotRevoked, isAccessRevoked } from "../tenant/access";
 import { runAsTenant } from "../tenant/context";
-import { writeTakenBack } from "../threads/called-off";
 import { stillStands, type WatchedTurn } from "../threads/last-turn";
 import type { DispatchTarget } from "./channel";
 import { dropWaiting, giveUpWaiting } from "./queue";
@@ -875,18 +874,13 @@ export function createDeviceStore(
           if (going.choose) await pick(transaction, tenantId, deviceId);
           // It is done on this one now: not on the one it waited for as well, when that comes back.
           const asked = await threadsIn(transaction, tenantId, conversation);
+          const agentIds = [...new Set(asked.map((thread) => thread.agentId))];
           const givenUp = await giveUpWaiting(transaction, tenantId, {
             cardIn: asked.map((thread) => thread.id),
             deviceId,
+            // Where they have one for all, that one is kept (`pick`); else each employee's own is.
+            moved: going.choose ? [] : agentIds,
           });
-          const agentIds = [...new Set(asked.map((thread) => thread.agentId))];
-          // Where they have one for all, that one is kept (`pick`); else each employee's own is.
-          if (!going.choose)
-            for (const agentId of agentIds)
-              await writeTakenBack(transaction, tenantId, `moved:${agentId}`, {
-                why: "moved",
-                deviceId,
-              });
           return { answer, givenUp, agentIds };
         }),
       );
