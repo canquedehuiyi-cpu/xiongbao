@@ -27,6 +27,7 @@ import {
 import {
   type AcpTurnStarter,
   acpPermissionRequestOf,
+  createAcpGroupTurn,
   createAcpSessionHints,
   createAcpTurnStarter,
   deviceAcpAgentFor,
@@ -2498,6 +2499,15 @@ describe("an external employee, end to end", () => {
       expect(said.split("改了一处。")).toHaveLength(2);
     }, 60_000);
 
+  /** Long enough ago that what is asked of it now waits for it. */
+  const lastSeenLongAgo = (hirer: AgentActor) =>
+    runAsTenant(hirer.id, () =>
+      database
+        .update(registeredDevices)
+        .set({ lastSeenAt: new Date(Date.now() - OFFLINE_AFTER_MS - 1_000) })
+        .where(eq(registeredDevices.tenantId, hirer.id)),
+    );
+
   const cardOf = (hirer: AgentActor, runId: string) =>
     runAsTenant(hirer.id, async () => {
       const [card] = await database
@@ -2508,13 +2518,16 @@ describe("an external employee, end to end", () => {
     });
 
   /** The first of its messages, handed over with `@` in another conversation, at work on the computer. */
-  const handedOver = async (steps: FakeStep[]) => {
+  const handedOver = async (
+    steps: FakeStep[],
+    second: FakeStep[] = [{ update: chunk("第二件做完了。") }],
+  ) => {
     const hirer = await person();
     const device = await computer(hirer);
     const d = await deployment(hirer, device, {
       script: {
         ...SCRIPT,
-        turns: [{ steps }, { steps: [{ update: chunk("第二件做完了。") }] }],
+        turns: [{ steps }, { steps: second }],
       },
       turnTimeoutMs: LIMIT_MS,
       dispatched: true,
@@ -2541,7 +2554,7 @@ describe("an external employee, end to end", () => {
         });
         return lines.map(({ kind }) => kind);
       });
-    return { hirer, d, agentId, threadId, ...job, said, events };
+    return { hirer, device, d, agentId, threadId, ...job, said, events };
   };
 
   test("handed over with @, done in its time on a computer that was away and is back only after it: it counts as done", async () => {
@@ -2623,12 +2636,7 @@ describe("an external employee, end to end", () => {
     const device = await computer(hirer);
     const d = await deployment(hirer, device, { dispatched: true });
     const agentId = await hire(d, device);
-    await runAsTenant(hirer.id, () =>
-      database
-        .update(registeredDevices)
-        .set({ lastSeenAt: new Date(Date.now() - OFFLINE_AFTER_MS - 1_000) })
-        .where(eq(registeredDevices.id, device.id)),
-    );
+    await lastSeenLongAgo(hirer);
     const threadId = `${prefix}-thread-${randomUUID().slice(0, 8)}`;
     const job = await d.dispatch(agentId, threadId, "修一下登录页");
     await job.ran;
@@ -2639,6 +2647,135 @@ describe("an external employee, end to end", () => {
       tracked: true,
       lastError: LEFT_WORK.unstarted,
     });
+  }, 60_000);
+
+  for (const why of ["removed", "lost"] as const)
+    test(`asked for more in the group, on the same card, its time up while its computer is away, and it is ${why}: the card says that it stopped`, async () => {
+      const job = await handedOver(
+        [
+          { update: chunk("在做。") },
+          { sleepMs: 400 },
+          { update: chunk("第一件先到这里。") },
+        ],
+        talkingFor(6_000),
+      );
+      const { d, hirer, agentId, threadId, runId } = job;
+      await job.ran;
+      await until(
+        async () => (await cardOf(hirer, runId))?.activeRunRef === null,
+        "its first round to be over",
+      );
+      await createAcpGroupTurn({
+        turns: d.turns,
+        relay: d.relay,
+        channel: { isReachable: () => true },
+        employeeFor: (id) =>
+          runAsTenant(hirer.id, () => loadDeviceAcpEmployee(database, id)),
+      })({
+        agentId,
+        threadId,
+        instruction: "再改一下",
+        runId: `${prefix}-group-${randomUUID().slice(0, 8)}`,
+      });
+      await until(
+        async () => (await cardOf(hirer, runId))?.activeRunRef !== null,
+        "its second round",
+      );
+      await until(
+        async () =>
+          (await d.turnRows(agentId)).some(
+            ({ status }) => status === "running",
+          ),
+        "the work",
+      );
+      d.disconnect();
+      await job.said(AWAY);
+      if (why === "removed") await d.remove();
+      else await d.connect({ restarted: true });
+      await job.said(LEFT_WORK[why]);
+      await until(
+        async () => (await cardOf(hirer, runId))?.lastError === LEFT_WORK[why],
+        "the card to say so",
+      );
+      expect((await cardOf(hirer, runId))?.activeRunRef).toBeNull();
+    }, 60_000);
+
+  test("its computer is back after a restart, without it, and so is the server: the round the gone server left on its card is over too", async () => {
+    const { d, hirer, device, agentId, runId, events } = await handedOver(
+      talkingFor(6_000),
+    );
+    d.disconnect();
+    const after = await deployment(hirer, device, {
+      computer: d.computer,
+      dispatched: true,
+    });
+    await after.connect({ restarted: true });
+    await until(
+      async () => (await events()).includes("run_failed"),
+      "the card to say so",
+    );
+    expect((await after.turnRows(agentId))[0]?.status).toBe("interrupted");
+    expect(await cardOf(hirer, runId)).toMatchObject({
+      lastError: LEFT_WORK.lost,
+      activeRunRef: null,
+    });
+  }, 60_000);
+
+  test("its time is up while its computer is away, and its person cancels it: its card has no round on any more, and nothing is said to have failed", async () => {
+    const job = await handedOver(talkingFor(6_000));
+    const { d, hirer, agentId, threadId, runId } = job;
+    d.disconnect();
+    await job.ran;
+    await job.said(AWAY);
+    expect((await cardOf(hirer, runId))?.activeRunRef).not.toBeNull();
+    const [turn] = await d.turnRows(agentId);
+    const cancelled = await d.call(
+      "POST",
+      `/agents/external/${agentId}/turns/${turn?.turnId}/cancel`,
+    );
+    expect(cancelled.status).toBe(200);
+    await until(
+      async () => (await cardOf(hirer, runId))?.activeRunRef === null,
+      "its round to be over",
+    );
+    expect(await cardOf(hirer, runId)).toMatchObject({ lastError: null });
+    expect(await job.events()).not.toContain("run_failed");
+    // Taken away after that, it is no longer at anything.
+    await d.remove();
+    await Bun.sleep(200);
+    expect(await cardOf(hirer, runId)).toMatchObject({ lastError: null });
+    expect(JSON.stringify(await d.threadEvents(threadId))).not.toContain(
+      LEFT_WORK.removed,
+    );
+  }, 60_000);
+
+  test("handed in, and something more asked while its computer is away, which is then taken away: said there, and not on the card that waits for its person", async () => {
+    const job = await handedOver([
+      { update: chunk("在做。") },
+      { sleepMs: 400 },
+      { update: changed("src/login.ts", "edit-1") },
+      { update: chunk("第一件做完了。") },
+    ]);
+    const { d, hirer, agentId, threadId, runId } = job;
+    await job.ran;
+    await until(
+      async () => (await cardOf(hirer, runId))?.status === "awaiting_review",
+      "it to be handed in",
+    );
+    d.disconnect();
+    await lastSeenLongAgo(hirer);
+    const more = await d.say(agentId, threadId, "谢谢，顺便改一下说明", {
+      fromPage: true,
+    });
+    await until(() => more.state.done, "it to wait");
+    await d.remove();
+    await job.said(LEFT_WORK.unstarted);
+    await Bun.sleep(200);
+    expect(await cardOf(hirer, runId)).toMatchObject({
+      status: "awaiting_review",
+      lastError: null,
+    });
+    expect(await job.events()).not.toContain("run_failed");
   }, 60_000);
 
   for (const now of ["another round is on", "somebody else has"] as const)

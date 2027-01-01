@@ -170,10 +170,10 @@ export type AcpClosedTurn = {
   runRef?: string;
   status: AcpTurnRow["status"];
   /**
-   * What ended it, where neither its person nor the computer did: its computer was taken away while it was
-   * at work (`removed`) or still waiting (`unstarted`), or is back without it (`lost`).
+   * What ended it, where the computer did not: its person cancelled it, its computer was taken away while it
+   * was at work (`removed`) or still waiting (`unstarted`), or is back without it (`lost`).
    */
-  why?: "removed" | "unstarted" | "lost";
+  why?: "cancelled" | "removed" | "unstarted" | "lost";
 };
 
 /** A deadline for one job of a device's chain (see the header). */
@@ -1079,12 +1079,8 @@ export function createAcpRelay(deps: AcpRelayDeps): AcpRelay {
         // On the device already (or being started there): it is told to stop.
         if (row.status !== "queued")
           cancelOnDevice(target, turn, again && !stopping.has(turnId));
-        await endCancelled(
-          turn,
-          leaving
-            ? { why: row.status === "queued" ? "unstarted" : "removed" }
-            : {},
-        );
+        const gone = row.status === "queued" ? "unstarted" : "removed";
+        await endCancelled(turn, { why: leaving ? gone : "cancelled" });
         return turn.status === "cancelled" ? "cancelled" : "over";
       },
       false,
