@@ -55,6 +55,8 @@ function runner(options?: {
   onSettled?: () => Promise<void>;
   /** What the asking conversation answers when it is told that a hop was given up. */
   sayStopped?: () => Promise<boolean>;
+  /** Whether the computer of the one asked was removed or somebody else's since. */
+  computerChanged?: () => Promise<boolean>;
 }) {
   const calls: Array<{ verb: string; key: string; owner?: string }> = [];
   const events: string[] = [];
@@ -176,6 +178,7 @@ function runner(options?: {
         said.push(line);
         return (await options?.sayStopped?.()) ?? true;
       },
+      computerChanged: options?.computerChanged,
       delivery: {
         deliver: async ({ work, message, shown, assertion }) => {
           delivered.push({ message, assertion });
@@ -610,6 +613,34 @@ describe("a hop that failed for good", () => {
       configureQueuedSignIn({});
     }
   });
+
+  for (const [what, error, told, uncounted] of [
+    ["was being done", new Error("The run was stopped."), "请先核对", false],
+    ["could not begin", new ThreadBusyError("busy"), "还没开始", true],
+  ] as const)
+    test(`a hop that ${what} as its computer changed, and the asking conversation is mid-run: put back, and what is said later is so still`, async () => {
+      let changed = false;
+      const {
+        runner: sweeper,
+        released,
+        said,
+        reasons,
+      } = runner({
+        deliver: async () => {
+          changed = true;
+          throw error;
+        },
+        computerChanged: async () => changed,
+        sayStopped: async () => false,
+      });
+      await sweeper.sweep();
+      expect(said).toEqual([
+        expect.objectContaining({ text: expect.stringContaining(told) }),
+      ]);
+      // Counted where it had begun: the next claim then says so too.
+      expect(released.map((each) => each.uncounted)).toEqual([uncounted]);
+      expect(reasons).toEqual([]);
+    });
 
   test("an answer given before the cut is still carried home", async () => {
     configureQueuedSignIn({ stoppedAtCut: async () => true });
