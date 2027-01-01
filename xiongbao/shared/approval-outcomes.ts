@@ -93,15 +93,20 @@ export const UNANSWERED = notRun(
   "no result came back for this call before the conversation moved on.",
 );
 
+/** 没有人答的一步，发出去以前替它补上的那三句。补的时候都是猜的，所以真正的答案一到就让位。 */
+export const isFilledIn = (content: unknown): boolean =>
+  content === UNANSWERED ||
+  content === NO_ANSWER_YET ||
+  content === NOT_RUN_WHILE_WAITING;
+
 /**
  * 一条答复有没有说出这一步的结果。没说的有两种：占着位置的（SDK 记的空答复、等本人决定时的 `{waiting: true}`），
- * 和发出去以前补上的那两句。真正的答案一到，它们都让位；它们从来不顶掉真正的答案。
+ * 和发出去以前补上的那三句。真正的答案一到，它们都让位；它们从来不顶掉真正的答案。
  *
  * 空答复有时就是答案（只画一张卡片的工具），所以只有一条时，空的照旧算数；要比较两条时才问这里。
  */
 export function saysNothingOfTheStep(content: unknown): boolean {
-  if (content === "" || content === UNANSWERED || content === NO_ANSWER_YET)
-    return true;
+  if (content === "" || isFilledIn(content)) return true;
   if (typeof content !== "string" || !content.startsWith("{")) return false;
   try {
     const parsed: unknown = JSON.parse(content);

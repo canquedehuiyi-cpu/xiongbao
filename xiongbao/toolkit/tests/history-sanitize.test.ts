@@ -1,6 +1,10 @@
 import { describe, expect, test } from "bun:test";
 import type { Message } from "@ag-ui/client";
-import { NO_ANSWER_YET, UNANSWERED } from "@xiongbao/shared/approval-outcomes";
+import {
+  NO_ANSWER_YET,
+  NOT_RUN_WHILE_WAITING,
+  UNANSWERED,
+} from "@xiongbao/shared/approval-outcomes";
 import {
   callsWithoutResult,
   sanitizeSeededHistory,
@@ -301,6 +305,7 @@ describe("a call answered elsewhere survives", () => {
   test.each([
     ["there was none yet", NO_ANSWER_YET],
     ["none came back", UNANSWERED],
+    ["it was not run", NOT_RUN_WHILE_WAITING],
     ["nothing at all", ""],
   ])("the real answer takes the place of the one that said %s", (_n, said) => {
     const rows = history([

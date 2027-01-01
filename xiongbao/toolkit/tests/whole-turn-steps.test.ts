@@ -295,8 +295,19 @@ test("a tool's picture is shown to the model, and the approval a tool asks for n
  * 对话；以前停下以后才做完的，结果就丢了，接着说的那一轮说它「没有执行，需要就再做一遍」。
  */
 describe("a step done beside the one that stopped for the person", () => {
-  const stopping = (draft: () => Promise<unknown>, asksAfterMs: number) => {
-    const tool = (name: string, execute: () => Promise<unknown>) => ({
+  const stopping = (
+    draft: () => Promise<unknown>,
+    asksAfterMs: number,
+    {
+      draftOnlyReads = false,
+      slow,
+    }: { draftOnlyReads?: boolean; slow?: () => Promise<unknown> } = {},
+  ) => {
+    const tool = (
+      name: string,
+      execute: () => Promise<unknown>,
+      onlyReads = false,
+    ) => ({
       name,
       description: name,
       parameters: parametersFor({ type: "object", properties: {} } as never),
@@ -307,6 +318,7 @@ describe("a step done beside the one that stopped for the person", () => {
           context?.toolCallId,
           undefined,
           execute,
+          onlyReads,
         ),
     });
     const agent = new BuiltInAgentWithSaneHistory(
@@ -323,7 +335,11 @@ describe("a step done beside the one that stopped for the person", () => {
             stream: new ReadableStream({
               start(controller) {
                 controller.enqueue({ type: "stream-start", warnings: [] });
-                for (const toolName of ["draft", "send"])
+                for (const toolName of [
+                  "draft",
+                  "send",
+                  ...(slow ? ["slow"] : []),
+                ])
                   controller.enqueue({
                     type: "tool-call",
                     toolCallId: `call-${toolName}`,
@@ -343,7 +359,8 @@ describe("a step done beside the one that stopped for the person", () => {
         prompt: "Work.",
         maxSteps: 3,
         tools: [
-          tool("draft", draft),
+          tool("draft", draft, draftOnlyReads),
+          ...(slow ? [tool("slow", slow)] : []),
           tool("send", async () => {
             await Bun.sleep(asksAfterMs);
             throw new HeadlessToolSuspension("Waiting for the person.", {
@@ -359,6 +376,10 @@ describe("a step done beside the one that stopped for the person", () => {
     agent.setMessages([{ id: "ask", role: "user", content: "Write, send." }]);
     return agent;
   };
+  const results = (agent: BuiltInAgentWithSaneHistory) =>
+    agent.messages.flatMap((message) =>
+      message.role === "tool" ? [[message.toolCallId, message.content]] : [],
+    );
 
   test.each([
     ["before it stopped", 0, 60],
@@ -395,10 +416,42 @@ describe("a step done beside the one that stopped for the person", () => {
       throw new Error("the mailbox is full");
     }, asksAfter);
     await run(agent);
-    expect(
-      agent.messages.flatMap((message) =>
-        message.role === "tool" ? [[message.toolCallId, message.content]] : [],
-      ),
-    ).toEqual([["call-draft", said]]);
+    expect(results(agent)).toEqual([["call-draft", said]]);
+  });
+
+  test("a step that only reads, broken off by the stop, is left to be read again", async () => {
+    const agent = stopping(
+      async () => {
+        await Bun.sleep(60);
+        throw new Error("stopped");
+      },
+      0,
+      { draftOnlyReads: true },
+    );
+    await run(agent);
+    expect(results(agent)).toEqual([]);
+  });
+
+  /** 停下来等本人，旁边还有一步在做，这一轮就还没结束；这时按「停止」，做完的那步不能又说成没做。 */
+  test("stopped by the person while a step beside it still runs, what was done is kept and what was begun is not told as not run", async () => {
+    let finish = () => {};
+    const agent = stopping(async () => ({ id: "draft-1" }), 20, {
+      slow: () =>
+        new Promise((resolve) => {
+          finish = () => resolve("late");
+        }),
+    });
+    const running = run(agent);
+    await Bun.sleep(80);
+    agent.abortRun();
+    await running;
+    const told = [
+      ["call-draft", '{"id":"draft-1"}'],
+      ["call-slow", OUTCOME_UNKNOWN],
+    ];
+    expect(results(agent)).toEqual(told);
+    finish();
+    await Bun.sleep(10);
+    expect(results(agent)).toEqual(told);
   });
 });

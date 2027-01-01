@@ -28,7 +28,10 @@ type NativeRun = {
   input: RunAgentInput;
   waiting?: HeadlessToolSuspension;
   pending: Set<Promise<unknown>>;
-  /** 做完了、流里还没有说出来的那几步，各自的结果。停下以后才做完的，由 `suspend` 放进对话。 */
+  /**
+   * 已经动手、流里还没有说出结果的那几步，各自现在该怎么说：做完了的是它的结果，还在做的是「结果不明」。停下来等本人
+   * 以后流就断了，由 `suspend` 放进对话；等的时候被停止，由 `abort` 放。
+   */
   results: Map<string, () => string>;
   abort(): void;
   /**
@@ -104,6 +107,8 @@ export async function executeNativeApprovalTool<T>(
   toolCallId: string | undefined,
   initiator: AuditInitiator | undefined,
   execute: () => Promise<T>,
+  /** 这一步只读，不改东西：半路断了，再读一次就是，不用说「结果不明」。 */
+  onlyReads = false,
 ): Promise<T> {
   const run = nativeRuns.getStore();
   if (!run || !toolCallId) return execute();
@@ -131,6 +136,11 @@ export async function executeNativeApprovalTool<T>(
     forwardedProps: run.input.forwardedProps,
     initiator,
   };
+  const halfWay = () => {
+    if (onlyReads) run.results.delete(toolCallId);
+    else run.results.set(toolCallId, () => OUTCOME_UNKNOWN);
+  };
+  halfWay();
   const pending = Promise.resolve()
     .then(() => withApprovalContext(continuation, execute))
     .then(
@@ -139,14 +149,14 @@ export async function executeNativeApprovalTool<T>(
         return output;
       },
       (error) => {
-        /*
-         * 停下时流一断，旁边还在做的步骤也收到停止信号。之后才报的错可能就是被它打断的，做没做成说不准。
-         */
-        const text = run.waiting
-          ? OUTCOME_UNKNOWN
-          : `Error: ${error instanceof Error ? error.message : String(error)}`;
-        if (!(error instanceof HeadlessToolSuspension))
+        if (error instanceof HeadlessToolSuspension)
+          run.results.delete(toolCallId);
+        // 停下时流一断，旁边还在做的步骤也收到停止信号。之后才报的错可能就是被它打断的，做没做成说不准。
+        else if (run.waiting) halfWay();
+        else {
+          const text = `Error: ${error instanceof Error ? error.message : String(error)}`;
           run.results.set(toolCallId, () => text);
+        }
         throw error;
       },
     );
@@ -263,11 +273,29 @@ class NativeApprovalMiddleware extends Middleware {
           // A log line that cannot be written is not a reason to fail the call.
         }
       };
+      /*
+       * 同一口气要的别的步骤，停下以后流已经断了，结果没有人说。不说，接着说的那一轮就告诉员工「没有执行，需要就再做
+       * 一遍」，同一封邮件会发两次。
+       */
+      const sayResults = () => {
+        for (const [toolCallId, text] of run.results)
+          subscriber.next({
+            type: EventType.TOOL_CALL_RESULT,
+            messageId: crypto.randomUUID(),
+            toolCallId,
+            role: "tool",
+            content: text(),
+          } as BaseEvent);
+        run.results.clear();
+      };
       const run: NativeRun = {
         input,
         pending: new Set(),
         results: new Map(),
-        abort: () => subscriber.complete(),
+        abort: () => {
+          if (run.waiting && !subscriber.closed) sayResults();
+          subscriber.complete();
+        },
         waitForCall(id, name) {
           if (captured.has(id)) return Promise.resolve(take(id));
           return new Promise<CallSnapshot>((resolve, reject) => {
@@ -325,18 +353,7 @@ class NativeApprovalMiddleware extends Middleware {
           subscription?.unsubscribe();
           await Promise.allSettled(run.pending);
           if (subscriber.closed) return;
-          /*
-           * 同一口气要的别的步骤，停下以后才做完的，流已经断了，结果没有人说。不说，接着说的那一轮就告诉员工
-           * 「没有执行，需要就再做一遍」，同一封邮件会发两次。
-           */
-          for (const [toolCallId, text] of run.results)
-            subscriber.next({
-              type: EventType.TOOL_CALL_RESULT,
-              messageId: crypto.randomUUID(),
-              toolCallId,
-              role: "tool",
-              content: text(),
-            } as BaseEvent);
+          sayResults();
           subscriber.next({
             type: EventType.CUSTOM,
             name: HEADLESS_WAITING_EVENT,

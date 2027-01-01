@@ -1438,7 +1438,7 @@ describe("a turn without a page hears what became of earlier steps", () => {
     ).toEqual(["u1", "a1", "t1", "u2", "a2"]);
   });
 
-  test("a turn whose conversation has every result asks nothing, and one that cannot ask runs as before", async () => {
+  test("a turn whose conversation has every result asks nothing, and one that cannot ask runs all the same", async () => {
     const healthy = harness({
       history: THREE_ROWS,
       stepAnswers: () => new Map(),
@@ -1455,7 +1455,12 @@ describe("a turn without a page hears what became of earlier steps", () => {
     expect(await broken.run()).toEqual({
       replyText: "Three things happened.",
     });
-    expect(told(broken.calls.runs[0]?.input.messages)).toEqual([]);
+    // 问不到，不等于没做：叫员工别重复，下一轮再问。
+    expect(told(broken.calls.runs[0]?.input.messages)).toEqual([
+      ["mail", NO_ANSWER_YET],
+      ["save", NO_ANSWER_YET],
+      ["look", NO_ANSWER_YET],
+    ]);
   });
 
   const step = (id: string) => ({
@@ -1717,7 +1722,13 @@ describe("a turn picked up after the person decides one of several steps", () =>
           toolCalls: asked.map((id) => ({
             id,
             name: "computer_type",
-            args: id === "call_note" ? '{"text":"Hel' : "{}",
+            // 没有参数的工具，有的模型只传来空串；它已经做了，就不算写了一半。
+            args:
+              id === "call_note"
+                ? '{"text":"Hel'
+                : id === "call_email"
+                  ? ""
+                  : "{}",
           })),
         },
         {

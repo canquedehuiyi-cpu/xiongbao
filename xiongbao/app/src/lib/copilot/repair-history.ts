@@ -1,5 +1,9 @@
 import type { Message } from "@ag-ui/core";
-import { NO_ANSWER_YET, UNANSWERED } from "@xiongbao/shared/approval-outcomes";
+import {
+  isFilledIn,
+  NO_ANSWER_YET,
+  UNANSWERED,
+} from "@xiongbao/shared/approval-outcomes";
 import { newId } from "../new-id";
 import { isStandIn, withoutWaitingPlaceholders } from "./approval-context";
 import { isServerHeldTool } from "./server-computer-tools";
@@ -17,10 +21,6 @@ function isToolResult(message: Message): message is Message & ToolResult {
   return message.role === "tool" && "toolCallId" in message;
 }
 
-/** 发出去以前补上的那两句：真正的答案可能在它们之后才到，所以它们从来不排在真正的答案前面。 */
-const filledIn = (content: unknown): boolean =>
-  content === UNANSWERED || content === NO_ANSWER_YET;
-
 /**
  * These messages without what only stood in for an answer: the placeholders of held steps, and each
  * {@link UNANSWERED} or `NO_ANSWER_YET` whose call has its real answer by now.
@@ -32,18 +32,18 @@ function withoutSuperseded<M extends Message>(given: ReadonlyArray<M>): M[] {
   const messages = withoutWaitingPlaceholders(given);
   const answered = new Set<string>();
   for (const message of messages)
-    if (isToolResult(message) && !filledIn(message.content))
+    if (isToolResult(message) && !isFilledIn(message.content))
       answered.add(message.toolCallId);
   return messages.filter(
     (message) =>
       !isToolResult(message) ||
-      !filledIn(message.content) ||
+      !isFilledIn(message.content) ||
       !answered.has(message.toolCallId),
   );
 }
 
 /**
- * 这条答复是不是还在等真正的答案：补上的那两句都是，除非那一步服务器说过没有问过本人（`neverAsked`）。那样的步骤
+ * 这条答复是不是还在等真正的答案：补上的那三句都是，除非那一步服务器说过没有问过本人（`neverAsked`）。那样的步骤
  * 补过「没有执行」就到此为止，不然有过一次中断的对话，以后每句话都要先等着重问一遍。
  */
 const stillOpen = (
@@ -51,7 +51,7 @@ const stillOpen = (
   neverAsked: ReadonlySet<string>,
 ): boolean =>
   message.content === NO_ANSWER_YET ||
-  (message.content === UNANSWERED && !neverAsked.has(message.toolCallId));
+  (isFilledIn(message.content) && !neverAsked.has(message.toolCallId));
 
 /**
  * The tool calls in these messages that nothing here answers yet. A held step's stand-in is not an
@@ -194,14 +194,16 @@ export function repairUnansweredToolCalls(
   const filling = ({ toolCallId, content }: Message & ToolResult) => {
     const known = asked.get(toolCallId);
     if (known !== undefined) return known ?? NO_ANSWER_YET;
-    return neverAsked.has(toolCallId) && !serverHeld.has(toolCallId)
+    return content === NO_ANSWER_YET &&
+      neverAsked.has(toolCallId) &&
+      !serverHeld.has(toolCallId)
       ? UNANSWERED
       : content;
   };
   const messages = withoutSuperseded(given).filter(
     (message) =>
       !isToolResult(message) ||
-      !filledIn(message.content) ||
+      !isFilledIn(message.content) ||
       message.content === filling(message),
   );
   const changed = messages.length !== given.length;

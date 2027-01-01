@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import type { Message } from "@ag-ui/core";
 import {
   NO_ANSWER_YET,
+  NOT_RUN_WHILE_WAITING,
   OUTCOME_UNKNOWN,
 } from "@xiongbao/shared/approval-outcomes";
 import {
@@ -268,6 +269,7 @@ describe("a step held for the person, who says something else first", () => {
   test.each([
     ["no answer yet", NO_ANSWER_YET],
     ["no result came back", UNANSWERED],
+    ["it was not run", NOT_RUN_WHILE_WAITING],
   ])(
     "the real answer, when it comes, takes the place of %s beside its call",
     (_name, filledIn) => {
@@ -344,6 +346,7 @@ describe("a step held for the person, who says something else first", () => {
   test.each([
     ["the sentence filled in before", NO_ANSWER_YET],
     ['an earlier "run it again"', UNANSWERED],
+    ["the one of a turn that went on", NOT_RUN_WHILE_WAITING],
     ["the SDK's empty one", ""],
   ])(
     "once the server knows how a step ended, %s gives way to it",
@@ -363,6 +366,20 @@ describe("a step held for the person, who says something else first", () => {
       ).toEqual(["a1", saved.content, "u2"]);
     },
   );
+
+  test("a step that was not run while another waited keeps saying so, and is asked about only once", () => {
+    const local = [save, answer("t1", NOT_RUN_WHILE_WAITING), said];
+    const neverAsked = new Set(["c1"]);
+    expect([...unansweredToolCalls(local as Message[])]).toEqual(["c1"]);
+    expect([...unansweredToolCalls(local as Message[], neverAsked)]).toEqual(
+      [],
+    );
+    expect(
+      contents(
+        repairUnansweredToolCalls(local as Message[], ids, { neverAsked }),
+      ),
+    ).toEqual(["a1", NOT_RUN_WHILE_WAITING, "u2"]);
+  });
 
   test("no answer yet is taken back for a step nobody was asked about, never for the computer's", () => {
     const neverAsked = new Set(["c1"]);

@@ -442,7 +442,7 @@ export function turnMessages(input: {
   };
 }
 
-/** 一步的参数写完整了没有：停下时流一断，后面那一步可能只写了一半。 */
+/** 一步的参数写完整了没有：停下时流一断，后面那一步可能只写了一半。有结果的不用问，它已经做了。 */
 function wholeCall({ function: { arguments: args } }: ToolCall): boolean {
   try {
     JSON.parse(args);
@@ -467,10 +467,20 @@ function withStoredSteps(
   const has = (message: Message) =>
     callsOf(message).some(({ id }) => id === toolCallId);
   const known = new Set(messages.flatMap(callsOf).map(({ id }) => id));
+  const done = new Map<string, Message>();
+  for (const message of stored)
+    if (
+      message.role === "tool" &&
+      !saysNothingOfTheStep(message.content) &&
+      !done.has(message.toolCallId)
+    )
+      done.set(message.toolCallId, message);
   const beside = stored
     .filter(has)
     .flatMap(callsOf)
-    .filter((call) => !known.has(call.id) && wholeCall(call));
+    .filter(
+      (call) => !known.has(call.id) && (done.has(call.id) || wholeCall(call)),
+    );
   const whole = beside.length
     ? messages.map((message) =>
         has(message)
@@ -481,18 +491,13 @@ function withStoredSteps(
           : message,
       )
     : messages;
-  const lacking = new Set(callsWithoutResult(whole));
-  lacking.delete(toolCallId);
-  const results = stored.filter(
-    (message) =>
-      message.role === "tool" &&
-      lacking.has(message.toolCallId) &&
-      !saysNothingOfTheStep(message.content),
+  const results = callsWithoutResult(whole).flatMap(
+    (id) => (id !== toolCallId && done.get(id)) || [],
   );
   return results.length ? [...whole, ...results] : whole;
 }
 
-/** `messages`，每一步的结果都在它的位置上；没有结果的，问 `ask`（`withAnswersInPlace`）。问不到就不补，这一轮照跑。 */
+/** `messages`，每一步的结果都在它的位置上；没有结果的，问 `ask`（`withAnswersInPlace`）。问不到就叫员工别重复，这一轮照跑。 */
 async function withStepAnswers(
   messages: Message[],
   settling: string | undefined,
@@ -506,6 +511,7 @@ async function withStepAnswers(
     if (calls.length) known = await ask(calls);
   } catch (error) {
     console.error("could not look up the answers of earlier steps", error);
+    known = new Map(calls.map((id) => [id, null]));
   }
   return withAnswersInPlace(messages, known);
 }
