@@ -351,7 +351,7 @@ async function freePort(): Promise<number> {
 const ADMIN_EMAIL = "g6-admin@example.test";
 const OTHER_EMAIL = "g6-other@example.test";
 /** What a conversation the signed-in account is not in renders as. */
-const UNREADABLE_CONVERSATION = "读不到这段会话。";
+const UNREADABLE_CONVERSATION = "找不到这段会话。";
 
 const PORT = Number(process.env.E2E_SERVER_PORT?.trim() || (await freePort()));
 const ORIGIN = `http://127.0.0.1:${PORT}`;

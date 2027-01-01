@@ -13,6 +13,7 @@ import {
   createDisposableTestDatabase,
   DISPOSABLE_DROP_TIMEOUT_MS,
   type DisposableTestDatabase,
+  testDatabaseUrl,
 } from "./support/database";
 
 const manual = await Bun.file(
@@ -254,7 +255,7 @@ test("恢复事务让未用的配对码失效并保留已消费记录，restore-
   ]);
 
   // Negative permission premise: the non-superuser, NOBYPASSRLS suite role must fail rather than return 0.
-  const appUrl = new URL(process.env.TEST_DATABASE_URL ?? "");
+  const appUrl = new URL(testDatabaseUrl());
   appUrl.pathname = `/${disposable.databaseName}`;
   const app = new SQL(appUrl.toString(), { max: 1 });
   try {

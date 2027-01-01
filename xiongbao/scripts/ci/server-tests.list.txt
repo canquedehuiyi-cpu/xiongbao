@@ -1071,12 +1071,15 @@ tests/void-after-action-more.integration.test.ts
 tests/void-after-action.integration.test.ts
 tests/void-after-earlier-action.integration.test.ts
 tests/void-carried-on.integration.test.ts
+tests/void-colleague-notice.integration.test.ts
 tests/void-external-queued.integration.test.ts
 tests/void-flow-fired.integration.test.ts
 tests/void-followed-parked.integration.test.ts
 tests/void-followed.integration.test.ts
 tests/void-goal-after-action.integration.test.ts
 tests/void-group-asked-again.integration.test.ts
+tests/void-group-blocked.integration.test.ts
+tests/void-group-sign-in.integration.test.ts
 tests/void-group-wait-handed-in.integration.test.ts
 tests/void-handed-in.integration.test.ts
 tests/void-handoff-answer.integration.test.ts

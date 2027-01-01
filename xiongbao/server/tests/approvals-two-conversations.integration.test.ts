@@ -186,3 +186,110 @@ describe("two conversations waiting for the person, on two computers", () => {
     expect(await run.ended()).toMatchObject({ status: "done" });
   });
 });
+
+describe("the person goes on with another of their computers while both wait", () => {
+  /** The server started again at no time, before the press, or after it. */
+  const restarts = ["never", "before", "after"] as const;
+  async function movedTo(
+    deviceId: "laptop" | "desktop",
+    from: "first" | "second",
+    restart: (typeof restarts)[number],
+    shared = false,
+  ) {
+    const d = await world(["laptop", "desktop"], {}, { shared });
+    const first = await d.conversation("one", "two");
+    const second = await d.conversation("three", "four");
+    expect(await asking(d)).toEqual(["laptop: one", "desktop: three"]);
+    if (restart === "before") d.restartWithTheOtherComputerFirst();
+    await d.goOnWith(from === "first" ? first : second, deviceId);
+    if (restart === "after") d.restartWithTheOtherComputerFirst();
+    return d;
+  }
+
+  test("the one they left does nothing it was asked for before: they are asked again, about the new one", async () => {
+    for (const restart of restarts) {
+      const d = await movedTo("desktop", "first", restart);
+      const [older] = await d.asked();
+      await d.answer(String(older?.id));
+      expect(d.ran).toEqual([]);
+      expect(await asking(d)).toEqual(["desktop: three", "desktop: one"]);
+      const allowed = await allowAll(d, (requests) => requests.at(-1));
+      // The other conversation was on the new one already, and is asked about nothing twice.
+      expect(allowed).toEqual([
+        "desktop: one",
+        "desktop: two",
+        "desktop: three",
+        "desktop: four",
+      ]);
+      expect(d.ran).toEqual(allowed);
+    }
+  });
+
+  test("also what the employee was doing in another conversation than the one they said it in", async () => {
+    for (const restart of restarts) {
+      const d = await movedTo("desktop", "second", restart);
+      const allowed = await allowAll(d, (requests) => requests[0]);
+      expect(allowed).toEqual([
+        "laptop: one",
+        "desktop: three",
+        "desktop: one",
+        "desktop: four",
+        "desktop: two",
+      ]);
+      // All of it but the first answer, which was about the laptop.
+      expect(d.ran).toEqual(allowed.slice(1));
+    }
+  });
+
+  test("the same with an employee they share with their team, which is not kept among their own", async () => {
+    const d = await movedTo("desktop", "first", "after", true);
+    const [older] = await d.asked();
+    await d.answer(String(older?.id));
+    expect(d.ran).toEqual([]);
+    expect(await asking(d)).toEqual(["desktop: three", "desktop: one"]);
+    const allowed = await allowAll(d, (requests) => requests.at(-1));
+    expect(allowed).toEqual([
+      "desktop: one",
+      "desktop: two",
+      "desktop: three",
+      "desktop: four",
+    ]);
+    expect(d.ran).toEqual(allowed);
+  });
+
+  test("moved back before they answer, what was asked about it is done there, and not asked again", async () => {
+    for (const restart of restarts) {
+      const d = await world(["laptop", "desktop"]);
+      const only = await d.conversation("one", "two");
+      await d.goOnWith(only, "desktop");
+      if (restart === "before") d.restartWithTheOtherComputerFirst();
+      await d.goOnWith(only, "laptop");
+      if (restart === "after") d.restartWithTheOtherComputerFirst();
+      const allowed = await allowAll(d, (requests) => requests[0]);
+      expect(allowed).toEqual(["laptop: one", "laptop: two"]);
+      expect(d.ran).toEqual(allowed);
+    }
+  });
+
+  test("what the employee is given next goes to the computer they chose, and after a restart as well", async () => {
+    for (const restart of restarts) {
+      const d = await movedTo("desktop", "first", restart);
+      await d.conversation("five");
+      expect((await asking(d)).at(-1)).toBe("desktop: five");
+    }
+  });
+
+  test("the computer they chose is taken away: the one they left still does nothing unasked", async () => {
+    for (const restart of restarts) {
+      const d = await movedTo("desktop", "first", restart);
+      d.remove("desktop");
+      const [older] = await d.asked();
+      await d.answer(String(older?.id));
+      expect(d.ran).toEqual([]);
+      expect(await asking(d)).toContain("laptop: one");
+      const again = (await d.asked()).at(-1);
+      await d.answer(String(again?.id));
+      expect(d.ran).toEqual(["laptop: one"]);
+    }
+  });
+});

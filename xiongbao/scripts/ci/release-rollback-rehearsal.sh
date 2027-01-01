@@ -202,14 +202,15 @@ expect "the group is there" before-upgrade "$(person list "$EMAIL")"
 person sign-up "$STOPPED"
 check_device_schema "the last release has the device and pairing tables"
 # At the backup boundary two live codes (one revoked after snapshot, one left untouched so restore itself
-# must invalidate it), one spent code, and one paired device exist.
+# must invalidate it), one spent code, and one paired device exist. An hour, so that they are still live
+# when a slow machine comes to the restore.
 owner_sql <<SQL
 INSERT INTO device_pair_codes (code, tenant_id, minted_by_user_id, expires_at)
-  SELECT v.code, u.id, u.id, now() + interval '10 minutes'
+  SELECT v.code, u.id, u.id, now() + interval '1 hour'
   FROM users u, (VALUES ('TESTWXYZ'), ('TESTKEEP')) AS v(code)
   WHERE u.email = '$EMAIL';
 INSERT INTO device_pair_codes (code, tenant_id, minted_by_user_id, expires_at, used_at, device_id)
-  SELECT 'TESTSPNT', id, id, now() + interval '10 minutes', now(), 'dev-before'
+  SELECT 'TESTSPNT', id, id, now() + interval '1 hour', now(), 'dev-before'
   FROM users WHERE email = '$EMAIL';
 INSERT INTO registered_devices (tenant_id, device_id, name, token_hash, paired_by_user_id)
   SELECT id, 'dev-before', 'rehearsal-device', 'rehearsal-token-hash', id
@@ -302,10 +303,12 @@ stop
 start "$R" "$NEW_IMAGE" "this tree starts on the restored volume"
 expect "every migration has run there too" "$FOLDER_LEDGER" "$(ledger)"
 expect "and the group is there" before-upgrade "$(person list "$EMAIL")"
-expect "revoked code reports unavailable via HTTP" unavailable "$(person pair-status "$EMAIL" TESTWXYZ)"
-expect "backup-live code invalidated by restore reports unavailable via HTTP" unavailable "$(person pair-status "$EMAIL" TESTKEEP)"
-expect "spent code reports used via HTTP" used "$(person pair-status "$EMAIL" TESTSPNT)"
-expect "live mint, status, cancel and replay cancel work on upgraded restored DB" revoked "$(person pair-check "$EMAIL")"
+# One sign-in for all four: the server takes three from one address in ten seconds.
+mapfile -t PAIRS < <(person pair-check "$EMAIL" TESTWXYZ TESTKEEP TESTSPNT)
+expect "revoked code reports unavailable via HTTP" unavailable "${PAIRS[0]-}"
+expect "backup-live code invalidated by restore reports unavailable via HTTP" unavailable "${PAIRS[1]-}"
+expect "spent code reports used via HTTP" used "${PAIRS[2]-}"
+expect "live mint, status, cancel and replay cancel work on upgraded restored DB" revoked "${PAIRS[3]-}"
 stop
 
 if [ "$FAILS" -ne 0 ]; then

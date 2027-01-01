@@ -31,6 +31,11 @@ export type DeviceSelectorOptions = {
   devicesOf: (tenantId: string) => Promise<DeviceCandidate[]>;
   /** Whether a frame can be written to this machine from this process right now. */
   isReachable: (target: DispatchTarget) => boolean;
+  /** The machine the person last had this Bot go on with, and when ({@link DeviceSelector.use}). */
+  movedTo?: (
+    tenantId: string,
+    botId: string,
+  ) => Promise<{ deviceId: string; at: Date } | undefined>;
   now?: () => number;
   /** How long a task keeps its machine without being asked about again. */
   pinTtlMs?: number;
@@ -66,7 +71,10 @@ export type DeviceSelector = {
   ) => Promise<DispatchTarget>;
   /** The machine for an action of this Bot: the one its latest task picked, else its own default. */
   forBot: (botId: string) => Promise<DispatchTarget>;
-  /** Its person said to go on with this one: what the Bot was doing on another moves there. */
+  /**
+   * Its person said to go on with this one: everything the Bot was doing on another moves there, whichever
+   * conversation it is in, and what it starts next goes there too (`movedTo`, for as long as a pick is kept).
+   */
   use: (botId: string, target: DispatchTarget) => void;
   /**
    * The machine {@link forBot} would answer now, for a Bot owned by `tenantId` with these registered
@@ -164,6 +172,20 @@ export function createDeviceSelector(
     prune();
   };
 
+  /** The machine its person had this Bot go on with, while that is a recent word and still theirs. */
+  const said = async (
+    tenantId: string,
+    botId: string,
+    devices: DeviceCandidate[],
+  ) => {
+    const move = await options.movedTo?.(tenantId, botId);
+    return move &&
+      now() - move.at.getTime() < ttl &&
+      devices.some((device) => device.deviceId === move.deviceId)
+      ? move.deviceId
+      : undefined;
+  };
+
   const pick = async (botId: string, taskRef: string, startedIn?: string) => {
     const { tenantId, devices } = await machinesOf(botId);
     const key = `${tenantId}/${taskRef}`;
@@ -178,7 +200,9 @@ export function createDeviceSelector(
       ? pinnedTo(`${tenantId}/${startedIn}`, devices)
       : undefined;
     const deviceId =
-      outer?.botId === botId ? outer.deviceId : choose(tenantId, devices);
+      outer?.botId === botId
+        ? outer.deviceId
+        : ((await said(tenantId, botId, devices)) ?? choose(tenantId, devices));
     if (!deviceId) {
       throw new ComputerUnavailableError(NO_PAIRED_MACHINE);
     }
