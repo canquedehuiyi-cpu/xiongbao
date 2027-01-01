@@ -8,7 +8,7 @@ import {
   type RunAgentInput,
 } from "@ag-ui/client";
 import type { AuditInitiator } from "@xiongbao/toolkit/initiator";
-import { eq, like, sql } from "drizzle-orm";
+import { eq, like, type SQL, sql } from "drizzle-orm";
 import { Observable } from "rxjs";
 import { createActivityStore } from "../src/activity/activity";
 import { auditRoutineStore } from "../src/admin/controls";
@@ -37,6 +37,7 @@ import { createThreadIdentity } from "../src/channels/thread-identity";
 import {
   askedFrom,
   computerActionIdentity,
+  noteCameBack,
 } from "../src/computer/action-identity";
 import { personSeat } from "../src/computer/computer-key";
 import { createComputerGateway } from "../src/computer/gateway";
@@ -87,6 +88,7 @@ import { runAsTenant } from "../src/tenant/context";
 import {
   CALLED_OFF,
   type CalledOff,
+  calledOff,
   momentAgo,
 } from "../src/threads/called-off";
 import { createLocalThreadPlatform } from "../src/threads/local-platform";
@@ -1247,6 +1249,7 @@ for (const [what, { why, given, turns, asBefore }] of Object.entries(
     };
     await here.asks("echo while-away", next);
     here.comesOnline();
+    await poll(async () => (await queue.pending(here.target)) === 0);
     await here.asks("echo there", next);
     await poll(async () => (await queue.pending(here.target)) === 0);
     expect(here.ran).toEqual(["echo while-away", "echo there"]);
@@ -1723,6 +1726,23 @@ test("a subagent waited for the person on the spot, who paused and resumed the e
   );
 });
 
+test("two subagents waited for the person on the spot, and the earlier hand-back is heard of last: the turn that sent them out goes on", async () => {
+  const here = await world("spot-two-subagents");
+  const runId = await here.turn();
+  const earlier = new Date().toISOString();
+  await settle(5);
+  await here.back.pause();
+  await here.back.resume();
+  await settle(5);
+  noteCameBack(runId, new Date().toISOString());
+  noteCameBack(runId, earlier);
+  expect(await outcome(here.asks("echo sent-them-out", { runId }))).toBe(
+    "queued",
+  );
+  await here.back.pause();
+  expect(await outcome(here.asks("echo paused", { runId }))).not.toBe("queued");
+});
+
 for (const way of ["stop", "later", "pause"] as const)
   test(`a step approved after they had handed back on the spot and then said ${way}: it is done`, async () => {
     const here = await world(`spot-approved-${way}`);
@@ -2169,4 +2189,62 @@ test("a colleague waits on the spot with somebody's employee, whose owner pauses
   );
   await spot.handBack();
   expect(await spot.runs("echo after")).toBe("queued");
+});
+
+test("whether work was taken back is looked up by its own keys, however many others have taken theirs back", async () => {
+  const here = await world("by-key");
+  const many = sql`${workItems.tenantId} = ${here.tenant} and ${workItems.key} like 'many-%'`;
+  await here.as(() =>
+    database.execute(sql`
+      insert into ${workItems} (tenant_id, kind, key, finished_at)
+      select ${here.tenant}, 'work.taken-back', 'many-' || ${suite}::text || n, clock_timestamp()
+      from generate_series(1, 5000) n`),
+  );
+  type Node = { "Relation Name"?: string; "Index Cond"?: string } & {
+    Plans?: Node[];
+  };
+  const marksRead: (string | undefined)[] = [];
+  const walk = (node: Node) => {
+    if (node["Relation Name"] === "work_items")
+      marksRead.push(node["Index Cond"]);
+    node.Plans?.forEach(walk);
+  };
+  const explained = {
+    execute: async (query: SQL) => {
+      const [row] = await database.execute<{ "QUERY PLAN": [{ Plan: Node }] }>(
+        sql`explain (format json) ${query}`,
+      );
+      walk((row as { "QUERY PLAN": [{ Plan: Node }] })["QUERY PLAN"][0].Plan);
+      return [{ why: null }];
+    },
+  } as unknown as Parameters<typeof calledOff>[0];
+  const wanted = [
+    undefined,
+    "goal:g",
+    "routine:r",
+    `firing:${randomUUID()}`,
+    `run:${randomUUID()}`,
+    `heartbeat:${randomUUID()}`,
+  ];
+  try {
+    for (const by of wanted)
+      await here.as(() =>
+        calledOff(
+          explained,
+          here.tenant,
+          {
+            agentId: here.botId,
+            threadId: here.threadId,
+            runId: randomUUID(),
+            by,
+          },
+          new Date(),
+          "waiting",
+        ),
+      );
+  } finally {
+    await here.as(() => database.delete(workItems).where(many));
+  }
+  expect(marksRead).toHaveLength(wanted.length);
+  for (const by of marksRead) expect(by).toContain("(key = ANY");
 });
