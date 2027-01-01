@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { randomUUID } from "node:crypto";
+import { createHash, createHmac, randomUUID } from "node:crypto";
 import { and, eq, like, sql } from "drizzle-orm";
 import { createApp } from "../src/app";
 import { createAuditStore } from "../src/audit";
@@ -128,8 +128,14 @@ async function guess(ask: Server, email: string, count: number) {
 }
 /** The same count without the passwords, which take a tenth of a second each to hash. */
 async function useUp(email: string, count: number) {
+  // The cookie is null, so the bucket is by address and the marker key is never used.
   for (let i = 0; i < count; i += 1)
-    await asPlatform(() => createSignInTries(database).count(email, null));
+    await asPlatform(() =>
+      createSignInTries(database, "unused-for-an-address-bucket").count(
+        email,
+        null,
+      ),
+    );
 }
 const times = (status: number, count: number) =>
   new Array<number>(count).fill(status);
@@ -332,6 +338,60 @@ describe("somebody else typing wrong passwords for a person", () => {
       known.replace(/=.*/, `=${"a".repeat(32)}.${"b".repeat(64)}`),
       known.replace("=", "=f"),
     ])
+      expect(
+        (await signIn(ask, email, WRONG, { peer: publicAddress(), cookie }))
+          .status,
+      ).toBe(429);
+  });
+
+  /*
+   * And no further with a value this server itself signed for something else. The desktop sign-in
+   * endpoint hands anybody, signed in or not, a cookie signed with the same secret over a
+   * `code_challenge` they chose; a made-up marker of the right shape could likewise be wrapped in the
+   * server's cookie signature. Neither is a marker: the first is not even the right shape, and the
+   * second's tag is a plain hash, not the keyed one only this deployment can make. So both leave the
+   * tries counted by address, and the address is already out of them.
+   */
+  test("gets no further with a value this server signed for something else", async () => {
+    const ask = await server();
+    const email = address("forged");
+    await signUp(ask, email);
+    await useUp(email, SIGN_IN_TRIES);
+    const secret = testEnvironment().BETTER_AUTH_SECRET as string;
+
+    // The genuine desktop-transfer signature, over a value whose split would, before this fix, land on
+    // a tag the caller can work out for themselves.
+    const tag = "t";
+    const prefix = `{"client_id":"xiongbao-desktop","code_challenge":"${tag}`;
+    const named = createHash("sha256")
+      .update(`${prefix}:${email}`)
+      .digest("hex");
+    const challenge = encodeURIComponent(`${tag}.${named}`);
+    const handed = await ask(
+      `/sign-in/social?client_id=xiongbao-desktop&code_challenge=${challenge}&state=s`,
+      { provider: "nobody-has-it" },
+      { peer: publicAddress() },
+    );
+    const transfer = handed.cookie
+      .split("; ")
+      .find((part) => part.includes("transfer_token="));
+    expect(transfer).toBeDefined();
+    const fromTransfer = `better-auth.known_browser=${transfer?.slice(
+      (transfer?.indexOf("=") ?? 0) + 1,
+    )}`;
+
+    // A marker of the right shape, its tag a plain hash, wrapped in the server's own cookie signature.
+    const browser = "0".repeat(32);
+    const plain = createHash("sha256")
+      .update(`${browser}:${email}`)
+      .digest("hex");
+    const value = `${browser}.${plain}`;
+    const signature = createHmac("sha256", secret)
+      .update(value)
+      .digest("base64");
+    const madeUp = `better-auth.known_browser=${encodeURIComponent(`${value}.${signature}`)}`;
+
+    for (const cookie of [fromTransfer, madeUp])
       expect(
         (await signIn(ask, email, WRONG, { peer: publicAddress(), cookie }))
           .status,

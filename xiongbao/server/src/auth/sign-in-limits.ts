@@ -1,4 +1,4 @@
-import { createHash, randomBytes } from "node:crypto";
+import { createHash, createHmac, randomBytes } from "node:crypto";
 import { and, like, lte } from "drizzle-orm";
 import type { Database } from "../db/client";
 import { verifications } from "../db/schema";
@@ -113,23 +113,43 @@ const digest = (value: string) =>
   createHash("sha256").update(value).digest("hex");
 
 /**
+ * The shape of a marker this server wrote: a 16-byte browser id and, after it, the tag below, both as
+ * hex. Anything else — a session token, one of the signed cookies the sign-in endpoints hand out over
+ * content the caller chose — is not a marker, however this server signed it.
+ */
+const MARKER = /^([0-9a-f]{32})\.([0-9a-f]{64})$/;
+
+/**
  * Wrong passwords counted by the address typed, whether or not it has an account: the answer and the
  * wait are the same, so they do not say which addresses are people here.
  *
  * Anybody can type somebody else's address wrong ten times, and must not keep them out with it. Whoever
  * is signed in stays so: this is asked only when a password is typed. And a browser somebody signed in
- * with before has tries of its own, which no one outside can use up. It is told by a cookie that only
- * this server can write (Better Auth signs it) and that names both the browser and the address, so
- * it is worth nothing for anybody else's.
+ * with before has tries of its own, which no one outside can use up. It is told by a cookie this server
+ * writes at a successful sign-in, recognised only in {@link MARKER}'s own shape and with its second
+ * half an HMAC under a key of this deployment's, so a signed value the server made for anything else is
+ * not a marker and nobody without that key can make one that is.
  */
-export function createSignInTries(database: Database) {
-  /** The cookie's second half: which address this browser's own tries are for. */
+export function createSignInTries(database: Database, markerSecret: string) {
+  /*
+   * The tag that binds a marker to one browser and one address. An HMAC, not a plain hash: the browser
+   * id and the address are both in the clear, so a hash of them is something anybody could write. The
+   * key is derived from KEY_ENCRYPTION_KEY, not the cookie-signing secret (BETTER_AUTH_SECRET): the
+   * sign-in endpoints sign values the caller partly chooses (the desktop and native-app transfer
+   * cookies) with that secret, and a marker must stay worth nothing even to somebody holding one of
+   * those signatures. Nothing signs with this derived key, so its tags cannot be had that way.
+   */
+  const markerKey = createHmac("sha256", markerSecret)
+    .update("sign-in-known-browser")
+    .digest();
   const own = (browser: string, email: string) =>
-    digest(`${browser}:${email.toLowerCase()}`);
+    createHmac("sha256", markerKey)
+      .update(`${browser}:${email.toLowerCase()}`)
+      .digest("hex");
 
   const keyOf = (email: string, cookie: string | null | undefined) => {
-    const [browser = "", named] = (cookie || "").split(".");
-    return named && named === own(browser, email)
+    const [, browser, named] = MARKER.exec(cookie || "") ?? [];
+    return browser && named === own(browser, email)
       ? `${TRIES}browser:${named}`
       : `${TRIES}address:${digest(email.toLowerCase())}`;
   };

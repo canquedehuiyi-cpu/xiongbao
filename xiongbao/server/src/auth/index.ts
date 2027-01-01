@@ -751,7 +751,7 @@ export function createAuth(
     });
   };
 
-  const signInTries = createSignInTries(database);
+  const signInTries = createSignInTries(database, config.keyEncryptionKey);
 
   const auth = betterAuth({
     hooks: {
