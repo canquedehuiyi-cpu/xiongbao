@@ -9,6 +9,8 @@ const OTHER = "00000000-0000-4000-8000-000000000002";
 type Ask = readonly [method: string, path: string, body?: unknown];
 
 export const ENDS_WORK: readonly Ask[] = [
+  // Too long to be a conversation's: the real server then says so, where an ordinary one answers 204.
+  ["POST", `/api/threads/${"t".repeat(400)}/stopped`],
   ["DELETE", `/api/channels/${ID}`],
   ["POST", `/api/bots/${ID}/pause`],
   ["POST", `/api/bots/${ID}/activity/handoffs/stop`, { id: OTHER }],
@@ -40,6 +42,7 @@ export const ENDS_WORK: readonly Ask[] = [
   ["POST", `/api/wakerflows/${ID}/generate/cancel`, { requestId: OTHER }],
   ["POST", `/api/wakerflows/${ID}/runs/${OTHER}/abort`],
   ["DELETE", `/api/devices/${ID}`],
+  ["POST", "/api/devices/cards", { said: "later" }],
   ["POST", "/api/devices/pair/cancel", { code: "bad" }],
   ["POST", "/api/devices/pair/cancel-pending", { confirmAll: true }],
   ["POST", `/api/computers/${ID}/computers/stop`],
