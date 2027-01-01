@@ -16,6 +16,12 @@ type Kept = { at: number; files: File[] };
 const memory = new Map<string, readonly File[]>();
 let opening: Promise<IDBDatabase | null> | undefined;
 
+/**
+ * 先把存的地方打开。账号断开时存下文件紧接着就整页跳走，那时才去开就来不及了；开着的时候，交出去就能存下
+ * （真浏览器里试过，15 MB 的也是）。
+ */
+export const readyFiles = (): void => void open();
+
 export function keepFiles(key: string, files: readonly File[]): void {
   if (files.length === 0) return;
   memory.set(key, files);

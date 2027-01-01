@@ -3,7 +3,7 @@ import { useEffect } from "react";
 import { currentPageUserId } from "@/lib/auth/session-watch";
 import { newId } from "@/lib/new-id";
 import { rememberForSession } from "@/lib/session-memory";
-import { dropFiles, keepFiles, readFiles } from "./kept-files";
+import { dropFiles, keepFiles, readFiles, readyFiles } from "./kept-files";
 import {
   forgetUnsent,
   holdUnsent,
@@ -228,5 +228,8 @@ export function useStartBox(id: string | undefined): void {
   useEffect(() => {
     if (id) putInBox(id);
   }, [id]);
-  useEffect(() => leaveBox, []);
+  useEffect(() => {
+    readyFiles();
+    return leaveBox;
+  }, []);
 }

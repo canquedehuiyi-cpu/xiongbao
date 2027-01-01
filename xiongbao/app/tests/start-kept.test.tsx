@@ -5,6 +5,7 @@ import {
   afterEach,
   beforeAll,
   beforeEach,
+  describe,
   expect,
   test,
 } from "bun:test";
@@ -26,8 +27,11 @@ import { UnsentNotice } from "@/components/channels/unsent-notice";
 import { agentKeys } from "@/lib/agents/queries";
 import { authKeys } from "@/lib/auth/queries";
 import { SessionWatch } from "@/lib/auth/session-watch";
-import { hasFailedStart, takeFailedStart } from "@/lib/channels/pending-start";
+import { hasFailedStart } from "@/lib/channels/pending-start";
+import { useStartChannel } from "@/lib/channels/start";
 import { unsentAt } from "@/lib/channels/unsent";
+import { leaveBox } from "@/lib/channels/unstarted";
+import { forgetSession } from "@/lib/session-memory";
 import { Route as HomeRoute } from "@/routes/_authed/_app/index";
 import { settleReactWork } from "./settle-react-work";
 
@@ -49,6 +53,10 @@ let signedIn: string | null;
 /** 员工挑好了没有、对话建好了没有，由用例说了算。 */
 let route: () => Response | Promise<Response>;
 let create: () => Response | Promise<Response>;
+/** 群组收到第一句话时怎么答。 */
+let post: () => Response | Promise<Response>;
+/** 服务器答这几条收到没有。 */
+let taken: (ids: string[]) => { taken?: string[] };
 let wrote: { who: string | null; what: string }[];
 
 const picked = () =>
@@ -76,11 +84,14 @@ const made = () =>
   });
 
 beforeEach(() => {
+  // 上一个用例里还没开始完的，不带到这一个里来。
+  forgetSession();
   localStorage.clear();
-  takeFailedStart();
   signedIn = "alice";
   route = picked;
   create = made;
+  post = () => Response.json({ ok: true });
+  taken = () => ({});
   wrote = [];
   global.fetch = Object.assign(
     async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -95,6 +106,16 @@ beforeEach(() => {
       if (url === "/api/me") return Response.json({ user: userOf(signedIn) });
       if (url === "/api/route") return route();
       if (url === "/api/channels" && method === "POST") return create();
+      if (url === "/api/groups" && method === "POST") return create();
+      if (url.startsWith("/api/groups/") && method === "POST") return post();
+      if (url.endsWith("/taken"))
+        return Response.json({
+          running: false,
+          taken: [],
+          unclear: false,
+          gone: [],
+          ...taken(JSON.parse(String(init?.body)).ids),
+        });
       return Response.json({ error: "not served" }, { status: 404 });
     },
     { preconnect: originalFetch.preconnect },
@@ -148,8 +169,10 @@ function open() {
     ]);
   };
   comesIn(signedIn ?? "alice");
+  const channels: { start?: ReturnType<typeof useStartChannel> } = {};
   function Frame() {
     const signOut = useSignOut();
+    channels.start = useStartChannel();
     return (
       <>
         <SessionWatch />
@@ -177,7 +200,12 @@ function open() {
           validateSearch: HomeRoute.options.validateSearch,
           component: HomeRoute.options.component,
         }),
-        ...["/start/$startId", "/channel/$channelId", "/settings"].map((path) =>
+        ...[
+          "/start/$startId",
+          "/channel/$channelId",
+          "/group/$channelId",
+          "/settings",
+        ].map((path) =>
           createRoute({
             getParentRoute: () => authed,
             path,
@@ -203,6 +231,12 @@ function open() {
     goTo,
     box,
     at: () => router.state.location.pathname,
+    /** 新对话页选了两位员工，发出第一句。 */
+    startsGroup: () =>
+      (channels.start as ReturnType<typeof useStartChannel>).startGroup(
+        ["default", "writer"],
+        TEXT,
+      ),
     sends: async (files: File[] = []) => {
       const user = userEvent.setup({ document });
       await box();
@@ -247,10 +281,7 @@ function held(answer: () => Response) {
 }
 
 const refused = () =>
-  Response.json(
-    { error: "没有合适的员工。", names: ["甲"] },
-    { status: 409 },
-  );
+  Response.json({ error: "没有合适的员工。", names: ["甲"] }, { status: 409 });
 
 test.each([
   ["还在挑员工", () => held(picked), "route"],
@@ -366,4 +397,69 @@ test("正在开始时整页没了：下次打开列出来，附件没能留住�
   expect(notice(view)).toContain(TEXT);
   fireEvent.click(view.getByLabelText(`确定删除：${TEXT}`));
   expect(notice(view)).toBe("");
+});
+
+describe("发给几位员工的第一句", () => {
+  const GROUP = { accountId: "alice", channelId: "channel-1" };
+  const writes = () => wrote.map(({ who, what }) => `${who} ${what}`);
+
+  test("群组正在建就退出登录，换了人登录：不替他发，本人回来还在，写着发给谁", async () => {
+    const waiting = held(made);
+    create = waiting.handler;
+    const view = open();
+    await view.box();
+    const started = view.startsGroup().catch((error: Error) => error.message);
+    await waitFor(() => expect(wrote).toHaveLength(1));
+    await view.signsOut();
+    await view.signsIn("bob");
+    await waiting.answers();
+    expect(await started).toContain("退出登录");
+    expect(writes().filter((line) => line.startsWith("bob /api/g"))).toEqual(
+      [],
+    );
+    expect(shown(view)).not.toContain(TEXT);
+
+    await view.signsOut();
+    await view.signsIn("alice");
+    expect(notice(view)).toContain(TEXT);
+    expect(unsentAt({ accountId: "alice", channelId: "new" })[0]).toMatchObject(
+      { to: ["default", "writer"], status: "unsent" },
+    );
+  });
+
+  test("群组建好了，第一句断在路上：群组留着、打开它，那句话列在里面，不删、不自己重发", async () => {
+    post = () => Promise.reject(new TypeError("Failed to fetch"));
+    const view = open();
+    await view.box();
+    await view.startsGroup();
+    await waitFor(() => expect(view.at()).toBe("/group/channel-1"));
+    expect(unsentAt(GROUP)).toMatchObject([{ text: TEXT, status: "unsent" }]);
+    expect(unsentAt({ ...GROUP, accountId: "bob" })).toEqual([]);
+    await settleReactWork();
+    expect(
+      writes().filter((line) => line === "alice /api/groups/channel-1"),
+    ).toHaveLength(1);
+    expect(writes()).not.toContain("alice /api/channels/channel-1");
+  });
+
+  test("断在路上，其实已经收到：不列成没发出去", async () => {
+    post = () => Promise.reject(new TypeError("Failed to fetch"));
+    taken = (ids) => ({ taken: ids });
+    const view = open();
+    await view.box();
+    await view.startsGroup();
+    await waitFor(() => expect(view.at()).toBe("/group/channel-1"));
+    expect(unsentAt(GROUP)).toEqual([]);
+  });
+
+  test("群组没建成：列成没有发出去，写明为什么", async () => {
+    create = () => Response.json({ error: "建不了。" }, { status: 500 });
+    const view = open();
+    await view.box();
+    await expect(view.startsGroup()).rejects.toThrow("建不了");
+    // 字还在新对话页的输入框里；离开那一页，就列出来。
+    leaveBox();
+    await waitFor(() => expect(notice(view)).toContain(TEXT));
+    expect(notice(view)).toContain("建不了");
+  });
 });
