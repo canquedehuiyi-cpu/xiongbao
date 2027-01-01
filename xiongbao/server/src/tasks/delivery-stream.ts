@@ -7,6 +7,7 @@
  */
 import type { BaseEvent } from "@ag-ui/client";
 import { EventType } from "@ag-ui/client";
+import type { AskedTool } from "@xiongbao/toolkit/run-turn";
 import { askedPerson } from "../agents/ask-end";
 import { answerFailed } from "../learning/tool-outcome";
 import { acceptedDelivery } from "./delivery-end";
@@ -41,6 +42,22 @@ function resultIndexes(
       found.push(index);
   }
   return found;
+}
+
+/** 这一轮叫过的每个工具，和它答了什么；没答的没有 `result`。出了错的一轮，走到哪了照它判断（`acted.ts` 的 `gotTo`）。 */
+export function toolsAsked(events: readonly BaseEvent[]): AskedTool[] {
+  const asked = new Map<string, AskedTool>();
+  for (const event of events as readonly ToolEvent[]) {
+    const { toolCallId: id, toolCallName: name, content } = event;
+    if (!id) continue;
+    const call = asked.get(id) ?? { name: "" };
+    if (name) call.name = name;
+    if (event.type === EventType.TOOL_CALL_RESULT)
+      call.result =
+        typeof content === "string" ? content : JSON.stringify(content);
+    asked.set(id, call);
+  }
+  return [...asked.values()];
 }
 
 /** 第一个被接受的 `deliver_task` 答复在事件里的下标；没有是 -1。 */

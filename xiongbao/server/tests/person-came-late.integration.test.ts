@@ -26,10 +26,16 @@ import { createWakerAutomationExecutor } from "../src/automations/waker-executor
 import { HumanHasControlError } from "../src/computer/client";
 import { personSeat } from "../src/computer/computer-key";
 import { createHeadlessComputerTools } from "../src/computer/headless-tools";
-import { NOT_COMING_BACK, wentOnNote } from "../src/computer/nobody-came";
+import {
+  NOT_BEGUN_ASKED_IN_STEP,
+  NOT_BEGUN_IN_STEP,
+  NOT_COMING_BACK,
+  wentOnNote,
+} from "../src/computer/nobody-came";
 import {
   createComputerWaitStore,
   createComputerWaitSweep,
+  MAX_RESUME_ATTEMPTS,
 } from "../src/computer/waits";
 import { createDatabase } from "../src/db/client";
 import {
@@ -37,9 +43,11 @@ import {
   automationFirings,
   automations,
   automationTriggers,
+  channels,
   computerWaits,
   groupTaskRuns,
   groupTaskTemplates,
+  intelligenceChannelMappings,
   signInRequests,
   tasks,
   users,
@@ -50,6 +58,8 @@ import {
 import {
   createSignInResumer,
   createWaitResumer,
+  notBegun,
+  STOPPED_HALF_WAY,
 } from "../src/passwords/resume";
 import { createSignInService } from "../src/passwords/service";
 import { createPasswordStore } from "../src/passwords/store";
@@ -58,6 +68,8 @@ import { CALLED_OFF_REASONS, runCalledOff } from "../src/pipeline/parked";
 import { createPipelineStore } from "../src/pipeline/store";
 import { createPipelineStepRunner } from "../src/pipeline/turn-channel";
 import { createTurnRunner } from "../src/routines/run-turn";
+import { createDelivery } from "../src/tasks/delivery";
+import { deliveryTools } from "../src/tasks/delivery-tools";
 import { createTaskProjector } from "../src/tasks/projector";
 import { asPlatform, runAsTenant } from "../src/tenant/context";
 import { NeverBeganError } from "../src/threads/one-at-a-time";
@@ -100,6 +112,7 @@ afterAll(async () => {
         workItems,
       ])
         await database.delete(table).where(eq(table.tenantId, id));
+      await database.delete(channels).where(eq(channels.id, `c-${id}`));
       await database.delete(users).where(eq(users.id, id));
     }
   });
@@ -113,10 +126,13 @@ const until = async (happened: () => boolean, what: string) => {
   }
 };
 
+const LIMITED = "429 Too Many Requests";
+
 /** 员工每问一次模型，照着做一件：调一个工具、交一张图、问本人一句、只说一句，或者一个字不说。 */
 const SAYS = {
   说没做成: "没有登录上，报价没有发",
   说发好了: "不用登录了，报价我改用邮件发出去了",
+  说出答案: "查到了：公开网页上写着，明天北京晴，最高 8 度，最低零下 3 度。",
   问一句: "用哪一版报价？",
   不说话: "",
 };
@@ -128,6 +144,7 @@ type Calls =
   | "看一眼"
   | "更新计划"
   | "派子代理"
+  | "接下活"
   | "问本人"
   | "发邮件";
 type Move = Says | Calls | "交图" | "模型断了";
@@ -136,6 +153,7 @@ const CALLS: Record<Calls, [name: string, args: object]> = {
   更新计划: ["update_plan", { items: [] }],
   发邮件: ["mail_send", { to: "客户" }],
   派子代理: ["agent", { task: "把报价发给客户" }],
+  接下活: ["accept_task", { title: "整理报价", criteria: "一份报价" }],
   问本人: ["ask_person", { question: SAYS.问一句 }],
   请他来: ["computer_request_help", { reason: "请登录" }],
   请他登录: ["computer_request_sign_in", { site: "https://shop.example.test" }],
@@ -159,7 +177,7 @@ class Scripted extends AbstractAgent {
     if (move === "模型断了")
       return from([
         { type: EventType.RUN_STARTED, threadId, runId },
-        { type: EventType.RUN_ERROR, message: "429 Too Many Requests" },
+        { type: EventType.RUN_ERROR, message: LIMITED },
       ] as BaseEvent[]);
     const messageId = randomUUID();
     const toolCallId = `call-${messageId}`;
@@ -223,12 +241,13 @@ class Scripted extends AbstractAgent {
 
 /**
  * 一个人，和他的一件活：`自动任务`，或者两步的 `群组流程`（流水线页开的）、`WakerFlow`。第一步由照剧本做的员工来。
- * `approvalFirst`：这件活先等一次批准，批准以后才照剧本做。
+ * `approvalFirst`：这件活先等一次批准，批准以后才照剧本做。`ask`：交代的是什么。
  */
 async function start(
   kind: "自动任务" | "群组流程" | "WakerFlow",
   moves: Move[],
   approvalFirst = false,
+  ask = "发报价",
 ) {
   const id = `late-${randomUUID()}`;
   const [bot, second] = [`${id}-bot`, `${id}-second`];
@@ -240,6 +259,8 @@ async function start(
     pause?: Promise<void>;
     /** 轮到接着做时为什么不做了（`passwords/carry-on.ts`）。 */
     over?: string;
+    /** 接着做时断了没有人会再叫它：在对话里说的话（登录请求的那一路，同一个文件）。 */
+    unheard?: string;
   } = { moves, played: 0 };
   /** 真的做了几次：员工自己或子代理发的邮件，问本人的话，批准以后替他做的动作。 */
   const did = { 发邮件: 0, 问本人: 0, 批准的动作: 0 };
@@ -365,6 +386,18 @@ async function start(
         },
         execute: async () => "已更新计划：2 项，完成 0 项。",
       },
+      ...deliveryTools({
+        delivery: createDelivery(database),
+        gate: {} as never,
+        board,
+        ownerUserId: id,
+        agentId: bot,
+      })
+        .filter(({ name }) => name === "accept_task")
+        .map(({ name, description, execute }) => ({
+          definition: { name, description, parameters: { type: "object" } },
+          execute: (args: object) => execute(args),
+        })),
       ...createHeadlessComputerTools({
         gateway,
         seat: personSeat(id, bot),
@@ -375,11 +408,13 @@ async function start(
       } as Parameters<typeof createHeadlessComputerTools>[0]),
     ],
   } as unknown as Parameters<typeof createTurnRunner>[0]);
+  /** 接着做以后，对话里写了什么。 */
+  const told: string[] = [];
   const resuming: Parameters<typeof createWaitResumer>[0] = {
     database,
     board,
     resumeResponsibility: async () => undefined,
-    recordReply: async () => undefined,
+    recordReply: async ({ text }) => void told.push(text),
     continueTurn: async ({
       ownerUserId,
       botId,
@@ -398,7 +433,7 @@ async function start(
         continuation: { snapshot, result, messageId },
       } as Parameters<typeof runTurn>[0]);
     },
-    failedUnheard: () => script.over,
+    failedUnheard: () => script.over ?? script.unheard,
   };
   const resume = createWaitResumer(resuming);
   const sweep = createComputerWaitSweep({
@@ -414,6 +449,7 @@ async function start(
         content,
         messageId: ({ toolCallId }) =>
           `computer-wait-result:${wait.id}:${toolCallId}`,
+        lastTry: wait.attempts + 1 >= MAX_RESUME_ATTEMPTS,
       }),
   });
 
@@ -442,7 +478,7 @@ async function start(
             toolName,
             args: {},
             messages: [
-              { id: "u", role: "user", content: "把报价发出去" },
+              { id: "u", role: "user", content: ask },
               {
                 id: "a",
                 role: "assistant",
@@ -497,9 +533,15 @@ async function start(
     const target = {
       kind: "waker" as const,
       agentId: bot,
-      instruction: "发报价",
+      instruction: ask,
     };
     const firingId = await own(async () => {
+      await database
+        .insert(channels)
+        .values({ id: `c-${id}`, name: "发报价", description: "" });
+      await database
+        .insert(intelligenceChannelMappings)
+        .values({ userId: id, channelId: `c-${id}`, threadId });
       await database.insert(automations).values({
         id: automationId,
         name: "发报价",
@@ -582,7 +624,7 @@ async function start(
       groupId,
       name: "发报价",
       steps: [
-        { id: "one", agentId: bot, instruction: "发报价" },
+        { id: "one", agentId: bot, instruction: ask },
         { id: "two", agentId: second, instruction: "汇总" },
       ],
     } as Parameters<typeof pipeline.createTemplate>[0]);
@@ -703,6 +745,19 @@ async function start(
     script,
     computer,
     did,
+    told,
+    /** 员工接着做时另外接下的活。 */
+    takenOn: () =>
+      own(async () =>
+        database
+          .select({
+            卡: tasks.status,
+            还在跟: tasks.tracked,
+            写着: tasks.lastError,
+          })
+          .from(tasks)
+          .where(eq(tasks.title, "整理报价")),
+      ),
     anotherCard,
     cardOf,
     askApproval,
@@ -913,6 +968,171 @@ describe("他来了，员工接着做到一半停了", () => {
     },
     30_000,
   );
+});
+
+describe("他来了，员工还没动手，模型就限流了", () => {
+  const limited = new Error(LIMITED);
+
+  test("只问了本人一句：写还没开始、等他答，不从头再问一遍，也不叫他先核对", async () => {
+    const s = await start("自动任务", ["请他来", "问本人", "模型断了"]);
+    await s.carriesOn(s.answers("completed"));
+    await s.answers("completed")();
+    await Bun.sleep(100);
+    expect([s.did.问本人, s.script.played]).toEqual([1, 3]);
+    expect(s.told).toEqual([notBegun(limited, true)]);
+    expect(s.told[0]).toContain("限流");
+    expect(await s.look()).toEqual(FAILED);
+  }, 30_000);
+
+  test.each([
+    ["问了本人一句", "问本人", NOT_BEGUN_ASKED_IN_STEP],
+    ["接下了活", "接下活", NOT_BEGUN_IN_STEP],
+  ] as const)(
+    "群组流程里%s：那一步上写还没开始",
+    async (_, move, note) => {
+      const s = await start("群组流程", ["请他来", move, "模型断了"]);
+      await s.carriesOn(s.answers("completed"));
+      await Bun.sleep(100);
+      expect(await s.look()).toMatchObject({
+        流程: "awaiting_action",
+        写着: note,
+      });
+    },
+    30_000,
+  );
+
+  test("接下了活：那张卡也收掉、写明还没开始，不留着一直在跟", async () => {
+    const s = await start("自动任务", ["请他来", "接下活", "模型断了"]);
+    await s.carriesOn(s.answers("completed"));
+    await s.answers("completed")();
+    await Bun.sleep(100);
+    expect(s.script.played).toBe(3);
+    expect(s.told).toEqual([notBegun(limited, false)]);
+    expect(await s.takenOn()).toEqual([
+      {
+        卡: "failed",
+        还在跟: false,
+        写着: expect.stringContaining("还没开始做"),
+      },
+    ]);
+  }, 30_000);
+
+  test("接下活、又发了邮件才限流：可能动过手了，请他先核对，那张卡照旧跟着", async () => {
+    const s = await start("自动任务", [
+      "请他来",
+      "接下活",
+      "发邮件",
+      "模型断了",
+    ]);
+    await s.carriesOn(s.answers("completed"));
+    await Bun.sleep(100);
+    expect(s.told).toEqual([STOPPED_HALF_WAY]);
+    expect(await s.takenOn()).toMatchObject([{ 还在跟: true }]);
+  }, 30_000);
+
+  test("只看过页面，一直限流：自己再试，试到头了在对话里说还没开始", async () => {
+    const tries = MAX_RESUME_ATTEMPTS;
+    const s = await start(
+      "自动任务",
+      [
+        "请他来",
+        ...Array.from({ length: tries }, () => ["看一眼", "模型断了"] as const),
+        "发邮件",
+      ].flat() as Move[],
+    );
+    for (let tried = 1; tried <= tries + 1; tried += 1) {
+      await s.answers("completed")();
+      await Bun.sleep(50);
+      expect(s.told).toEqual(tried < tries ? [] : [notBegun(limited, false)]);
+    }
+    expect([s.did.发邮件, s.script.played]).toEqual([0, 1 + 2 * tries]);
+    expect(await s.look()).toEqual(FAILED);
+  }, 60_000);
+
+  test("他登录好了，员工还没动手就限流：没有人会再叫它，当场写还没开始", async () => {
+    const s = await start("群组流程", ["请他登录", "看一眼", "模型断了"]);
+    s.script.unheard = "这一轮没有做完";
+    await s.carriesOn(s.signsIn);
+    await Bun.sleep(100);
+    expect(await s.look()).toMatchObject({
+      流程: "awaiting_action",
+      写着: NOT_BEGUN_IN_STEP,
+    });
+  }, 30_000);
+});
+
+describe("本人没来，员工用一段话作答", () => {
+  const ASK = "登录后台，查一下明天北京的天气";
+  const ANSWERED = { ...DONE, 交了: false };
+  test.each([
+    ["要的就是答复，完整说了：待查收", ASK, ["看一眼", "说出答案"], ANSWERED],
+    ["要的是答复，没做成：没做完", ASK, ["看一眼", "说没做成"], FAILED],
+    ["要的是答复，又问他一句：还没做完", ASK, ["问一句"], FAILED],
+    [
+      "还要一份文件，只说了话：没做完",
+      `${ASK}，做成表格`,
+      ["看一眼", "说出答案"],
+      FAILED,
+    ],
+    ["要文件，真交了：待查收", `${ASK}，做成表格`, ["交图"], DONE],
+    [
+      "还要动手，只说了话：没做完",
+      `${ASK}，发给客户`,
+      ["看一眼", "说出答案"],
+      FAILED,
+    ],
+    [
+      "还要动手，真发了：待查收",
+      `${ASK}，发给客户`,
+      ["发邮件", "说出答案"],
+      ANSWERED,
+    ],
+  ] as [string, string, Move[], Record<string, unknown>][])(
+    "%s",
+    async (_, ask, moves, then) => {
+      const s = await start("自动任务", ["请他来", ...moves], false, ask);
+      expect(await s.look()).toEqual(FAILED);
+      await s.carriesOn(s.answers("cancelled"));
+      expect(await s.look()).toEqual(then);
+    },
+    30_000,
+  );
+
+  test("要的就是答复，还没说模型就断了：没做完；自己再试，说完整了才是待查收", async () => {
+    const s = await start(
+      "自动任务",
+      ["请他来", "更新计划", "模型断了", "说出答案"],
+      false,
+      ASK,
+    );
+    await s.answers("cancelled")();
+    await Bun.sleep(100);
+    expect(await s.look()).toEqual(FAILED);
+    // 什么都没做过，自己再试，这回说完整了。
+    await s.carriesOn(s.answers("cancelled"));
+    expect(await s.look()).toEqual(ANSWERED);
+  }, 30_000);
+
+  test("他不批准，员工换个办法查到了、说完整了：待查收", async () => {
+    const s = await start("自动任务", ["看一眼", "说出答案"], true, ASK);
+    await s.carriesOn(() => s.approve("deny"));
+    expect(await s.look()).toEqual(ANSWERED);
+  }, 30_000);
+
+  test("群组流程的一步：卡待查收，那一步写明员工说了什么，等他点", async () => {
+    const s = await start(
+      "群组流程",
+      ["请他来", "看一眼", "说出答案"],
+      false,
+      ASK,
+    );
+    await s.carriesOn(s.answers("cancelled"));
+    expect(await s.look()).toEqual({
+      ...ANSWERED,
+      流程: "awaiting_action",
+      写着: wentOnNote(SAYS.说出答案),
+    });
+  }, 30_000);
 });
 
 describe("群组流程的一步停着等本人", () => {

@@ -59,7 +59,8 @@ import { noteOnParkedStep, runAborted } from "../pipeline/parked";
 import { isProjectWikiThread } from "../project-wiki/turn-scope";
 import type { QuotaService } from "../quota/limits";
 import { HELD_EVENT_COUNT, RUN_STALE_MS } from "../recovery/interrupted-runs";
-import { mayHaveActed } from "../tasks/acted";
+import { gotTo, mayHaveActed } from "../tasks/acted";
+import { answersInFull, askOf, lastWordsOf } from "../tasks/answer-only";
 import {
   createDelivery,
   type Delivery,
@@ -70,6 +71,7 @@ import {
 import {
   endsOnQuestion,
   personCame,
+  toolsAsked,
   turnFailedByStream,
 } from "../tasks/delivery-stream";
 import { withReceiptAsked } from "../tasks/delivery-tools";
@@ -112,6 +114,7 @@ import {
   saidNothing,
   stoppedBeforeItBegan,
   stoppingForLostAccess,
+  wasStopped,
   watchForStop,
 } from "./stopped-runs";
 import { watched } from "./thread-viewers";
@@ -1766,12 +1769,14 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
       failed: boolean,
       thrown?: unknown,
       tenantId = tenant,
+      notBegun = false,
     ) =>
       this.delivery.runEnded(tenantId, taskId, {
         runId,
         failed,
         ...(failed
           ? {
+              notBegun,
               error:
                 runErrorOf(events) ??
                 (thrown instanceof Error ? thrown.message : undefined) ??
@@ -1799,10 +1804,28 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
        * which is skipped (one end per round; a second `runEnded` would write nothing anyway).
        */
       const rounds = endTurn(runId);
+      /*
+       * Carried on after its person was at the computer, it broke before it had begun, and they are told to
+       * hand the work out anew (`passwords/resume.ts`): what it had just taken on is not chased as well.
+       */
+      const brokeAtComputer =
+        failed && carried?.atComputer === true && !wasStopped(runId);
       const otherRounds = async (done?: string | null) => {
+        if (rounds.length === 0) return;
+        const notBegun =
+          brokeAtComputer &&
+          (await runAsTenant(tenant, () =>
+            gotTo(this.database, toolsAsked(events)),
+          )) === "not begun";
         for (const round of rounds)
           if (round.taskId !== done)
-            await roundEnded(round.taskId, failed, thrown, round.tenantId);
+            await roundEnded(
+              round.taskId,
+              failed,
+              thrown,
+              round.tenantId,
+              notBegun,
+            );
       };
       if (followed) {
         /*
@@ -1861,8 +1884,16 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
       const waiting = endedWaiting(events);
       const unanswered =
         !deliverableRef && carried?.undone === true && !personCame(events);
+      // An answer in words, where that is all it was asked for, is something to show.
+      const answered =
+        unanswered &&
+        !failed &&
+        !waiting &&
+        !endsOnQuestion(events, false) &&
+        answersInFull(askOf(request.input.messages), lastWordsOf(events));
       const nothingToShow =
-        unanswered || (!deliverableRef && saidNothing(events, earlier));
+        (unanswered && !answered) ||
+        (!deliverableRef && saidNothing(events, earlier));
       const atComputer = waiting !== undefined && waitsAtComputer(waiting);
       const crewRunId = carried?.crewRunId;
       // What a crew's step that stays parked says of who comes back to it, or of what was done without them.

@@ -150,6 +150,15 @@ export function providerFailureAsRunError(
   );
 }
 
+/**
+ * Whether the model was only too busy to take the turn: what a provider answers with a 429, unless that is
+ * its way of saying the account is out of credit.
+ */
+export const rateLimited = (error: unknown): boolean =>
+  error instanceof Error &&
+  !error.message.startsWith(BILLING_REFUSAL) &&
+  /（HTTP 429）|\b429\b|rate.?limit|too many requests/i.test(error.message);
+
 /** The status {@link runError} writes into its sentence, read back by {@link worthTryingAgain}. */
 const STATUS_IN_SENTENCE = /（HTTP (\d{3})）/;
 

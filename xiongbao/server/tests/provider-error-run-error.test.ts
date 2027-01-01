@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { type BaseEvent, EventType } from "@ag-ui/client";
 import { Observable } from "rxjs";
-import { providerFailureAsRunError } from "../src/provider-error";
+import { providerFailureAsRunError, rateLimited } from "../src/provider-error";
 
 /**
  * A provider's refusal has to arrive as a sentence, not as a disconnected stream (audit N3).
@@ -168,5 +168,33 @@ describe("a provider's refusal becomes a readable RUN_ERROR", () => {
     };
     expect(refusal.code).toBe("XIONGBAO_PROVIDER_REQUEST_REFUSED");
     expect(refusal.message).toContain("model not found");
+  });
+});
+
+describe("只是模型太忙，还是别的出错", () => {
+  const said = async (status: number, body: string) => {
+    const { events } = await drain(
+      providerFailureAsRunError(failing(apiCallError(status, body))),
+    );
+    return new Error((events.at(-1) as { message?: string }).message);
+  };
+
+  test.each([
+    [429, '{"error":{"message":"Rate limit reached"}}', true],
+    [
+      429,
+      '{"error":{"message":"You exceeded your current quota, please check your plan and billing details"}}',
+      false,
+    ],
+    [402, '{"error":{"message":"Insufficient Balance"}}', false],
+    [500, '{"error":{"message":"oops"}}', false],
+  ])("服务商答 %d %s：%p", async (status, body, then) => {
+    expect(rateLimited(await said(status, body))).toBe(then);
+  });
+
+  test("没经过这一层的原话也认得，别的错不算", () => {
+    expect(rateLimited(new Error("429 Too Many Requests"))).toBe(true);
+    expect(rateLimited(new Error("socket hang up"))).toBe(false);
+    expect(rateLimited("429")).toBe(false);
   });
 });
