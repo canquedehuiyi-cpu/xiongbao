@@ -68,8 +68,10 @@ import {
   threadRuns,
   threads,
   users,
+  verifications,
   workItems,
 } from "../src/db/schema";
+import { TEAM_TENANT } from "../src/db/schema/tenant";
 import { createDeviceChannel } from "../src/devices/channel";
 import { createDeviceQueue } from "../src/devices/queue";
 import { createThreadResultPoster } from "../src/devices/queued-results";
@@ -2078,12 +2080,16 @@ test("the database does not take it that the card is closed: it is closed a mome
 }, 30_000);
 
 /** The conversation is the employee's in a group, where others read what is said. */
-const inAGroup = async ({ id, threadId }: { id: string; threadId: string }) =>
-  runAsTenant(id, async () => {
-    const at = { channelId: `${id}-group`, agentId: `${id}-bot` };
+const inAGroup = async (
+  { id, threadId }: { id: string; threadId: string },
+  /** Whose the group is: the team's, where others are in it. */
+  tenantId = id,
+) =>
+  runAsTenant(tenantId === id ? id : "platform", async () => {
+    const at = { channelId: `${id}-group`, agentId: `${id}-bot`, tenantId };
     await database
       .insert(channels)
-      .values({ id: at.channelId, name: "群", description: "" });
+      .values({ id: at.channelId, name: "群", description: "", tenantId });
     await database
       .insert(groupBotThreads)
       .values({ ...at, ownerUserId: id, threadId });
@@ -2704,6 +2710,32 @@ const letsBackIn = async (id: string) => {
   await settle(300);
   await notices(id);
 };
+/** All of it two minutes back, the time its person was out included: in the order it happened in. */
+const allWasAWhileAgo = (id: string) =>
+  runAsTenant("platform", async () => {
+    const back = 2 * 60_000;
+    await database
+      .update(acpTurns)
+      .set({
+        createdAt: sql`${acpTurns.createdAt} - interval '2 minutes'`,
+        updatedAt: sql`${acpTurns.updatedAt} - interval '2 minutes'`,
+        prompt: sql`case when ${acpTurns.prompt} ? 'claimedAt' then jsonb_set(${acpTurns.prompt}, '{claimedAt}',
+          to_jsonb((${acpTurns.prompt}->>'claimedAt')::float8 - ${back}::int)) else ${acpTurns.prompt} end`,
+      })
+      .where(eq(acpTurns.tenantId, id));
+    const out = eq(verifications.id, `access-outages:${id}`);
+    const [kept] = await database.select().from(verifications).where(out);
+    const outages = JSON.parse(kept?.value ?? "[]") as [number, number][];
+    expect(outages.length).toBeGreaterThan(0);
+    await database
+      .update(verifications)
+      .set({
+        value: JSON.stringify(
+          outages.map((times) => times.map((at) => at - back)),
+        ),
+      })
+      .where(out);
+  });
 const VOID = expect.stringMatching(/^账号停用过，停用前还没做完的活已经作废/);
 
 for (const how of ["there", "away", "restarted"] as const)
@@ -2720,13 +2752,44 @@ for (const how of ["there", "away", "restarted"] as const)
     if (how !== "there") await here.computer.isBack("running");
     await until(async () => (await here.reads()).length > 1);
     // Nobody who looks for what is still owed says it again.
-    await here.wasAWhileAgo();
+    await allWasAWhileAgo(here.id);
     await bringsOwed();
     await settle(300);
     await allSaid(here);
     expect(await here.reads()).toEqual([STILL, VOID]);
     expect(await here.cards()).toEqual(["failed"]);
+    // As the rest of what was void, and not as if somebody had cancelled it.
+    expect(await here.shown()).toEqual({ completed: ["stopped", "stopped"] });
     expect(here.computer.begun()).toBe(1);
+  }, 60_000);
+
+for (const how of ["at work", "done"] as const)
+  test(`a group was told that it will hear of the work, and the whole account is disabled (${how}): it hears how that ended once its person is back, and of no account`, async () => {
+    const here = await longWork(`disabled-group-${how.replace(" ", "-")}`);
+    await inAGroup(here, TEAM_TENANT);
+    const told = () =>
+      toldGroups
+        .filter(({ threadId }) => threadId === here.threadId)
+        .map(({ text }) => text);
+    await until(() => told().length > 0);
+    if (how === "done") {
+      // Its server is gone before what came of it could be said.
+      await here.computer.serverRestarts();
+      await here.isOver("done");
+    }
+    await disables(here.id);
+    await settle(300);
+    expect(told()).toHaveLength(1);
+    await letsBackIn(here.id);
+    await allWasAWhileAgo(here.id);
+    await bringsOwed();
+    await until(() => told().length > 1);
+    await allSaid(here);
+    expect(told()).toHaveLength(2);
+    expect(told().at(-1)).toMatch(
+      how === "done" ? /^这件活做完了/ : /^这件活停在这里/,
+    );
+    expect(told().at(-1)).not.toMatch(/账号|停用/);
   }, 60_000);
 
 test("the whole account is disabled while the hop waits for the work: void with the rest, and it is not given out again", async () => {
@@ -2734,7 +2797,7 @@ test("the whole account is disabled while the hop waits for the work: void with 
   await disables(here.id);
   await until(here.hopIsOver);
   await letsBackIn(here.id);
-  await here.wasAWhileAgo();
+  await allWasAWhileAgo(here.id);
   await bringsOwed();
   await settle(300);
   expect(await here.reads()).toEqual([]);
@@ -2750,7 +2813,7 @@ test("the whole account is disabled while the work waits for its computer: void,
   await disables(here.id);
   await letsBackIn(here.id);
   await here.computer.connects();
-  await here.wasAWhileAgo();
+  await allWasAWhileAgo(here.id);
   await bringsOwed();
   await until(async () => (await here.reads()).length > 1);
   await allSaid(here);
@@ -2776,7 +2839,7 @@ for (const how of ["at work", "restarted", "queued"] as const)
     await settle(300);
     expect(await here.reads()).toEqual([]);
     await letsBackIn(here.id);
-    await here.wasAWhileAgo();
+    await allWasAWhileAgo(here.id);
     await bringsOwed();
     await until(async () => (await here.reads()).length > 0);
     await allSaid(here);

@@ -257,7 +257,10 @@ export function createActivityStore(
   ): Promise<
     Map<
       string,
-      { status: "queued" | "running" | "failed" | "cancelled"; open: boolean }
+      {
+        status: "queued" | "running" | "failed" | "cancelled" | "stopped";
+        open: boolean;
+      }
     >
   > {
     const went: Awaited<ReturnType<typeof whereHandedWorkIs>> = new Map();
@@ -277,6 +280,7 @@ export function createActivityStore(
         status: acpTurns.status,
         failed: sql<boolean>`coalesce((${acpTurns.prompt}->>'failed')::boolean, false)`,
         card: tasks.status,
+        cardSays: tasks.lastError,
       })
       .from(acpTurns)
       .leftJoin(
@@ -296,7 +300,7 @@ export function createActivityStore(
       )
       // The last try's speaks for the hop.
       .orderBy(asc(acpTurns.createdAt));
-    for (const { runRef, status, failed, card } of turns) {
+    for (const { runRef, status, failed, card, cardSays } of turns) {
       const key = hopOf.get(runRef);
       if (!key) continue;
       if (!isFinalAcpTurnStatus(status))
@@ -304,6 +308,9 @@ export function createActivityStore(
           status: status === "queued" ? "queued" : "running",
           open: true,
         });
+      // Void with its person's whole account, as where the hop itself was: followed, its card is open still.
+      else if (status !== "done" && saysVoided(cardSays))
+        went.set(key, { status: "stopped", open: false });
       else if (card === "failed" || card === "cancelled")
         went.set(key, { status: card, open: false });
       else if (

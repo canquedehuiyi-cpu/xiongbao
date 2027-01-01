@@ -235,10 +235,11 @@ const waiting = (userId: string, tries: Readonly<Record<string, number>>) =>
  * An answer from the employee somebody was asked through, still to be written where it was asked
  * (`goesHome`, agents/handoff-runner.ts). The work was done before the ban, and this is all of it anybody
  * is shown. Not in a group others are in: what an employee says there waits for its owner's word, who was
- * out (`overBeforeTheBan`).
+ * out (`overBeforeTheBan`). This server's own words are (`fixed`): the group was told that it would hear how the
+ * work ended, and they say nothing of it or of anybody's account.
  */
 const answersGoingHome = sql`(${workItems.kind} = 'bot.message' and ${workItems.payload}->>'answerIn' <> '' and ${workItems.payload}->>'answer' <> ''
-  and not ${isInSharedGroup(sql`${workItems.payload}->>'answerIn'`)})`;
+  and (${workItems.payload}->>'fixed' <> '' or not ${isInSharedGroup(sql`${workItems.payload}->>'answerIn'`)}))`;
 
 /**
  * End everything of this person's that is queued or waiting, inside the transaction that lets them back in.

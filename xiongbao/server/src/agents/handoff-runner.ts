@@ -809,7 +809,10 @@ export function createHandoffRunner(options: {
           const home = goesHome(work);
           /** It is not void, however long its person was out. */
           const kept =
-            home && !(await answerIsShared?.(work).catch(() => false));
+            home &&
+            // In a group too, where it is this server's own words: how the work ended, and not what it came to.
+            (Boolean(work.fixed) ||
+              !(await answerIsShared?.(work).catch(() => false)));
           const tries = Array.from({ length: item.attempts }, (_, at) =>
             steadyRunId(HANDOFF_KIND, item.key, at + 1),
           );
