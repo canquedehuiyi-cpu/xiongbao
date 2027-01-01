@@ -315,6 +315,7 @@ import {
   createComputerWaitStore,
   createComputerWaitSweep,
   HANDOFF_WAIT_MS,
+  MAX_RESUME_ATTEMPTS,
   WAIT_POLL_MS,
   WAIT_SWEEP_MS,
 } from "./computer/waits";
@@ -4798,6 +4799,7 @@ await startupLifecycle.run(async (startup) => {
           answeredAt,
           messageId: (snapshot) =>
             `computer-wait-result:${wait.id}:${snapshot.toolCallId}`,
+          lastTry: wait.attempts + 1 >= MAX_RESUME_ATTEMPTS,
         }),
     });
     startup.acquireSync(

@@ -329,6 +329,39 @@ test("派给别的员工的、发在群组里的：按本人发出时的编号�
   );
 });
 
+test("答员工的提问、还在排队等接着做的：认得出；别人的、别的对话的不算", async () => {
+  const who = await person();
+  const other = await person();
+  const answer = (key: string, from: Person, threadId: string, id?: string) =>
+    runAsTenant(who.id, () =>
+      database.insert(workItems).values({
+        kind: "person.response",
+        key,
+        payload: {
+          ownerUserId: from.id,
+          threadId,
+          question: id ? { answerId: id } : {},
+          response: "按第二版来",
+        },
+      }),
+    );
+  const key = `${who.id}:ask`;
+  const again = `person-response:${key}2:${randomUUID()}`;
+  await answer(key, who, who.threadId);
+  await answer(`${key}2`, who, who.threadId, again);
+  await answer(`${key}3`, other, who.threadId);
+  await answer(`${key}4`, who, other.threadId);
+  const ids = ["", "2", "3", "4"].map((n) => `person-response:${key}${n}`);
+  // 退回来再答的那一次有自己的编号，头一次的编号不能拿它冒充。
+  expect(await ask(who, [...ids, again])).toEqual({
+    ...nothing,
+    taken: [ids[0], again],
+  });
+  await asPlatform(() =>
+    database.delete(workItems).where(eq(workItems.tenantId, who.id)),
+  );
+});
+
 test("附件被清掉了：说得出是哪一个；别人的对话、别人的附件、本人别的对话的附件一样都不说", async () => {
   const who = await person();
   const id = await file(who);

@@ -10,10 +10,12 @@ import {
 import { summonAnchor } from "@/components/bots/summon-card";
 import {
   Composer,
+  readdressed,
   toAgentOptions,
   toGroupOptions,
   withGroupMembers,
 } from "@/components/channels/composer";
+import { HomeUnsentNotice } from "@/components/channels/unsent-notice";
 import { WorkingNow } from "@/components/channels/working-now";
 import {
   type StarterPick,
@@ -37,6 +39,12 @@ import { currentUserQueryOptions, hasOwnName } from "@/lib/auth/queries";
 import { onFailedStart, takeFailedStart } from "@/lib/channels/pending-start";
 import { channelListQueryOptions } from "@/lib/channels/queries";
 import { useStartFromWords } from "@/lib/channels/start-from-words";
+import {
+  keepTyped,
+  leaveBox,
+  noteBox,
+  useStartBox,
+} from "@/lib/channels/unstarted";
 import { appConfig } from "@/lib/generated/application-config";
 import { useAnyBotSkillCommands } from "@/lib/plugins/skill-commands";
 import { wakerGroupsQueryOptions } from "@/lib/waker-groups/queries";
@@ -111,12 +119,16 @@ function RouteComponent() {
   const boxEmpty = useRef(true);
   const noteBoxEmpty = useCallback((empty: boolean) => {
     boxEmpty.current = empty;
+    noteBox({ empty });
   }, []);
   /** 输入框里本地放着、还没上传的附件，点示例时读：示例换掉字，不换掉附件。 */
   const boxFiles = useRef<readonly File[]>([]);
   const noteBoxFiles = useCallback((files: readonly File[]) => {
     boxFiles.current = files;
+    noteBox({ files: files.length });
   }, []);
+  // 框里的字从哪一条没开始成的来（`unstarted.ts`）：改了重发或者清空才算处理过，没动就走开照旧列着。
+  useStartBox(restored?.startId);
   // 一位都派不了活时，「先选模型」只算本人的员工：别人的员工本人改不了它的模型（终审 #21）。
   const starterPlan = useStarterPlan(roster, (agentId) =>
     Boolean(agents?.some((agent) => agent.id === agentId && agent.mine)),
@@ -130,9 +142,15 @@ function RouteComponent() {
   useEffect(
     () =>
       onFailedStart(() => {
-        if (typed.current) return;
+        // 写过又清空了的不算：框里没有会被冲掉的东西。
+        if (
+          typed.current &&
+          !(boxEmpty.current && boxFiles.current.length === 0)
+        )
+          return;
         const failed = takeFailedStart();
         if (!failed) return;
+        leaveBox();
         setPicked(null);
         setRestored(failed);
         setRestores((count) => count + 1);
@@ -210,6 +228,7 @@ function RouteComponent() {
             typed.current = true;
           }}
         >
+          <HomeUnsentNotice />
           {/*
            * The starter tour (a first-run list that sends on a click) and the examples under the box
            * (which only fill it) can be on screen together for somebody new. The tour stays as it was:
@@ -239,9 +258,13 @@ function RouteComponent() {
             key={restores}
             onEmptyChange={noteBoxEmpty}
             onFilesChange={noteBoxFiles}
+            onTakenAway={keepTyped}
             {...(restored
               ? {
-                  initialValue: restored.text,
+                  initialValue: readdressed(
+                    restored.text,
+                    roster.find(({ id }) => id === restored.agentId),
+                  ),
                   ...(restored.files ? { initialFiles: restored.files } : {}),
                 }
               : picked
@@ -301,6 +324,7 @@ function RouteComponent() {
             plan={starterPlan}
             replaces={() => !boxEmpty.current}
             onPick={(pick) => {
+              leaveBox();
               setRestored(null);
               setError(null);
               setPicked({ ...pick, files: boxFiles.current });

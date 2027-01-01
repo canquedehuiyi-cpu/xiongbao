@@ -62,6 +62,7 @@ tests/agent-summon.integration.test.ts
 tests/agent-test-connection-headers.test.ts
 tests/agent-test-connection-managed.test.ts
 tests/agent-tool-call-input.test.ts
+tests/answer-only.test.ts
 tests/answer-taken-back.integration.test.ts
 tests/app-access-arcade.integration.test.ts
 tests/app-access-card-and-approve.integration.test.ts
@@ -531,6 +532,8 @@ tests/goal-words.integration.test.ts
 tests/google-drive-rest.test.ts
 tests/google-oauth-transport.test.ts
 tests/granted-tools-destructive.test.ts
+tests/group-answered-beside.integration.test.ts
+tests/group-answered-early.integration.test.ts
 tests/group-ask-person.integration.test.ts
 tests/group-auto-delivery.integration.test.ts
 tests/group-bots-change.integration.test.ts

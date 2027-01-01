@@ -477,7 +477,7 @@ test("a failed send restored beside a second batch cannot be retried over the pe
  * because it was typed first and the whole reason this queue exists is that a correction must not
  * be read after the sentence correcting it.
  */
-test("the next turn carries a restored message, with its file, ahead of the newer words", async () => {
+test("a queued message the server refused stays listed with its file, and goes only when it is sent again", async () => {
   const firstRun = deferred();
   runAnswers = [
     () => firstRun.promise,
@@ -513,26 +513,30 @@ test("the next turn carries a restored message, with its file, ahead of the newe
   await settleReactWork();
   expect(runs).toHaveLength(2);
 
-  // The next thing sent takes it along.
+  // The next thing sent goes alone: nothing is sent again by itself, not even on another's back.
   await user.type(
     view.getByRole("textbox", { name: "消息" }),
     "And the summary too",
   );
   await user.click(view.getByRole("button", { name: "发送消息" }));
   await waitFor(() => expect(runs).toHaveLength(3));
+  expect(runs[2]?.messages.at(-1)?.content).toBe("And the summary too");
+  await settleReactWork();
+  expect(runs).toHaveLength(3);
 
-  const sent = runs[2]?.messages.at(-1);
-  expect(JSON.stringify(sent?.content)).toContain(
-    attachmentUrl("stored-plan.txt"),
-  );
-  // In the order they were typed: the message that failed, then the one typed after it.
-  expect(JSON.stringify(sent?.content)).toContain(
-    "Use the attached plan\\nAnd the summary too",
-  );
+  // Sent again by the person: the words as they were, with the file.
+  await user.click(view.getByRole("button", { name: /^重试发送/ }));
+  await waitFor(() => expect(runs).toHaveLength(4));
+  const sent = JSON.stringify(runs[3]?.messages.at(-1)?.content);
+  expect(sent).toContain(attachmentUrl("stored-plan.txt"));
+  expect(sent).toContain("Use the attached plan");
+  expect(sent).not.toContain("And the summary too");
 
-  // Carried, not copied: the queue gave it up to the run, so nothing is left waiting to run again.
-  expect(
-    view.container.querySelector("[aria-label^='移除排队消息']"),
-  ).toBeNull();
+  // Given up to the run, so nothing is left waiting to run again.
+  await waitFor(() =>
+    expect(
+      view.container.querySelector("[aria-label^='移除排队消息']"),
+    ).toBeNull(),
+  );
   expect(deletes).toEqual([]);
 });

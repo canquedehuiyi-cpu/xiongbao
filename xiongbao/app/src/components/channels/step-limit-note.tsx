@@ -35,10 +35,13 @@ export function ContinueLine({
   said,
   onContinue,
   dataAttribute,
+  press = "继续",
 }: {
   said: string;
   onContinue: () => unknown;
   dataAttribute: string;
+  /** 按钮上的字。 */
+  press?: string;
 }) {
   return (
     <p
@@ -51,7 +54,7 @@ export function ContinueLine({
         onClick={() => void onContinue()}
         type="button"
       >
-        继续
+        {press}
       </button>
     </p>
   );

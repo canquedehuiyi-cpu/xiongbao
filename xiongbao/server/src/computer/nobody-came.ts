@@ -35,6 +35,17 @@ export function wentOnNote(said: string): string {
   return `员工自己接着往下做了${last}。做成了就点「我处理完了」，直接做下一步；没做成，请先看看做到哪了，再重新开一次，免得做两遍。`;
 }
 
+/**
+ * On a crew's step that stays parked after its Bot went on and broke before it had begun: a model that was
+ * too busy, say. Nothing was done, so starting the run again does nothing twice.
+ */
+export const NOT_BEGUN_IN_STEP =
+  "员工接着做的时候停了，还没开始做，什么都没有改动。要让员工做，请重新开一次；已经自己处理好了，就点「我处理完了」，直接做下一步。";
+
+/** The same, with a question of the Bot's still open: the answer carries it on. */
+export const NOT_BEGUN_ASKED_IN_STEP =
+  "员工接着做的时候停了，还没开始做，什么都没有改动。它问了你一句话，还在等你答：答了它就接着做，不用重新开一次。";
+
 const AT_THE_COMPUTER = new Set([
   "computer_handoff",
   "computer_secret",

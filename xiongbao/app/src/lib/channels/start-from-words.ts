@@ -77,6 +77,8 @@ export function useStartFromWords(fallbackId: string | undefined) {
         text: draft.text,
         error: caught instanceof Error ? caught.message : "对话没能开始。",
         ...(files.length > 0 ? { files } : {}),
+        agentId: draft.agentId,
+        startId: pendingId,
       });
       if (router.state.location.pathname === pendingStartPath(pendingId))
         await navigate({ replace: true, to: "/" });
@@ -95,6 +97,7 @@ export function useStartFromWords(fallbackId: string | undefined) {
       // 占位页画的那一条：带附件时说一句附件正在上传。
       text: firstMessagePreview(draft.text, draft.files ?? []),
       agentId: draft.agentId,
+      words: draft,
     });
     await navigate({ params: { startId: pendingId }, to: "/start/$startId" });
     void startBehind(pendingId, draft);
