@@ -87,6 +87,7 @@ import {
   stepIsSettled,
   taskEvents,
   tasks,
+  wakerFlowRequests,
   wechatBindAttempts,
   wechatPrompts,
   workItems,
@@ -268,6 +269,8 @@ export async function voidWaitingWork(
   const unstarted = await voidTurns(tx, userId);
   await voidAskedTurns(tx, userId, runRefOfTurn);
   await skipMissedOccurrences(tx, userId);
+  // Before the runs still going are ended, which have not come to anything.
+  const flowsOver = await flowsOverBeforeTheBan(tx, userId, held);
   const steps = await voidPipelines(tx, userId);
   await voidMessages(tx, userId);
   const goals = await unstartedGoals(tx, userId);
@@ -276,7 +279,7 @@ export async function voidWaitingWork(
   );
   const { refs, replies, begun } = await voidQueue(tx, userId, rows);
   // After the queue: a firing writes its run and then asks whether its item is still its own.
-  await voidRuns(tx, userId, over);
+  await voidRuns(tx, userId, [...over, ...flowsOver]);
   await voidGroupReplies(tx, userId, replies, over);
   await sayWhyClosed(tx, userId, refs);
   await giveBackQuota(tx, userId, [...unstarted, ...goals, ...refs]);
@@ -1154,6 +1157,49 @@ async function overBeforeTheBan(
     ],
     rows,
   };
+}
+
+/**
+ * Firings whose WakerFlow run is done, or had failed or been stopped before the ban: `settleFlows`
+ * (automations/waker-executor.ts) has only to write that on them, and it is what they came to. One that
+ * failed while they were out was broken off by the ban, and is void.
+ */
+async function flowsOverBeforeTheBan(
+  tx: Transaction,
+  userId: string,
+  held: Held,
+): Promise<string[]> {
+  const rows = await tx
+    .select({
+      id: sql<string>`${automationFirings.id}::text`,
+      status: groupTaskRuns.status,
+      at: groupTaskRuns.updatedAt,
+    })
+    .from(automationFirings)
+    .innerJoin(
+      wakerFlowRequests,
+      and(
+        eq(wakerFlowRequests.tenantId, automationFirings.tenantId),
+        eq(wakerFlowRequests.requestId, automationFirings.id),
+      ),
+    )
+    .innerJoin(
+      groupTaskRuns,
+      and(
+        eq(groupTaskRuns.tenantId, automationFirings.tenantId),
+        eq(groupTaskRuns.id, wakerFlowRequests.runId),
+      ),
+    )
+    .where(
+      and(
+        eq(automationFirings.tenantId, userId),
+        inArray(automationFirings.status, ["running", "waiting"]),
+        inArray(groupTaskRuns.status, ["done", "failed", "aborted"]),
+      ),
+    );
+  return rows
+    .filter(({ status, at }) => status === "done" || held(+at, +at))
+    .map(({ id }) => id);
 }
 
 /**

@@ -190,8 +190,9 @@ for (const when of ["还在说", "说完了、正在收尾"] as const)
     if (!speaking) half.goOn();
     const there = speaking ? half.half : files.listing;
     try {
-      const flow = await scheduled(w, half, { recording: () => there });
+      const flow = await scheduled(w, half, {});
       await flow.fire();
+      await there;
       await w.ban();
       await w.back();
       const [step = ""] = flow.steps;
@@ -282,4 +283,43 @@ for (const late of [false, true])
     expect(ending([runId])).toEqual(late ? [] : [runId]);
     recorded();
     expect(ending([runId])).toEqual([]);
+  }, 30_000);
+
+for (const [when, became] of [
+  ["流程已经做完、还没记到这一次上", { status: "succeeded", why: null }],
+  ["第一步还在说", { status: "skipped", why: VOIDED_REASON }],
+] as const)
+  test(`${when}，随后停用又恢复：这一次记成 ${became.status}，不多算一次失败`, async () => {
+    const w = await world("mail");
+    const half = new SaysHalf({ agentId: w.bot });
+    const over = became.status === "succeeded";
+    if (over) half.goOn();
+    try {
+      const flow = await scheduled(w, half, {});
+      await flow.fire();
+      await (over ? flow.over() : half.half);
+      await w.ban();
+      await w.back();
+      const store = createAutomationStore(database);
+      const only: Partial<Executor> = { store };
+      await createWakerAutomationExecutor(only as Executor).settleFlows();
+      await runAsTenant(w.id, async () => {
+        const firings = await database
+          .select({
+            automationId: automationFirings.automationId,
+            status: automationFirings.status,
+            why: automationFirings.error,
+          })
+          .from(automationFirings)
+          .where(eq(automationFirings.tenantId, w.id));
+        expect(firings.map(({ status, why }) => ({ status, why }))).toEqual([
+          became,
+        ]);
+        expect(
+          await store.consecutiveFailures(firings[0]?.automationId ?? ""),
+        ).toBe(0);
+      });
+    } finally {
+      half.goOn();
+    }
   }, 30_000);

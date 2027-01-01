@@ -4543,6 +4543,7 @@ await startupLifecycle.run(async (startup) => {
           queue: createWorkQueue(database),
           owner: workOwner("routines"),
           runner: routineRunner,
+          accessLost: (userId, since) => accessLost(database, userId, since),
         }),
       (clock) => clock.stop(),
     );
