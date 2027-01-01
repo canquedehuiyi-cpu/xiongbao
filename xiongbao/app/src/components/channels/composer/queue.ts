@@ -78,8 +78,6 @@ export type QueuedMessage = {
   status?: QueuedStatus;
   /** Why sending failed or the outcome is uncertain. */
   reason?: string;
-  /** When true, never auto-drain or merge into an unrelated new send; only manual retry sends it. */
-  holdStandalone?: boolean;
   /** The coworker an `@` handed it to, for a message sent from the box and not known to have arrived. */
   agentId?: string | null;
   /** The crew flow it was to start, likewise. */
@@ -183,14 +181,6 @@ export type QueueTransition = {
   restoreIfRunFails: readonly QueuedMessage[];
 };
 
-function isStandalone(message: QueuedMessage): boolean {
-  return (
-    message.status === "unknown" ||
-    message.status === "checking" ||
-    message.holdStandalone === true
-  );
-}
-
 /**
  * The whole rule, as one pure function, so the interesting cases can be checked without a browser
  * and a live model between the test and the behaviour.
@@ -202,8 +192,8 @@ export function reduceQueue(
   switch (action.type) {
     case "submit": {
       if (!action.busy) {
-        const standalone = queue.filter(isStandalone);
-        const joinable = queue.filter((message) => !isStandalone(message));
+        const standalone = queue.filter(isHeldMessage);
+        const joinable = queue.filter((message) => !isHeldMessage(message));
         if (joinable.length === 0) {
           // Nothing joinable: the run IS the draft in the box, while standalone unsent/unknown
           // entries stay parked untouched until the person explicitly retries or removes them.

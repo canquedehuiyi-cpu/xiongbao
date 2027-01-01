@@ -352,7 +352,6 @@ test("派给别的员工的那一句：重发还是派给它，用原来的编�
       agentId: "reviewer",
       status: "unsent",
       sentAs: ["said-1"],
-      holdStandalone: true,
     }),
   );
   const page = render(view());
@@ -367,7 +366,6 @@ describe("服务器说清楚了的", () => {
     send = async () => {
       throw new SendFailureError("这个月的次数用完了。", {
         outcome: "unknown",
-        holdStandalone: true,
         ended: true,
       });
     };
@@ -460,7 +458,6 @@ describe("离开时", () => {
       fail(
         new SendFailureError("这位员工还在忙。", {
           outcome: "unsent",
-          holdStandalone: true,
           ended: true,
         }),
       );

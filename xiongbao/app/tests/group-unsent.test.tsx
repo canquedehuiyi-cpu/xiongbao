@@ -307,12 +307,20 @@ test("换了账号：看不到上一个人没发出去的话；他回来时还�
   on = () => {
     throw CUT();
   };
-  const page = open();
-  await say(page, "只给我自己看");
-  await page.findByRole("button", { name: /重试发送/ });
-  signIn("other");
-  await waitFor(() => expect(row(page)).toBeNull());
-  expect(page.queryByText("只给我自己看")).toBeNull();
-  signIn("me");
-  await waitFor(() => expect(row(page)).toContain("只给我自己看"));
+  const mine = open();
+  await say(mine, "只给我自己看");
+  await mine.findByRole("button", { name: /重试发送/ });
+  // 换人是整页重新打开（`SessionWatch`）；这一页画着的时候，它是谁的不会变。
+  const reopenedBy = async (id: string) => {
+    cleanup();
+    signIn(id);
+    const page = open();
+    await page.findByText("早");
+    return page;
+  };
+  const theirs = await reopenedBy("other");
+  expect(row(theirs)).toBeNull();
+  expect(theirs.queryByText("只给我自己看")).toBeNull();
+  const back = await reopenedBy("me");
+  await waitFor(() => expect(row(back)).toContain("只给我自己看"));
 });

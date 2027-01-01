@@ -12,6 +12,7 @@ export {
   type CommandOption,
   type ComposerDraft,
   canSendDraft,
+  readdressed,
 } from "./draft";
 export {
   type QueueAction,

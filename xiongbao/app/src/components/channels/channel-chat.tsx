@@ -42,6 +42,7 @@ import {
 import { ComposerModel } from "@/components/channels/composer/model-picker";
 import { NextStepChips } from "@/components/channels/composer/next-step-chips";
 import {
+  BUSY_UNSENT_REASON,
   DISCONNECTED_UNKNOWN_REASON,
   DISCONNECTED_UNSENT_REASON,
   httpStatusOfError,
@@ -81,7 +82,7 @@ import {
   approvalInboxOptions,
   carryingOnAfterApproval,
 } from "@/lib/approvals";
-import { currentUserQueryOptions } from "@/lib/auth/queries";
+import { usePageAccount } from "@/lib/auth/page-account";
 import { checkSession } from "@/lib/auth/session-watch";
 import {
   type AcpCardTracker,
@@ -134,6 +135,7 @@ import {
 } from "@/lib/channels/turns-finished-away";
 import {
   askTaken,
+  holdUnsent,
   newUnsent,
   type Sending,
   type Settled,
@@ -562,7 +564,6 @@ function turnFailed(
         : DISCONNECTED_UNSENT_REASON,
       {
         outcome: startedOnServer ? "unknown" : "unsent",
-        holdStandalone: true,
         accountCut: true,
         ended: true,
         httpStatus,
@@ -572,16 +573,14 @@ function turnFailed(
     return new SendFailureError(message, {
       // Even one that says nothing was done may be on record in the conversation: it is asked after.
       outcome: "unknown",
-      holdStandalone: true,
       accountCut: true,
       ended: true,
       ...status,
     });
-  // 尚未收到 RUN_STARTED 时的 503 属于网关明确拒收，允许后续人工发送顺带携带，但仍不自动重发。
+  // 尚未收到 RUN_STARTED 时的 503 是明确拒收：确实没送到。
   const refusedBefore = !startedOnServer && httpStatus === 503;
-  return new SendFailureError(message, {
+  return new SendFailureError(refusedBefore ? BUSY_UNSENT_REASON : message, {
     outcome: refusedBefore ? "unsent" : "unknown",
-    holdStandalone: !refusedBefore,
     ended:
       saidByServer ||
       refusedBefore ||
@@ -649,10 +648,7 @@ export function ChannelChat({
 }) {
   // The core attaches the frontend tool registry; direct agent runs do not.
   const { copilotkit: copilotCore } = useChatRuntime();
-  const accountId = useQuery({
-    ...currentUserQueryOptions(),
-    enabled: false,
-  }).data?.id;
+  const accountId = usePageAccount();
   // Mentions are scoped to the channel's permitted agents.
   const { data: agentProfiles } = useQuery(agentListQueryOptions());
   // Groups expand into their members in the `@` menu (spec B1); a failed read just lists no Groups.
@@ -1633,7 +1629,6 @@ export function ChannelChat({
       );
       turnFailure.current = new SendFailureError(NOT_SENT, {
         outcome: "unsent",
-        holdStandalone: true,
         ended: true,
       });
       setRunError(NOT_SENT);
@@ -1684,7 +1679,6 @@ export function ChannelChat({
     if (turnsRef.current > 0 || agentRef.current.isRunning) {
       throw new SendFailureError("这位员工还在忙。等它做完，或者先让它停下。", {
         outcome: "unsent",
-        holdStandalone: true,
         ended: true,
       });
     }
@@ -2109,6 +2103,11 @@ export function ChannelChat({
     // the seed has no box to go back into — it was typed on a screen that has already navigated
     // away. The transcript keeps the seeded message and the notice under it says what happened; one
     // that never arrived is listed as not sent, to be sent again or removed.
+    // Kept, and taken back or already being sent by another window since: not this one's to send.
+    if (pending.kept && place && !holdUnsent(place, pending.kept.id)) {
+      setSeedMissing(true);
+      return;
+    }
     // A `/` skill is still at the start of its words, where the server finds it.
     // 新对话页上一起发的附件也在这里，已经传进这个对话，和以后带附件的消息走同一条路发出去。
     void sayKept(pending.text, pending.attachments, pending.kept).catch(
@@ -2116,7 +2115,7 @@ export function ChannelChat({
     );
 
     // Keep `seed` in state; transcriptMessages gives it up once the agent holds a user turn.
-  }, [sayKept]);
+  }, [place, sayKept]);
 
   /*
    * 下一步提示显示与否。读的是当前对话的缓存，而且只认为对话现在最后一句写的那份（`nextStepsAreCurrent`）。

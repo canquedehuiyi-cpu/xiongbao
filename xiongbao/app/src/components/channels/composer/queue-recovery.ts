@@ -10,8 +10,6 @@ export type SendFailureOutcome = "unsent" | "unknown";
 export type ClassifiedSendFailure = {
   outcome: SendFailureOutcome;
   reason: string;
-  /** True when the entry must never auto-drain or merge into an unrelated new send. */
-  holdStandalone: boolean;
   accountCut: boolean;
   /**
    * 服务器说清楚了的：拒绝了，或者这一轮出错收尾，原因已经在屏幕上。没听到回音的（断网、网关不答）不是。
@@ -27,7 +25,6 @@ export type ClassifiedSendFailure = {
 export class SendFailureError extends Error {
   override readonly name = "SendFailureError";
   readonly outcome: SendFailureOutcome;
-  readonly holdStandalone: boolean;
   readonly accountCut: boolean;
   readonly ended: boolean;
   readonly httpStatus: number | undefined;
@@ -36,7 +33,6 @@ export class SendFailureError extends Error {
     message: string,
     options: {
       outcome: SendFailureOutcome;
-      holdStandalone: boolean;
       accountCut?: boolean;
       ended?: boolean;
       httpStatus?: number;
@@ -44,13 +40,14 @@ export class SendFailureError extends Error {
   ) {
     super(message);
     this.outcome = options.outcome;
-    this.holdStandalone = options.holdStandalone;
     this.accountCut = options.accountCut ?? false;
     this.ended = options.ended ?? false;
     this.httpStatus = options.httpStatus;
   }
 }
 
+export const BUSY_UNSENT_REASON =
+  "服务器正忙，没有收下这句话，员工没有看到。原文和附件都在。";
 export const DISCONNECTED_UNSENT_REASON =
   "账号已断开或登录失效，消息未发送，已保留原文和附件。";
 export const DISCONNECTED_UNKNOWN_REASON =
@@ -94,7 +91,6 @@ export function classifySendFailure(error: unknown): ClassifiedSendFailure {
     return {
       outcome: error.outcome,
       reason: error.message,
-      holdStandalone: error.holdStandalone,
       accountCut: error.accountCut,
       ended: error.ended,
       keep: error.accountCut || !error.ended,
@@ -111,7 +107,6 @@ export function classifySendFailure(error: unknown): ClassifiedSendFailure {
       // 连「什么都没有做」的那一句，也可能已经记在对话里：问过才知道。
       outcome: "unknown",
       reason: message,
-      holdStandalone: true,
       accountCut: true,
       ended: true,
       keep: true,
@@ -121,7 +116,6 @@ export function classifySendFailure(error: unknown): ClassifiedSendFailure {
     return {
       outcome: "unsent",
       reason: DISCONNECTED_UNSENT_REASON,
-      holdStandalone: true,
       accountCut: true,
       ended: true,
       keep: true,
@@ -132,7 +126,6 @@ export function classifySendFailure(error: unknown): ClassifiedSendFailure {
   return {
     outcome: "unknown",
     reason: message || "发送失败，请先核对对话后再决定是否重发。",
-    holdStandalone: true,
     accountCut: false,
     ended: !unheard,
     keep: unheard,

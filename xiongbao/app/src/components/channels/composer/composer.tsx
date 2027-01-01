@@ -338,6 +338,16 @@ export type ComposerProps = {
    */
   onFilesChange?: (files: readonly File[]) => void;
   /**
+   * 没发出的字按哪段对话存（离开再回来接着写）。不给就是 `channelId`；群组的输入框不收附件，所以没有
+   * `channelId`，用这一个。
+   */
+  draftId?: string;
+  /**
+   * 账号断开或者换了人，页面马上整页跳走，输入框里还有没发的。没有对话可存的输入框（首页、新对话页）用它留一份；
+   * 有对话的自己存（见 `draftId`）。
+   */
+  onTakenAway?: (draft: ComposerDraft) => void;
+  /**
    * 下一步提示里的第一句。输入框空着时它代替占位文字，右边叠一个「Tab」键帽；按 Tab 或 → 、或在手机上点这行灰字，
    * 就把它填进输入框，不发送。
    *
@@ -457,16 +467,19 @@ export function Composer({
   routine,
   onEmptyChange,
   onFilesChange,
+  draftId,
+  onTakenAway,
   suggestion,
   fillRef,
 }: ComposerProps) {
   const draftScope = accountId ? { accountId, workspaceId } : undefined;
+  const draftAt = channelId ?? draftId;
   /*
    * 去连接、去申请授权之前存下的草稿（`draft.ts` 的返回点）：回到这段对话时从这里接着写，字和传好的附件都在。
    * 读而不清，清在下面挂载后的 effect 里：React 可能把初始化跑两遍。
    */
   const [restored] = useState(() =>
-    channelId ? readStashedDraft(channelId, draftScope) : null,
+    draftAt ? readStashedDraft(draftAt, draftScope) : null,
   );
   const [value, setValue] = useState<Segment[]>(() =>
     restored
@@ -696,17 +709,17 @@ export function Composer({
    * 服务器，发出时照样交给消息。返回点也取走，连接页不再提醒回来。
    */
   useEffect(() => {
-    if (!channelId) return;
+    if (!draftAt) return;
     const scope = accountId ? { accountId, workspaceId } : undefined;
     if (restored) {
-      clearStashedDraft(channelId, scope);
+      clearStashedDraft(draftAt, scope);
       for (const attachment of restored.attachments) {
         const rowId = stagedRowId(attachment);
         if (rowId !== undefined) uploadedRows.current.add(rowId);
       }
     }
     if (peekReturnPoint(scope)?.channelId === channelId) takeReturnPoint(scope);
-  }, [channelId, restored, accountId, workspaceId]);
+  }, [channelId, draftAt, restored, accountId, workspaceId]);
 
   /**
    * 附件先放在本地、等对话建好再上传（见 `deferUploads`）。只在还没有对话时成立：有了 `channelId` 就照常
@@ -852,26 +865,49 @@ export function Composer({
    * 的字和附件要用 ref：卸载时的清理函数只看得到挂载那一刻的值。ref 在每次提交后的 effect 里更新；卸载时的清理
    * 在最后一次提交之后才跑，读到的就是屏幕上最后的样子。
    */
-  const latestDraft = useRef({ segments: value, attachments: staged });
+  const latestDraft = useRef({
+    segments: value,
+    attachments: staged,
+    files: stagedFiles,
+  });
   const skipDraftStash = useRef(false);
+  const takenAway = useRef(onTakenAway);
   useEffect(() => {
     skipDraftStash.current = false;
     return onSessionEvent((event) => {
-      if (event === "switched") skipDraftStash.current = true;
+      // 草稿不带账号存的，换了人以后会让后来的人看到。
+      if (event === "switched" && !accountId) skipDraftStash.current = true;
+      const { segments, attachments, files } = latestDraft.current;
+      takenAway.current?.(toDraft(segments, attachments, files));
     });
-  }, []);
+  }, [accountId]);
   // 提交后再记，不在渲染时写 ref：被丢弃的渲染不会留下没发生过的草稿。
   useEffect(() => {
-    latestDraft.current = { segments: value, attachments: staged };
-  });
-  useEffect(() => {
-    if (!channelId) return;
-    const scope = accountId ? { accountId, workspaceId } : undefined;
-    return () => {
-      if (skipDraftStash.current) return;
-      stashDraft(channelId, latestDraft.current, scope);
+    latestDraft.current = {
+      segments: value,
+      attachments: staged,
+      files: stagedFiles,
     };
-  }, [channelId, accountId, workspaceId]);
+    takenAway.current = onTakenAway;
+  });
+  /*
+   * 卸载时存。刷新、账号断开都是整页离开，React 不卸载，所以那两个时候也存一遍。
+   */
+  useEffect(() => {
+    if (!draftAt) return;
+    const scope = accountId ? { accountId, workspaceId } : undefined;
+    const stash = () => {
+      if (skipDraftStash.current) return;
+      stashDraft(draftAt, latestDraft.current, scope);
+    };
+    window.addEventListener("pagehide", stash);
+    const off = onSessionEvent(stash);
+    return () => {
+      window.removeEventListener("pagehide", stash);
+      off();
+      stash();
+    };
+  }, [draftAt, accountId, workspaceId]);
 
   /**
    * Take a chip off the strip. That is all this does, and the row it stood for is deliberately

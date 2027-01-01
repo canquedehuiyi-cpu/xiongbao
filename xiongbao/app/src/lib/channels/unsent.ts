@@ -42,6 +42,10 @@ export type UnsentMessage = QueuedMessage & {
   sentAs: readonly string[];
   /** 发出去不带编号的（启动群组流程），没听到回音也没法问：要对人说的话。 */
   untraceable?: string;
+  /** 还没有对话的（`unstarted.ts`）：「发给」里选了谁，按顺序；空的是交给系统挑。 */
+  to?: readonly string[];
+  /** 同上：随它选的文件叫什么。文件本身在 `kept-files.ts`，那时还没有地方可传。 */
+  files?: readonly string[];
 };
 
 type Stored = {
@@ -64,6 +68,9 @@ export const UNCLEAR_REASON =
   "说不准员工看到没有。先看一眼对话里有没有它、做了没有，再决定要不要重新发送。";
 export const ASKING_REASON = "正在确认有没有送到…";
 export const UNREACHABLE_REASON = "暂时连不上，连上以后再确认有没有送到。";
+
+/** 还没有对话的话记在这里，`channelId` 的位置写它。 */
+export const NOWHERE = "new";
 
 /** 存储不可用时、以及只记在这一页的，放在这里。 */
 const memory = new Map<string, string>();
@@ -242,7 +249,6 @@ function released(stored: Stored, reason = LEFT_BEHIND_REASON): Stored {
             ...message,
             status: "unsent",
             reason,
-            holdStandalone: true,
           }
         : message,
   };
@@ -303,6 +309,13 @@ export function forgetUnsent(place: UnsentPlace, id: string): void {
   changed();
 }
 
+/** 对话删掉了，或者本人一条也不要了。 */
+export function forgetUnsentAt(place: UnsentPlace): void {
+  for (const key of keysUnder(prefixOf(place))) drop(key);
+  report();
+  changed();
+}
+
 /** 离开一段对话：还排着队的不会再自己发，改成没发出去，留着。 */
 export function leaveUnsent(place: UnsentPlace, id: string): void {
   const key = keyOf(place, id);
@@ -312,6 +325,28 @@ export function leaveUnsent(place: UnsentPlace, id: string): void {
   holding.delete(key);
   report();
   changed();
+}
+
+/** 由这一页拿着：别处不再列它。已经没有了，或者别的窗口正拿着，就拿不到。 */
+export function holdUnsent(place: UnsentPlace, id: string): boolean {
+  if (!claim(place, id)) return false;
+  changed();
+  return true;
+}
+
+/** 同上，这一页上画着的先不动：重新发送前问的那一下，那一条还在原处。 */
+function claim(place: UnsentPlace, id: string): boolean {
+  const key = keyOf(place, id);
+  const stored = read(key);
+  if (!stored || (isHeld(stored) && stored.holder?.page !== page)) return false;
+  write(
+    key,
+    { ...stored, holder: { page, at: Date.now() } },
+    place.pageOnly === true,
+  );
+  holding.add(key);
+  report();
+  return true;
 }
 
 /** 自己拿着的不看时间：电脑睡了一会儿，这一页还在。 */
@@ -358,6 +393,8 @@ export function unsentPlaces(
     const stored = read(key);
     if (!stored || isHeld(stored)) continue;
     const { channelId } = stored.place;
+    // 还没有对话的另有列法（`unstarted.ts`）。
+    if (channelId === NOWHERE) continue;
     counts.set(channelId, (counts.get(channelId) ?? 0) + 1);
   }
   return [...counts].map(([channelId, count]) => ({ channelId, count }));
@@ -482,7 +519,6 @@ export async function settleUnsent(
       ...message,
       ...verdict,
       attachments: left,
-      holdStandalone: true,
       ...(lost.length > 0 ? { lostFiles: lost } : {}),
     });
   }
@@ -623,7 +659,6 @@ export async function sendUnsent(
           ...part,
           status: failure.outcome,
           reason: failure.reason,
-          holdStandalone: failure.holdStandalone,
         });
     if (box !== undefined) throw error;
     return "kept";
@@ -658,7 +693,6 @@ async function ask(
       const found = asFound(stored);
       keepUnsent(place, {
         ...found,
-        holdStandalone: true,
         ...(unreachable && found.status === "checking"
           ? { reason: UNREACHABLE_REASON }
           : {}),
@@ -669,7 +703,7 @@ async function ask(
 }
 
 /**
- * 本人按了「重新发送」。再问一次，确实该发才给出来；已经送到了、还在确认、连不上、或者刚发现附件没了，都给 null，
+ * 本人按了「重新发送」。再问一次，确实该发才给出来，给出来时由这一页拿着（不发了要 `leaveUnsent`）；已经送到了、还在确认、连不上、或者刚发现附件没了，都给 null，
  * 那一条上写着为什么。
  */
 export async function readyToResend(
@@ -678,9 +712,11 @@ export async function readyToResend(
   tell?: (settled: Settled) => void,
 ): Promise<UnsentMessage | null> {
   const before = unsentAt(place).find((message) => message.id === id);
-  if (!before || before.status === "checking") return null;
+  // 先拿住再问：两个窗口同时按，只有一个能往下走。
+  if (!before || before.status === "checking" || !claim(place, id)) return null;
+  let asked: Settled | undefined;
   try {
-    tell?.(await settleUnsent(place, [id]));
+    asked = await settleUnsent(place, [id]);
   } catch {
     keepUnsent(place, {
       ...before,
@@ -688,9 +724,12 @@ export async function readyToResend(
     });
     return null;
   }
+  tell?.(asked);
+  leaveUnsent(place, id);
   const now = unsentAt(place).find((message) => message.id === id);
   if (!now || now.status !== before.status) return null;
   if ((now.lostFiles?.length ?? 0) !== (before.lostFiles?.length ?? 0))
     return null;
-  return now.text.trim() || now.attachments.length > 0 ? now : null;
+  if (!now.text.trim() && now.attachments.length === 0) return null;
+  return claim(place, id) ? now : null;
 }

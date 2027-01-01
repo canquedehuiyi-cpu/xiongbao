@@ -4,11 +4,13 @@ import {
   type QueryClient,
 } from "@tanstack/react-query";
 import type { NextStepEnding, NextSteps } from "@xiongbao/shared/next-steps";
+import { currentPageUserId } from "@/lib/auth/session-watch";
 import { botLifecycleKeys } from "@/lib/bot-lifecycle/queries";
 import { client, tryClient } from "@/lib/client";
 import { settingsKeys } from "@/lib/settings/queries";
 import { wakerGroupKeys } from "@/lib/waker-groups/queries";
 import { type AgentChannel, type ChannelPage, channelKeys } from "./queries";
+import { forgetUnsentAt } from "./unsent";
 
 /**
  * Start a new channel with one or more coworkers.
@@ -195,8 +197,11 @@ export function deleteChannelMutationOptions(
     // The roster only. The open channel's detail query would refetch into the fresh 404 and
     // flash an error before the navigate-home lands; left alone, it keeps its cache and the
     // navigation happens with nothing to complain about.
-    onSuccess: () =>
-      queryClient.invalidateQueries({ queryKey: channelKeys.list() }),
+    onSuccess: (_, channelId) => {
+      const accountId = currentPageUserId();
+      if (accountId) forgetUnsentAt({ accountId, channelId });
+      return queryClient.invalidateQueries({ queryKey: channelKeys.list() });
+    },
   });
 }
 

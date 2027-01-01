@@ -24,6 +24,7 @@ import {
   Composer,
   type ComposerDraft,
   type ComposerFill,
+  type ComposerProps,
   type CrewOption,
   type DroppedAttachments,
   type QueueAction,
@@ -105,6 +106,7 @@ export function ConversationView({
   suggestion,
   fillRef,
   onEmptyChange,
+  box,
   onSubmit,
   onSettled,
   onStop,
@@ -225,6 +227,11 @@ export function ConversationView({
   fillRef?: Ref<ComposerFill>;
   /** 输入框空不空。See `Composer`. */
   onEmptyChange?: (empty: boolean) => void;
+  /** 新对话页的输入框：放回来的字和文件，和它们的去向。See `Composer`. */
+  box?: Pick<
+    ComposerProps,
+    "initialValue" | "initialFiles" | "onFilesChange" | "onTakenAway"
+  >;
   /** `sending` carries the id to send it under, which is what the server is asked about afterwards. */
   onSubmit: (draft: ComposerDraft, sending: Sending) => void | Promise<void>;
   /** What the server answered about messages nobody had heard back about (`lib/channels/unsent.ts`). */
@@ -438,7 +445,11 @@ export function ConversationView({
       void (async () => {
         // Asked once more first: what has arrived since is not sent again.
         const target = await readyToResend(placeRef.current, id, tell);
-        if (!target || !mounted.current || inFlightRef.current) return;
+        if (!target) return;
+        if (!mounted.current || inFlightRef.current) {
+          leaveUnsent(placeRef.current, id);
+          return;
+        }
         await send(
           {
             text: target.text,
@@ -576,6 +587,7 @@ export function ConversationView({
           {...(suggestion !== undefined ? { suggestion } : {})}
           {...(fillRef ? { fillRef } : {})}
           {...(onEmptyChange ? { onEmptyChange } : {})}
+          {...box}
           statusLine={statusLine}
           {...(routine ? { routine } : {})}
           agents={agents}

@@ -682,7 +682,6 @@ describe("messages that did not arrive", () => {
     id: string,
     text: string,
     status: NonNullable<QueuedMessage["status"]>,
-    holdStandalone = true,
   ): QueuedMessage => ({
     id,
     text,
@@ -690,7 +689,6 @@ describe("messages that did not arrive", () => {
     attachments: [attachment(`file-${id}`)],
     status,
     reason: "账号已断开",
-    holdStandalone,
   });
   const showing = (
     queue: readonly QueuedMessage[],
@@ -720,13 +718,13 @@ describe("messages that did not arrive", () => {
     ]);
   });
 
-  test("a new message takes none of them along, except one the server refused", () => {
+  test("a new message takes none of them along", () => {
     const waiting = showing(
       [],
       [
         kept("unknown", "旧的未知消息", "unknown"),
         kept("checking", "正在确认的", "checking"),
-        kept("refused", "服务器没收的", "unsent", false),
+        kept("refused", "服务器没收的", "unsent"),
       ],
     );
 
@@ -737,14 +735,13 @@ describe("messages that did not arrive", () => {
       busy: false,
     });
 
-    expect(result.run?.text).toBe("服务器没收的\n新提问");
+    expect(result.run?.text).toBe("新提问");
     expect(result.queue.map((message) => message.id)).toEqual([
       "unknown",
       "checking",
-    ]);
-    expect(result.restoreIfRunFails.map((message) => message.id)).toEqual([
       "refused",
     ]);
+    expect(result.restoreIfRunFails).toEqual([]);
   });
 
   test("what is kept replaces what was shown, ahead of what is parked", () => {

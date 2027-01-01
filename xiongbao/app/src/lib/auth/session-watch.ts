@@ -27,6 +27,9 @@ let checking: Promise<void> | undefined;
 export type SessionEvent = "lost" | "switched";
 const sessionListeners = new Set<(event: SessionEvent) => void>();
 
+/** The account this page opened for, if SessionWatch is mounted. */
+export const currentPageUserId = (): string | undefined => pageUserId;
+
 /** 在登录失效或换号跳转前收到通知，用于保留当前账号的未发送内容并避免误删或泄露。 */
 export function onSessionEvent(
   listener: (event: SessionEvent) => void,

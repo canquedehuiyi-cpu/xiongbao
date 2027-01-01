@@ -36,6 +36,7 @@ import {
   answerPersonQuestionMutationOptions,
   approvalInboxOptions,
 } from "@/lib/approvals";
+import { usePageAccount } from "@/lib/auth/page-account";
 import { currentUserQueryOptions } from "@/lib/auth/queries";
 import { ConversationWorkingContext } from "@/lib/channels/conversation-working";
 import { requestNextStepsMutationOptions } from "@/lib/channels/mutations";
@@ -280,7 +281,6 @@ export function GroupChat({ channelId }: { channelId: string }) {
           // It answered, and the answer was cut short: the flow may well have started.
           throw new SendFailureError(CREW_UNCLEAR, {
             outcome: "unknown",
-            holdStandalone: true,
           });
         });
       setStarted({ label: option?.label ?? "群组", runId: run.runId });
@@ -321,7 +321,7 @@ export function GroupChat({ channelId }: { channelId: string }) {
       mounted.current = false;
     };
   }, []);
-  const accountId = me?.id;
+  const accountId = usePageAccount();
   const place = useMemo<UnsentPlace>(
     () =>
       accountId
@@ -686,6 +686,8 @@ export function GroupChat({ channelId }: { channelId: string }) {
           compact
           crews={crewOptions}
           {...(offeredNextSteps ? { suggestion: offeredNextSteps[0] } : {})}
+          draftId={channelId}
+          {...(accountId ? { accountId } : {})}
           fillRef={composerFill}
           onEmptyChange={setComposerEmpty}
           onSubmit={async (draft) => {
