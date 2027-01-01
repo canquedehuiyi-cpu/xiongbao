@@ -71,6 +71,10 @@ export async function dropAcpTurnsOf(
     );
 }
 
+/** 转交给他的活，第一次没做成、等着再试时电脑变了：可能已经做了一部分，先请本人核对。 */
+export const HOP_OF_CHANGED_COMPUTER =
+  "转交出去的这件活还没做完，它用的那台电脑就被移除或换了账号，停在这里，不会自己接着做。可能已经做了一部分，请先核对，需要的话再重新交代。";
+
 export type DroppedTurn = {
   tenantId: string;
   agentId: string;

@@ -455,7 +455,7 @@ export function createHandoffDesk(options: {
           from,
           target,
           "computer_changed",
-          `The computer ${found.name} works on was removed or connected again after the person approved this, so nothing was sent. Ask the person again if it is still needed.`,
+          `批准以后，${found.name}工作的那台电脑移除过或者重新配对过，所以没有交出去。还需要的话请重新发起。`,
         );
       }
 

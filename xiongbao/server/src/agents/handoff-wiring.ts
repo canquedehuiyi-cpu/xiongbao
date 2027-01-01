@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { workOwner } from "@xiongbao/shared/work-owner";
-import { eq, inArray } from "drizzle-orm";
+import { and, eq, inArray } from "drizzle-orm";
 import { type AuditStore, handoffInitiator } from "../audit";
 import type { StartupScope } from "../auth/role-writer-lifecycle";
 import type { GroupConversations } from "../channels/group";
@@ -16,10 +16,12 @@ import {
   groupBotThreads,
   intelligenceChannelMappings,
   threads,
+  workItems,
 } from "../db/schema";
 import type { QuotaService } from "../quota/limits";
 import type { TaskProjector } from "../tasks/projector";
 import { runAsTenant } from "../tenant/context";
+import { computerChangedSince } from "../threads/called-off";
 import { type HoldConversation, heldLock } from "../threads/one-at-a-time";
 import { repeatAfterEach } from "../work/loop";
 import {
@@ -33,6 +35,7 @@ import { createHandoffDelivery } from "./handoff-delivery";
 import { createHandoffRunner, type HandoffWork } from "./handoff-runner";
 import { signHandoffDeliveryRun } from "./handoff-signing";
 import type { AgentActor } from "./profile-types";
+import { loadDeviceAcpEmployee } from "./runtime-agents";
 import { serverTurnAdmission } from "./turn-admission";
 
 /**
@@ -90,7 +93,9 @@ type Line = {
  */
 export const sayWhereHopWasAsked =
   (database: Database, say: (line: Line) => Promise<boolean>) =>
-  async (line: Omit<Line, "text">): Promise<boolean> => {
+  async (
+    line: Omit<Line, "text"> & Partial<Pick<Line, "text">>,
+  ): Promise<boolean> => {
     const [thread] = await runAsTenant(line.tenantId, () =>
       database
         .select({ agentId: threads.agentId })
@@ -101,8 +106,33 @@ export const sayWhereHopWasAsked =
     return say({
       ...line,
       ...(thread ? { agentId: thread.agentId } : {}),
-      text: QUEUED_CUT_REASON,
+      text: line.text ?? QUEUED_CUT_REASON,
     });
+  };
+
+/**
+ * Whether the external employee a hop is for works on a computer of the person's that was removed, or was
+ * another account's, since the hop was offered: both by the database's clock. In the person's own frame.
+ */
+export const hopComputerChangedFrom =
+  (database: Database) =>
+  async (work: HandoffWork, key: string): Promise<boolean> => {
+    const employee = await loadDeviceAcpEmployee(database, work.toBotId);
+    if (!employee || employee.runtime === "cloud") return false;
+    const [hop] = await database
+      .select({ offeredAt: workItems.createdAt })
+      .from(workItems)
+      .where(and(eq(workItems.kind, HANDOFF_KIND), eq(workItems.key, key)))
+      .limit(1);
+    return (
+      hop !== undefined &&
+      computerChangedSince(
+        database,
+        work.actorId,
+        employee.deviceId,
+        hop.offeredAt,
+      )
+    );
   };
 
 /**
@@ -181,6 +211,7 @@ export async function startHandoffDelivery(deps: {
     // The asking conversation, told what it is waiting on once the queue has moved for a hop.
     onSettled: (work) => channelStore.signalWork(work.threadId),
     answerGone: answerGoneFrom(database),
+    computerChanged: hopComputerChangedFrom(database),
     ...(say ? { sayStopped: sayWhereHopWasAsked(database, say) } : {}),
     delivery: createHandoffDelivery({
       admission: serverTurnAdmission,

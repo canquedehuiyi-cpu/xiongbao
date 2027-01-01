@@ -1298,7 +1298,7 @@ for (const [what, change] of [
       "ours",
     ]);
     expect(here.continued).toHaveLength(3);
-    if (!same) expect(here.continued[0]).toContain("so nothing was sent");
+    if (!same) expect(here.continued[0]).toContain("所以没有交出去");
   });
 
 for (const [choose, kind, machine] of [...MODES, FOLDER])

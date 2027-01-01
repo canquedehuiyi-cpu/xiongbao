@@ -30,6 +30,10 @@ import {
 import { conversationBusy } from "../threads/one-at-a-time";
 import { DEFAULT_MAX_ATTEMPTS, type WorkQueue } from "../work/queue";
 import { QUEUED_CUT_REASON } from "../xiongbao-account/sign-in";
+import {
+  HOP_OF_CHANGED_COMPUTER,
+  TURN_OF_REMOVED_COMPUTER,
+} from "./acp/account-cut";
 import { isEndpointRefusal } from "./endpoint";
 import { HANDOFF_KIND, handoffRunId } from "./handoff";
 import { botPauseReason } from "./lifecycle";
@@ -158,6 +162,11 @@ export function createHandoffRunner(options: {
    * it was. Answered only from positive evidence; a conversation it cannot place is waited for.
    */
   answerGone?: (work: HandoffWork) => Promise<string | null>;
+  /**
+   * Whether the external employee a hop is for works on a computer that was removed, or was another
+   * account's, since the hop (`key`) was offered: it is not begun there, nor again, paired anew or not.
+   */
+  computerChanged?: (work: HandoffWork, key: string) => Promise<boolean>;
   /** The first wait after a busy conversation, doubled each time up to `BUSY_RETRY_MAX_MS`. */
   busyRetryFirstMs?: number;
   /**
@@ -176,14 +185,17 @@ export function createHandoffRunner(options: {
    */
   onSettled?: (work: HandoffWork) => Promise<void>;
   /**
-   * Says in the conversation that asked that a hop queued before its person's 熊宝 account was cut
-   * was given up. False: that conversation is mid-run, and the hop waits to be given up until it is not.
+   * Says in the conversation that asked that a hop queued before its person's 熊宝 account was cut, or
+   * before its computer changed, was given up. False: that conversation is mid-run, and the hop
+   * waits to be given up until it is not.
    */
   sayStopped?: (line: {
     tenantId: string;
     agentId: string;
     threadId: string;
     id: string;
+    /** Absent where the account was cut. */
+    text?: string;
   }) => Promise<boolean>;
 }) {
   const {
@@ -198,6 +210,7 @@ export function createHandoffRunner(options: {
     renewEveryMs = RENEW_EVERY_MS,
     busyRetryFirstMs = BUSY_RETRY_FIRST_MS,
     answerGone,
+    computerChanged,
     onSettled,
     sayStopped,
   } = options;
@@ -237,8 +250,8 @@ export function createHandoffRunner(options: {
   };
 
   /**
-   * A hop its person's 熊宝 account was cut on, waiting or being answered: said where it was asked, and
-   * over. While that conversation is mid-run it waits to be said. False: it was not cut.
+   * A hop its person's 熊宝 account was cut on, or whose computer changed, waiting or being answered: said
+   * where it was asked, and over. While that conversation is mid-run it waits to be said. False: neither.
    */
   const givenUpAtCut = async (
     report: HandoffRunReport,
@@ -247,13 +260,22 @@ export function createHandoffRunner(options: {
     tenant: string,
     startedAt?: number,
   ): Promise<boolean> => {
-    if (!(await stoppedInQueue(tenant))) return false;
+    const why = (await stoppedInQueue(tenant))
+      ? QUEUED_CUT_REASON
+      : !work.answerIn && (await computerChanged?.(work, item.key))
+        ? // Begun before, as far as anybody can tell: some of it may be done.
+          item.attempts > 1 || startedAt !== undefined
+          ? HOP_OF_CHANGED_COMPUTER
+          : TURN_OF_REMOVED_COMPUTER
+        : undefined;
+    if (!why) return false;
     const said = await sayStopped?.({
       tenantId: tenant,
       threadId: work.threadId,
       // A notice is the asking Bot's to say already; a hop is said by the Bot that asked.
       agentId: work.answerIn ? work.toBotId : work.fromBotId,
       id: `handoff-cut-${item.key}`,
+      ...(why === QUEUED_CUT_REASON ? {} : { text: why }),
     }).catch((error: unknown) =>
       console.warn("Could not say that a hop was stopped.", error),
     );
@@ -263,11 +285,12 @@ export function createHandoffRunner(options: {
         key: item.key,
         owner,
         delayMs: busyRetryFirstMs,
-        reason: QUEUED_CUT_REASON,
-        uncounted: true,
+        reason: why,
+        // A first try that did begin stays counted, or the next claim would say that nothing had.
+        uncounted: startedAt === undefined || item.attempts > 1,
       });
-      report.skipped.push({ key: item.key, reason: QUEUED_CUT_REASON });
-    } else await notDelivered(report, work, item, QUEUED_CUT_REASON, startedAt);
+      report.skipped.push({ key: item.key, reason: why });
+    } else await notDelivered(report, work, item, why, startedAt);
     return true;
   };
 
@@ -539,7 +562,8 @@ export function createHandoffRunner(options: {
               await notDelivered(report, work, item, paused);
               return;
             }
-            // Queued before the person's 熊宝 account was cut: it starts nothing, now or later.
+            // Queued before the person's 熊宝 account was cut, or its computer changed: it starts nothing,
+            // now or later.
             if (await givenUpAtCut(report, work, item, tenant)) {
               ours.delete(item.key);
               return;
@@ -687,8 +711,10 @@ export function createHandoffRunner(options: {
                 },
               });
             } catch (error) {
-              // Being answered as it was cut: not tried again, and said where it was asked.
-              if (await givenUpAtCut(report, work, item, tenant, startedAt)) {
+              // Being answered as it was cut, or its computer changed: not tried again, and said where it
+              // was asked. Where its conversation was busy, it had not begun.
+              const began = conversationBusy(error) ? undefined : startedAt;
+              if (await givenUpAtCut(report, work, item, tenant, began)) {
                 ours.delete(item.key);
                 return;
               }

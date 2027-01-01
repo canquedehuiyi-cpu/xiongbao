@@ -655,11 +655,6 @@ export function createDeviceQueue(
     return { ...origin, askedAt: at };
   };
   /**
-   * Whether what was asked for from here has been taken back since ({@link calledOff}): by the person it
-   * was done for, who may be a colleague using an employee of the computer's owner, or by that owner.
-   * Asked while the device is held, in the frame of each in turn on this one connection.
-   */
-  /**
    * Whether this very step was approved before the computer was removed or was another account's, and was
    * only on its way here by then. What its turn goes on to do, which nobody had to approve, is not that.
    * Removing and pairing hold the device too: either they void the action, or their mark is seen here.
@@ -671,6 +666,11 @@ export function createDeviceQueue(
   ): Promise<boolean> =>
     approvedAt !== undefined &&
     (await computerChangedSince(tx, tenantId, deviceId, approvedAt));
+  /**
+   * Whether what was asked for from here has been taken back since ({@link calledOff}): by the person it
+   * was done for, who may be a colleague using an employee of the computer's owner, or by that owner.
+   * Asked while the device is held, in the frame of each in turn on this one connection.
+   */
   const takenBack = async (
     tx: Transaction,
     { tenantId, deviceId }: DispatchTarget,
