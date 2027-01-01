@@ -20,6 +20,7 @@
  * coworker heard them when it took the card on, rounds ago, and a redone hand-in is held to them all
  * the same (v0.2.21 验收第 16 条). The same items the evidence gate reads ({@link requiredItemsOf}).
  */
+import { currentSignIn } from "../tenant/sign-in-frame";
 import { CardTurnRefused, type CardTurns } from "./card-turns";
 import type { Delivery } from "./delivery";
 import type { TaskEventActor } from "./events";
@@ -66,8 +67,15 @@ export async function returnTaskWithReason(
   deps: ReturnTaskDeps,
   tenantId: string,
   taskId: string,
-  input: { actor: TaskEventActor; reason: string },
+  input: {
+    actor: TaskEventActor;
+    reason: string;
+    /** Pressed on a web page: a sign-in that cannot be found was taken away by the cut. */
+    fromPage?: boolean;
+  },
 ): Promise<ReturnTaskResult> {
+  // As it is pressed (`startThreadTurn`).
+  const signedInWith = await currentSignIn(tenantId);
   const { delivery, turns } = deps;
   if (!turns) return { ok: false, why: "unavailable" };
   const claim = await delivery.claimReturn(tenantId, taskId);
@@ -85,7 +93,11 @@ export async function returnTaskWithReason(
       tenantId,
       { threadId: card.threadRef, agentId: card.agentId },
       returnMessage(input.reason, claim.criteria ?? null),
-      { source: `task-return:${taskId}`, taskId },
+      {
+        source: `task-return:${taskId}`,
+        taskId,
+        ...(input.fromPage ? { fromPage: true } : {}),
+      },
     );
   } catch (error) {
     await release();
@@ -110,6 +122,8 @@ export async function returnTaskWithReason(
       actor: input.actor,
       reason: input.reason,
       claimedAt: claim.claimedAt,
+      // Said in a chat app: there is no sign-in to ask about.
+      ...(signedInWith !== "unknown" || input.fromPage ? { signedInWith } : {}),
     });
   } catch (error) {
     // The card could not be written (a database fault): undone as if the reason was never said.
