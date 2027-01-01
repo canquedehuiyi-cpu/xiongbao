@@ -246,6 +246,28 @@ export const ARTIFACT_DOWNLOAD_LINK =
   "shrink-0 underline underline-offset-4 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/60";
 
 /**
+ * 交付卡、任务页上没记下是哪一版的文件，链接旁边写的那一句。
+ *
+ * 「这是现在的版本」只在服务器答过「文件就在员工的工作区里」时才说（和老清单出不出现同一个判断）。员工在成员
+ * 自己电脑上干活的部署，网页取不回那里的文件，点下载、预览都是报错，说「这是现在的版本」就成了说打得开；
+ * 还没答、答不上时也一样，只说没有留底。
+ */
+export function NotKept({
+  botId,
+  className,
+}: {
+  botId: string;
+  className: string;
+}) {
+  const workspace = useWorkspaceFiles(botId);
+  return (
+    <span className={`${className} text-(--wb-muted) text-[12px]`}>
+      {workspace ? "交付时没有留底，这是现在的版本" : "交付时没有留底"}
+    </span>
+  );
+}
+
+/**
  * 「预览」按钮，和「下载」并排、同一个链接样式：点开右侧的预览面板。
  *
  * 只给有预览可看的类型（svg 之类只能下载的不给）；页面没有面板可开时也不画。

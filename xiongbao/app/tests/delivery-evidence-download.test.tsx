@@ -1,7 +1,13 @@
 import { afterAll, afterEach, beforeAll, expect, test } from "bun:test";
 import { GlobalRegistrator } from "@happy-dom/global-registrator";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { cleanup, fireEvent, render, waitFor } from "@testing-library/react";
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  waitFor,
+} from "@testing-library/react";
 import type { ReactNode } from "react";
 import {
   type ChatDeliveryEvent,
@@ -44,7 +50,8 @@ afterAll(async () => {
 const TASK = "t1";
 const ME = { id: "user-me", email: "me@example.test", name: "我" };
 
-function serve() {
+/** `machine`：员工的文件在哪里，服务器怎么答（`GET /api/computers/:botId/local-tools`）；不给就是答不上。 */
+function serve(machine?: "workspace" | "device") {
   globalThis.fetch = (async (input: RequestInfo | URL) => {
     const path = String(input).replace(/^https?:\/\/[^/]+/, "");
     const json = (body: unknown, status = 200) =>
@@ -54,12 +61,30 @@ function serve() {
       });
     if (path === "/api/me") return json({ user: ME });
     if (path.startsWith(`/api/tasks/${TASK}`)) return json({}, 404);
+    if (path === "/api/settings/preferences") return json({ preferences: {} });
+    if (path === "/api/computers/bot-1/local-tools")
+      return machine ? json({ allowed: false, machine }) : json({}, 500);
     return json({});
   }) as typeof fetch;
 }
 
+let queryClient: QueryClient;
+/** 等到「员工的文件在哪里」那一句有了回答（答不上也算），并且页面照它画过了。 */
+const answered = async () => {
+  await waitFor(
+    () =>
+      expect(
+        queryClient.getQueryState(["computers", "local-tools", "bot-1"])
+          ?.status,
+      ).toMatch(/success|error/),
+    { timeout: 10_000 },
+  );
+  // react-query 用 setTimeout(0) 通知页面，排在它后面的这一个轮到时，页面已经知道了。
+  await act(() => new Promise((resolve) => setTimeout(resolve, 0)));
+};
+
 function withQueries(node: ReactNode) {
-  const queryClient = new QueryClient({
+  queryClient = new QueryClient({
     defaultOptions: { queries: { retry: false } },
   });
   return render(
@@ -146,13 +171,18 @@ test("task page row uses the card's own employee; none, no button", () => {
     label: "reports/a.xlsx",
     unverified: true,
   };
-  const first = render(<EvidenceLine agentId="bot-9" row={row} taskId="t1" />);
+  serve();
+  const first = withQueries(
+    <EvidenceLine agentId="bot-9" row={row} taskId="t1" />,
+  );
   expect(first.getByRole("link", { name: "下载" }).getAttribute("href")).toBe(
     "/api/computers/bot-9/files/download?path=reports%2Fa.xlsx&task=t1",
   );
   expect(first.getByText("工作区文件 · 未核实")).toBeDefined();
   first.unmount();
-  const second = render(<EvidenceLine agentId={null} row={row} taskId="t1" />);
+  const second = withQueries(
+    <EvidenceLine agentId={null} row={row} taskId="t1" />,
+  );
   expect(second.queryByRole("link", { name: "下载" })).toBeNull();
 });
 
@@ -183,7 +213,7 @@ test("a recomputed summary says 已核算 or 核算不一致 on both cards", () 
   cleanup();
 
   const line = (checked: "passed" | "mismatch") =>
-    render(
+    withQueries(
       <EvidenceLine
         agentId="bot-9"
         row={{
@@ -202,10 +232,11 @@ test("a recomputed summary says 已核算 or 核算不一致 on both cards", () 
 
 /*
  * 旧交付卡打开的是别的客户的内容（商用审计第 8 条）：卡上的下载指明交付时的那一版，服务器给那一份；
- * 没记下是哪一版的旧卡写明链接给的是现在的文件。对话里的卡和任务页是同一条规则。
+ * 没记下是哪一版的旧卡写明没有留底，打得开的才说是现在的版本。对话里的卡和任务页是同一条规则。
  */
 const V1 = "a".repeat(64);
 const NOT_KEPT_LINE = "交付时没有留底，这是现在的版本";
+const NOT_KEPT_ONLY = "交付时没有留底";
 const keptRef = {
   kind: "deliverable",
   workspaceFiles: ["报价单.md", "旧.md"],
@@ -215,31 +246,56 @@ const keptHref = `/api/computers/bot-1/files/download?path=${encodeURIComponent(
 const oldHref = `/api/computers/bot-1/files/download?path=${encodeURIComponent("旧.md")}&task=t1`;
 const surfaces = {
   "the card in the chat": () =>
-    draw({
-      kind: "delivered",
-      taskId: TASK,
-      agentId: "bot-1",
-      deliverable: keptRef,
-    }),
+    withQueries(
+      <DeliveryChatCard
+        agentName="小周"
+        event={{
+          kind: "delivered",
+          taskId: TASK,
+          agentId: "bot-1",
+          deliverable: keptRef,
+        }}
+      />,
+    ),
   "the task page": () =>
-    render(
+    withQueries(
       <DeliveryEvidence agentId="bot-1" deliverable={keptRef} taskId={TASK} />,
     ),
 };
 
 for (const [name, show] of Object.entries(surfaces)) {
-  test(`${name}: 下载 names the delivered version; a file with none says so`, () => {
+  test(`${name}: 下载 names the delivered version; a file with none says so`, async () => {
+    serve("workspace");
     const view = show();
     expect(
       view
         .getAllByRole("link", { name: "下载" })
         .map((link) => link.getAttribute("href")),
     ).toEqual([keptHref, oldHref]);
+    await answered();
     // 只有没留底的那一个写这一句。
     expect(view.getAllByText(NOT_KEPT_LINE)).toHaveLength(1);
   });
 
+  /*
+   * 员工在成员自己电脑上干活的部署（TENANT_RUNTIME=device）：网页取不回那里的文件，下载和预览都是 503。卡上只说
+   * 没有留底，不说「这是现在的版本」，那等于说打得开。服务器没答上来时也不猜。
+   */
+  for (const machine of ["device", undefined] as const)
+    test(`${name}: where the files cannot be fetched${machine ? "" : ", or that is not known"}, it only says no copy was kept`, async () => {
+      serve(machine);
+      const view = show();
+      const saysOnlyThat = () => {
+        expect(view.getAllByText(NOT_KEPT_ONLY)).toHaveLength(1);
+        expect(view.queryByText(/现在的版本/)).toBeNull();
+      };
+      saysOnlyThat();
+      await answered();
+      saysOnlyThat();
+    });
+
   test(`${name}: when that version cannot be given, it says why and offers the current one by name`, async () => {
+    serve();
     const view = show();
     for (const [status, version, says] of [
       [409, "changed", "这个文件后来改过，现在的内容和当时保存的不一样。"],
@@ -275,5 +331,5 @@ test("a digest that is not one is not put in a link", () => {
   expect(view.getByRole("link", { name: "下载" }).getAttribute("href")).toBe(
     oldHref,
   );
-  expect(view.getByText(NOT_KEPT_LINE)).toBeTruthy();
+  expect(view.getByText(NOT_KEPT_ONLY)).toBeTruthy();
 });

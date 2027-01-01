@@ -8,8 +8,9 @@ import {
   test,
 } from "bun:test";
 import { createHash, randomUUID } from "node:crypto";
+import { readFileSync } from "node:fs";
 import type { BaseEvent } from "@ag-ui/client";
-import { and, eq } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import type { MiddlewareHandler } from "hono";
 import postgres from "postgres";
 import { withApprovalContext } from "../src/approvals/types";
@@ -629,13 +630,18 @@ describe("没有留底时如实说，不给别的内容", () => {
     }
   });
 
-  test("存的时候失败：交付照样成立，链接退回去核对现在的文件", async () => {
+  /** 这段时间里打进服务器日志的全部内容。 */
+  const loggedBy = (quiet: { mock: { calls: unknown[][] } }) =>
+    quiet.mock.calls.flat().map(String).join("\n");
+
+  test("存的时候失败：交付照样成立，链接退回去核对现在的文件；日志里没有文件内容", async () => {
     const quiet = spyOn(console, "error").mockImplementation(() => {});
+    const secret = "张三 身份证 110101199001010000 工资 88888\n";
     try {
       const where = await conversation("存不下");
       const { card } = await delivered(
         where,
-        { "a.txt": bytesOf("甲") },
+        { "a.txt": bytesOf(secret) },
         undefined,
         {
           take: async (input) => {
@@ -647,10 +653,48 @@ describe("没有留底时如实说，不给别的内容", () => {
           store: copies.store,
         },
       );
+      // 数据库的原话要写（看得出为什么没存下），语句和参数不写：参数里就有文件全文。
+      const logged = loggedBy(quiet);
+      expect(logged).toContain("delivery-copy-not-stored");
+      expect(logged).toContain("violates");
+      expect(logged).not.toContain("110101199001010000");
+      expect(logged).not.toContain("params:");
       expect((await cardRow(card.taskId)).status).toBe("awaiting_review");
       expect(await copiesOf(where.channelId)).toEqual([]);
-      expect(await text(open(linkOf(card, "a.txt")))).toBe("甲");
+      expect(await text(open(linkOf(card, "a.txt")))).toBe(secret);
       await refusesOthers(card, "a.txt", "乙");
+    } finally {
+      quiet.mockRestore();
+    }
+  });
+
+  test("交付前数据库出错，找不到卡或者找不到员工的电脑：日志只写数据库的原话，不带语句和参数", async () => {
+    const quiet = spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const { card } = await delivered(await conversation("查不了"), {
+        "a.txt": bytesOf("甲"),
+      });
+      const take = (taskId: string) =>
+        createDeliveryCopies(database, async ({ tenantId }) => {
+          await runAsTenant(tenantId, () =>
+            database.execute(
+              sql`select 1 / (length(${"别人的口令"}::text) * 0)`,
+            ),
+          );
+          return null;
+        }).take({
+          tenantId: owner,
+          card: { taskId, agentId },
+          paths: ["a.txt"],
+        });
+      expect(await take("不是编号")).toBeUndefined();
+      expect(loggedBy(quiet)).toContain("delivery-copy-failed");
+      expect(loggedBy(quiet)).toContain("invalid input syntax");
+      expect(await take(card.taskId)).toBeUndefined();
+      expect(loggedBy(quiet)).toContain("delivery-copy-unreadable");
+      expect(loggedBy(quiet)).toContain("division by zero");
+      expect(loggedBy(quiet)).not.toContain("别人的口令");
+      expect(loggedBy(quiet)).not.toContain("params:");
     } finally {
       quiet.mockRestore();
     }
@@ -876,6 +920,41 @@ describe("谁能打开", () => {
     }
   });
 
+  test("链接里换成本人的另一位员工、或者又带上对话范围：不从留底里给，和没有这位员工一样", async () => {
+    const other = `dc-agent2-${suite}`;
+    await runAsTenant(owner, async () => {
+      await database.insert(agents).values({
+        id: other,
+        name: other,
+        type: "built_in",
+        configuration: {},
+      } as never);
+      await database.insert(agentProfiles).values({
+        agentId: other,
+        ownerUserId: owner,
+        title: "t",
+        roleDescription: "r",
+        avatarSeed: "a",
+        visibility: "private",
+      } as never);
+    });
+    const { card } = await delivered(await conversation("换个员工"), {
+      "a.txt": bytesOf("甲"),
+    });
+    const link = linkOf(card, "a.txt");
+    expect((await open(link)).status).toBe(200);
+    for (const url of [
+      linkOf({ ...card, agentId: other }, "a.txt"),
+      `${link}&channel=c&run=r`,
+      `${link}&channel=c`,
+      `${link}&run=r`,
+    ]) {
+      const refused = await open(url);
+      expect(refused.status).toBe(404);
+      expect(await refused.json()).toEqual({ error: "There is no such Bot." });
+    }
+  });
+
   test.skipIf(!bypass)(
     "群聊里交的：存在这个群名下，派活的人打得开，同群的别人打不开",
     async () => {
@@ -935,10 +1014,10 @@ describe("谁能打开", () => {
     const rows = async (url: string) => {
       audited.length = 0;
       await text(open(url));
+      // 整行都比（只除了每次操作自己的编号）：留底的字节、摘要都不进审计。
       return audited.map(({ eventType, payload }) => ({
         eventType,
-        path: payload.path ?? payload.file,
-        scopeId: payload.scopeId,
+        payload: { ...payload, attempt: undefined },
       }));
     };
     const link = linkOf(card, "a.txt");
@@ -980,4 +1059,32 @@ describe("谁能打开", () => {
     );
     expect((await open(wrong)).status).toBe(409);
   });
+});
+
+/*
+ * 上面的交付工具和看板是这个文件自己拼的。真服务在 index.ts 里接：漏掉任何一处，留底整个失效，而交付照样成立、
+ * 旧卡照样打得开（打开的是现在的文件），别处看不出来。
+ */
+test("index.ts 把留底接进了交付工具，也接进了派活和群聊收尾用的看板", () => {
+  const source = readFileSync(
+    new URL("../src/index.ts", import.meta.url),
+    "utf8",
+  );
+  /** `call` 这次调用里（从它往后的第一处）`field` 填的是什么。 */
+  const given = (call: string, field: string) => {
+    const from = source.indexOf(call);
+    expect(from).toBeGreaterThan(-1);
+    return new RegExp(`\\n\\s+${field}: ([^\\n]+),\\n`).exec(
+      source.slice(from),
+    )?.[1];
+  };
+  expect(source).toMatch(
+    /const deliveryCopies = computerGateway\s+\? createDeliveryCopies\(/,
+  );
+  expect(given("...deliveryTools({", "copies")).toBe("deliveryCopies");
+  expect(source).toMatch(
+    /const closingBoard = deliveryCopies\s+\? withDeliveryCopies\(taskProjector, deliveryCopies\)/,
+  );
+  expect(given("createGroupConversations({", "board")).toBe("closingBoard");
+  expect(given("createChannelDispatch({", "board")).toBe("closingBoard");
 });

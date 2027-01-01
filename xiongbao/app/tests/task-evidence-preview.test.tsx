@@ -1,6 +1,14 @@
 import { afterAll, afterEach, beforeAll, expect, test } from "bun:test";
 import { GlobalRegistrator } from "@happy-dom/global-registrator";
-import { act, cleanup, render, waitFor, within } from "@testing-library/react";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import {
+  act,
+  cleanup,
+  render as renderPage,
+  waitFor,
+  within,
+} from "@testing-library/react";
+import type { ReactNode } from "react";
 import { PreviewTargetContext } from "@/lib/computers/preview";
 import {
   DeliveryEvidence,
@@ -33,6 +41,18 @@ afterAll(async () => {
   await settleReactWork();
   GlobalRegistrator.unregister();
 });
+
+/** 任务页在应用里总有查询客户端：没留底的文件要问一句它在不在员工的工作区里。 */
+const render = (node: ReactNode) =>
+  renderPage(
+    <QueryClientProvider
+      client={
+        new QueryClient({ defaultOptions: { queries: { retry: false } } })
+      }
+    >
+      {node}
+    </QueryClientProvider>,
+  );
 
 function serve(): string[] {
   const asked: string[] = [];

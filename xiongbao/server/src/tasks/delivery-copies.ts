@@ -2,6 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { and, eq, inArray, notInArray, sql } from "drizzle-orm";
 import { FILE_VERSION_MAX_BYTES } from "../../../shared/file-version";
 import type { Database } from "../db/client";
+import { reasonWithoutStatement } from "../db/query-failure";
 import { attachments, tasks } from "../db/schema";
 import { runAsTenant } from "../tenant/context";
 import {
@@ -22,7 +23,7 @@ import {
  * 和发给模型的那条路都不认它们（`channels/attachments.ts`），只能经交付卡、过了下载规则才打得开。
  *
  * 留底不能拖住或弄坏交付：读不到、太大、存失败，都只是少一份底。摘要照记，卡上的链接就先核对工作区里现在的
- * 那一份，不一样就如实说「后来改过」；连摘要都没有的（太大、读不到、这之前的旧卡），页面写明这是现在的版本。
+ * 那一份，不一样就如实说「后来改过」；连摘要都没有的（太大、读不到、这之前的旧卡），页面写明没有留底。
  */
 
 /** `attachments.upload_group` 上的标记：这一行是交付留底，不是谁上传的附件。 */
@@ -70,9 +71,10 @@ export type CopyReader = (input: {
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
-const reasonOf = (error: unknown) =>
-  error instanceof Error ? error.message : String(error);
-
+/**
+ * 一行日志。失败原因一律写 `reasonWithoutStatement(error)`：查询出错时 `error.message` 带着全部绑定参数，
+ * 存底那一句的参数里就有文件全文，客户的内容会整份进日志。
+ */
 function log(type: string, detail: Record<string, unknown>) {
   console.error(
     JSON.stringify({ type, ...detail, timestamp: new Date().toISOString() }),
@@ -225,7 +227,7 @@ export function createDeliveryCopies(
             log("delivery-copy-unreadable", {
               taskId,
               path,
-              reason: reasonOf(error),
+              reason: reasonWithoutStatement(error),
             });
             break;
           }
@@ -249,7 +251,10 @@ export function createDeliveryCopies(
         }
         return taken.files.length > 0 ? taken : undefined;
       } catch (error) {
-        log("delivery-copy-failed", { tenantId, reason: reasonOf(error) });
+        log("delivery-copy-failed", {
+          tenantId,
+          reason: reasonWithoutStatement(error),
+        });
         return undefined;
       }
     },
@@ -283,7 +288,7 @@ export function createDeliveryCopies(
           log("delivery-copy-not-stored", {
             taskId,
             path,
-            reason: reasonOf(error),
+            reason: reasonWithoutStatement(error),
           });
         }
       }

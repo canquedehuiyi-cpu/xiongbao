@@ -332,7 +332,7 @@ export type EvidenceRow =
       checked?: "passed" | "mismatch";
       /**
        * 交付时的那一版（`deliverableRef.keptFiles`）：下载和预览都指明它。没有的是交付时没记下来的（以前的旧卡、
-       * 太大的、当时读不到的），链接给的是现在的文件，卡上要写明（{@link NOT_KEPT}）。
+       * 太大的、当时读不到的），链接不指明版本，卡上要写明没有留底（`turn-artifacts.tsx` 的 `NotKept`）。
        */
       version?: string;
     }
@@ -348,9 +348,6 @@ export type EvidenceRow =
   | { kind: "diff"; label: string; detail: string }
   | { kind: "note"; label: string }
   | { kind: "check"; label: string };
-
-/** 交付时没记下是哪一版的文件，链接旁边写的那一句。 */
-export const NOT_KEPT = "交付时没有留底，这是现在的版本";
 
 const strings = (value: unknown): string[] =>
   Array.isArray(value)

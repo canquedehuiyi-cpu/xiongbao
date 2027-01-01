@@ -4,6 +4,7 @@ import { AppOpenButton } from "@/components/channels/app-open-button";
 import type { TranscriptNote } from "@/components/channels/chat-transcript";
 import {
   ARTIFACT_DOWNLOAD_LINK,
+  NotKept,
   PreviewButton,
 } from "@/components/channels/turn-artifacts";
 import { useVersionedDownload } from "@/components/channels/versioned-download";
@@ -27,7 +28,6 @@ import {
   type FollowedCard,
   followedCardQueryOptions,
   grantExtension,
-  NOT_KEPT,
   pendingExtension,
   type TaskEvent,
   taskEventsQueryOptions,
@@ -537,14 +537,14 @@ function EvidenceItem({
       ) : null}
     </span>
   );
-  if (row.kind !== "workspace_file" || !download) return line;
+  if (row.kind !== "workspace_file" || !download || !previewTarget) return line;
   return (
     <>
       {line}
       {row.version ? (
         save.notice
       ) : (
-        <span className="pl-6 text-(--wb-muted) text-[12px]">{NOT_KEPT}</span>
+        <NotKept botId={previewTarget.botId} className="pl-6" />
       )}
     </>
   );

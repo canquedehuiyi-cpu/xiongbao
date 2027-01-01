@@ -5,6 +5,7 @@ import { AppOpenButton } from "@/components/channels/app-open-button";
 import { ArtifactPreview } from "@/components/channels/artifact-preview";
 import {
   ARTIFACT_DOWNLOAD_LINK,
+  NotKept,
   PreviewButton,
 } from "@/components/channels/turn-artifacts";
 import { useVersionedDownload } from "@/components/channels/versioned-download";
@@ -39,7 +40,6 @@ import {
   followedCardQueryOptions,
   formerOverdueMinutes,
   lengthText,
-  NOT_KEPT,
   overdueChip,
   overdueMinutes,
   pendingExtension,
@@ -306,9 +306,7 @@ export function EvidenceLine({
               : ROW_NOTE[row.kind]}
       </span>
       {file && download && !file.version ? (
-        <span className="basis-full pl-[26px] text-(--wb-muted) text-[12px]">
-          {NOT_KEPT}
-        </span>
+        <NotKept botId={file.botId} className="basis-full pl-[26px]" />
       ) : null}
       {save.notice}
     </div>

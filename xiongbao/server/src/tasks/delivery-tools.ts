@@ -356,9 +356,9 @@ export function deliveryTools(options: {
   seatOf?: () => Promise<string | undefined>;
   /**
    * 交付时把工作区文件另存一份（`delivery-copies.ts`）：交付卡打开的是那一份，不是工作区里后来的。没有时卡上
-   * 不记版本，页面照实写「这是现在的版本」。
+   * 不记版本，页面照实写没有留底。必填：漏接了交付照样成立、页面照样能开，只有类型检查看得出来。
    */
-  copies?: DeliveryCopies;
+  copies: DeliveryCopies | undefined;
   /**
    * 交付时复跑员工声明的核对命令要的（`rerun-gate.ts`）：这张卡的运行事件、因复跑挡回过几次、员工的电脑能不能
    * 由服务器执行、规则放不放行、真去执行。没有时声明的命令都记「未复核」，不挡回。
