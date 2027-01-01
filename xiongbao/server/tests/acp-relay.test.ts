@@ -1903,29 +1903,31 @@ describe("acp relay: turns nobody here follows", () => {
     expect(await t.relay.drain(t.from())).toBeTrue();
   });
 
-  test("the computer connects again while its words are kept: they are kept once, and past the limit the oldest go and that is said, not the connection", async () => {
-    const t = orphans("taken");
-    await t.running("turn-1");
-    const words = 10_001;
-    for (const connection of ["conn-1", "conn-2"]) {
-      for (let seq = 1; seq <= words; seq += 1)
-        t.relay.fromRunner(t.from(connection), update("turn-1", seq));
-      expect(await t.relay.drain(t.from(connection))).toBeTrue();
-    }
-    t.relay.fromRunner(t.from("conn-2"), end("turn-1"));
-    expect(await t.relay.drain(t.from("conn-2"))).toBeTrue();
-    t.mode.adopt = "run";
-    await t.relay.followAgain(target, "turn-1");
-    // The end is one of them, and what is said of those that went.
-    expect(seqs(t.runFrames)).toEqual(
-      Array.from({ length: words - 3 }, (_, at) => at + 4),
-    );
-    expect(t.runFrames[0]?.type).toBe("acp.said");
-    expect(t.runFrames.filter(({ type }) => type === "acp.said")).toHaveLength(
-      1,
-    );
-    expect(t.statusOf("turn-1")).toBe("done");
-  });
+  for (const [what, connections, words, from] of [
+    ["the computer connects again and sends them again: once", 2, 6_000, 1],
+    ["more than is kept: the oldest go, and that is said", 1, 10_001, 4],
+  ] as const)
+    test(`its words while another run has the conversation, ${what}; its connection stays`, async () => {
+      const t = orphans("taken");
+      await t.running("turn-1");
+      for (let n = 1; n <= connections; n += 1) {
+        for (let seq = 1; seq <= words; seq += 1)
+          t.relay.fromRunner(t.from(`conn-${n}`), update("turn-1", seq));
+        t.relay.fromRunner(t.from(`conn-${n}`), end("turn-1"));
+        expect(await t.relay.drain(t.from(`conn-${n}`))).toBeTrue();
+      }
+      t.mode.adopt = "run";
+      await t.relay.followAgain(target, "turn-1");
+      expect(seqs(t.runFrames)).toEqual(
+        Array.from({ length: words - from + 1 }, (_, at) => at + from),
+      );
+      expect(
+        t.runFrames.flatMap(({ type }, at) =>
+          type === "acp.said" ? [at] : [],
+        ),
+      ).toEqual(from > 1 ? [0] : []);
+      expect(t.statusOf("turn-1")).toBe("done");
+    });
 
   test("so large that few of them are kept: the newest are", async () => {
     const t = orphans("taken");

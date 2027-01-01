@@ -433,6 +433,8 @@ async function deployment(
     handInMs?: number;
     /** Comes before a piece of work is written down as done. */
     beforeDone?: () => Promise<void>;
+    /** Counts from now on as a server that has been up for a while. */
+    upForAWhile?: boolean;
   } = {},
 ) {
   const target = { tenantId: hirer.id, deviceId: device.deviceId };
@@ -520,6 +522,7 @@ async function deployment(
       });
     },
     closed: turnClosed,
+    ...(options.upForAWhile ? { runStaleMs: -1 } : {}),
     log: () => undefined,
   });
   // index.ts `deviceOnlineElsewhere` and `deviceReachableAnywhere`.
@@ -3012,6 +3015,50 @@ describe("an external employee, end to end", () => {
       activeRunRef: null,
       lastError: LEFT_WORK.failed,
     });
+  }, 60_000);
+
+  test("the line drops, and the computer reaches another server while the first one's run goes on: it is sent back there, and every word comes once", async () => {
+    const hirer = await person();
+    const device = await computer(hirer);
+    const first = await deployment(hirer, device, {
+      script: {
+        ...SCRIPT,
+        turns: [
+          {
+            steps: [
+              { update: chunk("在做。") },
+              { sleepMs: 1_000 },
+              { update: chunk("登录页修好了。") },
+            ],
+          },
+        ],
+      },
+    });
+    const agentId = await hire(first, device);
+    await first.connect();
+    await first.beat();
+    const threadId = `${prefix}-thread-${randomUUID().slice(0, 8)}`;
+    const run = await first.say(agentId, threadId, "修一下登录页", {
+      fromPage: true,
+    });
+    await until(() => texts(run.events).includes("在做。"), "the work");
+    first.disconnect();
+    const second = await deployment(hirer, device, {
+      computer: first.computer,
+      upForAWhile: true,
+    });
+    await second.connect();
+    await second.beat();
+    expect(second.closed).toHaveLength(1);
+    await first.connect();
+    await until(async () => {
+      await first.beat();
+      return (await first.turnRows(agentId))[0]?.status === "done";
+    }, "the work to be over");
+    await until(() => run.state.done, "its run to be over");
+    for (const word of ["在做。", "登录页修好了。"])
+      expect(texts(run.events).split(word)).toHaveLength(2);
+    expect(first.closed).toEqual([]);
   }, 60_000);
 
   const NEVER = there("gone");
