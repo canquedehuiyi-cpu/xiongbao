@@ -1,4 +1,5 @@
 import type { Message } from "@ag-ui/core";
+import { SendFailureError } from "@/components/channels/composer/queue-recovery";
 import { closingOf } from "./cut";
 
 export function messageText(message: Message): string {
@@ -39,7 +40,7 @@ export async function askChannelAgent(
     busy(): boolean;
     /** It is not known yet whether the last message arrived; `busy` is true then, with no Stop to press. */
     unsure?(): boolean;
-    /** `failed`: nobody heard what became of it, and the chat keeps it and is asking. A refusal throws. */
+    /** `failed`: the chat keeps it, and lists what became of it. A refusal nothing waits behind throws. */
     send(request: string): Promise<{ reply: string; failed?: unknown }>;
   },
 ): Promise<string> {
@@ -55,6 +56,10 @@ export async function askChannelAgent(
   const { reply, failed } = await channel.send(request);
   signal.throwIfAborted();
   // The one on the call asks again when it is only told of an error, and the work would be done twice.
+  if (failed instanceof SendFailureError && failed.outcome === "unsent")
+    throw new Error(
+      "The agent did not receive this. The chat lists it as not sent, ahead of what the caller typed after it. Ask the caller to press retry there, and do not send it again yourself.",
+    );
   if (failed !== undefined)
     throw new Error(
       "It is not known yet whether the agent received this. The chat is checking and lists it there. Ask the caller to look at the chat, and do not send it again yourself.",

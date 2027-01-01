@@ -594,6 +594,26 @@ function turnFailed(
   });
 }
 
+/** A later run of a turn, which the server did not take: the step before it is done, and nothing came after. */
+const notCarriedOn = (status: number) =>
+  `员工做完一步，服务器没有接着往下做（HTTP ${status}）。先看看做到哪了，要它接着做就说一句「继续」。`;
+const LEFT_ON_A_STEP =
+  "断线的时候员工停在这一步上，没有接着做。先看看做到哪了，要它接着做就说一句「继续」。";
+
+/** The conversation ends on a step nothing answered: not one before the last thing said. */
+function endsOnOpenStep(messages: readonly Message[]): boolean {
+  const last = messages.findLast(({ role }) => role !== "tool");
+  if (last?.role !== "assistant") return false;
+  const open = unansweredToolCalls(messages);
+  return (last.toolCalls ?? []).some(({ id }) => open.has(id));
+}
+
+/** The messages the Bot has in the conversation now. */
+const saidBy = (messages: readonly Message[]): ReadonlySet<string> =>
+  new Set(
+    messages.flatMap(({ id, role }) => (role === "assistant" ? [id] : [])),
+  );
+
 /** What the roster's "last thing said" reads when a message carried no caption. */
 function describeAttachments(attachments: readonly Attachment[]): string {
   if (attachments.length === 1) {
@@ -1098,7 +1118,7 @@ export function ChannelChat({
    * the platform's read of the thread can be a beat behind it.
    */
   /* The read below, for a turn that ends without the roster saying so: see `carryingOn`. */
-  const pullHistoryRef = useRef<(() => void) | null>(null);
+  const pullHistoryRef = useRef<(() => Promise<void>) | null>(null);
   useEffect(() => {
     const authoredActivity = (): ChannelActivitySignature | null => {
       const cache = queryClient.getQueryData<{
@@ -1127,11 +1147,11 @@ export function ChannelChat({
     let lastSeen = initialActivity;
     let cancelled = false;
 
-    const pull = () => {
+    const pull = async () => {
       const version = ++historyReadVersion.current;
       const isCurrent = () =>
         !cancelled && version === historyReadVersion.current;
-      void (async () => {
+      await (async () => {
         /*
          * NOT BEFORE THE JOIN HAS REPLAYED THE THREAD. The join (above) rebuilds the transcript by
          * replaying the thread's events onto the messages the agent holds when it starts, and a Bot's
@@ -1304,7 +1324,14 @@ export function ChannelChat({
    * `stranded`: the turn broke between two of its runs, so unless the server is still on it nothing more
    * comes, and the sentence stays.
    */
-  const unheardError = useRef<{ text: string; stranded: boolean } | null>(null);
+  const unheardError = useRef<{
+    text: string;
+    stranded: boolean;
+    /** What the Bot had said by then. Something else in the conversation since is the answer it missed. */
+    heard: ReadonlySet<string>;
+    /** The server has nothing going on any more: only the conversation itself can take the sentence down. */
+    settled?: true;
+  } | null>(null);
   /**
    * 下一步提示（输入框里的灰字和上方的按钮）欠这一轮一次：本标签页的一轮有了结果（它自己的 RUN_FINISHED），
    * 或者出错收尾。真正去要是在整轮走完、`say` 收尾的时候（见 `offerNextSteps`）：RUN_FINISHED 到的那一刻
@@ -1380,13 +1407,42 @@ export function ChannelChat({
     followingRef.current = next;
     setFollowing(next);
   }, []);
-  const readAgain = useCallback(() => {
-    pullHistoryRef.current?.();
+  const readAgain = useCallback(async () => {
     void queryClient.invalidateQueries({
       queryKey: channelKeys.detail(channel.id),
     });
     void queryClient.invalidateQueries({ queryKey: channelKeys.list() });
+    await pullHistoryRef.current?.();
   }, [channel.id]);
+  /**
+   * A turn this screen lost sight of is over, and what it wrote has been read. Said of it now is only what
+   * is still so: it answered after all, or it stopped on a step that this screen was to take.
+   */
+  const afterLost = useCallback(async () => {
+    const quiet = () =>
+      onScreen.current &&
+      turnsRef.current === 0 &&
+      !agentRef.current.isRunning &&
+      followingRef.current === null;
+    const unheard = unheardError.current;
+    if (
+      unheard?.settled &&
+      agentRef.current.messages.some(
+        ({ id, role }) => role === "assistant" && !unheard.heard.has(id),
+      )
+    ) {
+      unheardError.current = null;
+      setRunError((shown) => (shown === unheard.text ? null : shown));
+    }
+    if (!quiet() || !endsOnOpenStep(agentRef.current.messages)) return;
+    // One that waits for the person has its card.
+    const inbox = await queryClient
+      .fetchQuery({ ...approvalInboxOptions(), staleTime: 0 })
+      .catch(() => undefined);
+    if (!quiet() || waitingOnPerson(inbox, channel.id, channel.threadId))
+      return;
+    setRunError(LEFT_ON_A_STEP);
+  }, [channel.id, channel.threadId]);
   /** The first message, drawn before the agent has it, turned out never to have arrived. */
   const [seedMissing, setSeedMissing] = useState(false);
   /** A message that is not part of the conversation after all: it is on the list of what was not sent. */
@@ -1419,14 +1475,18 @@ export function ChannelChat({
         follow(null);
       if (settled.missing.length > 0) takeOut(settled.missing);
       if (settled.idle && (now !== null || settled.taken.length > 0))
-        readAgain();
+        void readAgain().then(now === null ? undefined : afterLost);
       const unheard = unheardError.current;
-      if (unheard === null || answered.length === 0 || !ours) return;
+      if (unheard === null || unheard.settled || answered.length === 0 || !ours)
+        return;
+      if (unheard.stranded && settled.idle && now === "lost") {
+        unheard.settled = true;
+        return;
+      }
       unheardError.current = null;
-      if (unheard.stranded && settled.idle && now === "lost") return;
       setRunError((shown) => (shown === unheard.text ? null : shown));
     },
-    [follow, readAgain, takeOut],
+    [afterLost, follow, readAgain, takeOut],
   );
   /*
    * Asked by the messages themselves, not read off what is kept of them: another window may have heard first,
@@ -1486,7 +1546,7 @@ export function ChannelChat({
    */
   const wasCarryingOn = useRef(false);
   useEffect(() => {
-    if (wasCarryingOn.current && !carryingOn) pullHistoryRef.current?.();
+    if (wasCarryingOn.current && !carryingOn) void pullHistoryRef.current?.();
     wasCarryingOn.current = carryingOn;
   }, [carryingOn]);
 
@@ -1641,6 +1701,8 @@ export function ChannelChat({
      */
     let onServer = false;
     let over = true;
+    /** The run now under way got to the server. One before it in this turn may have, when this one did not. */
+    let arrived = false;
     let stranded = false;
     let missed: SendFailureError | null = null;
     /** The Bot said or did something in this turn. Not read off the messages: others' arrive meanwhile. */
@@ -1664,9 +1726,11 @@ export function ChannelChat({
       },
       onRunInitialized: () => {
         started = true;
+        arrived = false;
       },
       onRunStartedEvent: () => {
         onServer = true;
+        arrived = true;
         over = false;
       },
       onRunFinishedEvent: () => {
@@ -1677,10 +1741,20 @@ export function ChannelChat({
         missed = turnFailed(runErrorReason(event), event, onServer, true);
       },
       onRunFailed: ({ error }) => {
+        // It had come to its end before the connection went: nothing of it is missing.
+        if (arrived && over) return;
         // A later run of the turn, gone before the server had begun it.
-        stranded = over && onServer;
+        stranded = onServer && !arrived;
         over = true;
-        missed ??= turnFailed(stoppedReason(error), error, onServer, false);
+        const status = httpStatusOfError(error);
+        missed ??= turnFailed(
+          stranded && status !== undefined
+            ? notCarriedOn(status)
+            : stoppedReason(error),
+          error,
+          onServer,
+          false,
+        );
       },
     });
     setRunsInFlight((count) => count + 1);
@@ -1721,7 +1795,7 @@ export function ChannelChat({
       turnFailure.current = unnoticed;
       unheardError.current = unnoticed.ended
         ? null
-        : { text: unnoticed.message, stranded };
+        : { text: unnoticed.message, stranded, heard: saidBy(target.messages) };
       setRunError(unnoticed.message);
       if (unnoticed.httpStatus === 401) void checkSession();
     }
@@ -1879,7 +1953,7 @@ export function ChannelChat({
       turnFailure.current = failure;
       unheardError.current = failure.ended
         ? null
-        : { text: failure.message, stranded: false };
+        : { text: failure.message, stranded: false, heard: new Set() };
       setRunError(failure.message);
     };
     const subscription = agent.subscribe?.({
@@ -2067,6 +2141,8 @@ export function ChannelChat({
     text: string,
     asked = question,
     sending?: Sending,
+    /** The question is answered and closed, whatever becomes of the turn that carries the answer on. */
+    onClosed?: () => void,
   ) => {
     if (!asked) return;
     const sent = answerMessage(asked, text);
@@ -2077,6 +2153,7 @@ export function ChannelChat({
       response: text,
       inConversation: idle,
     });
+    onClosed?.();
     if (continueHere) {
       await say(text, [], sent);
       return;
@@ -2609,13 +2686,18 @@ export function ChannelChat({
                   onAnswered={async (text) => {
                     if (place === null) return answerTo(text, question);
                     const kept = newUnsent({ text });
+                    let closed = false;
                     await sendKept(
                       place,
                       [kept],
-                      (sending) => answerTo(text, question, sending),
+                      (sending) =>
+                        answerTo(text, question, sending, () => {
+                          closed = true;
+                        }),
                       {
-                        // Refused, the words stay in the drawer.
-                        box: () => (onScreen.current ? kept.id : undefined),
+                        // Refused, the words stay in the drawer, which goes with the question.
+                        box: () =>
+                          onScreen.current && !closed ? kept.id : undefined,
                         tell: onSettled,
                       },
                     );

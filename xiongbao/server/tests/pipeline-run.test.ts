@@ -14,7 +14,7 @@ import {
   wakerGroups,
   workItems,
 } from "../src/db/schema";
-import { noteOnParkedStep } from "../src/pipeline/parked";
+import { noteOnParkedStep, STEPS_BEFORE } from "../src/pipeline/parked";
 import type { StepResult } from "../src/pipeline/store";
 import {
   createPipelineStore,
@@ -1155,8 +1155,9 @@ test("a step nobody comes back to says why while it is parked, and no longer onc
     });
   await say("晚了", 0);
   await say("熊宝账号断开了。", 1);
+  // Beginning anew would do the steps before it again, and the line on this one says so.
   expect((await pipeline.inspect(run))?.steps[1]?.error).toBe(
-    "熊宝账号断开了。",
+    `熊宝账号断开了。${STEPS_BEFORE}`,
   );
   await pipeline.resume({ ...run, output: "好了" });
   await say("晚了", 1);

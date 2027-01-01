@@ -530,7 +530,8 @@ export async function askAfter(
     const found = standing(answer, [id]);
     if (found.taken) settled.taken.push(id);
     else if (found.arriving) settled.waiting.push({ id, since });
-    else if (found.missing) settled.missing.push(id);
+    // 说不准、又什么都没在跑：不再等，也不当作说过的话画着，和 `settleUnsent` 一样。
+    else if (found.missing || !answer.running) settled.missing.push(id);
   }
   settled.running =
     answer.running && settled.taken.length + settled.waiting.length > 0;
@@ -632,6 +633,12 @@ export function keepAsking(
   let timer: ReturnType<typeof setTimeout> | undefined;
   let busy = false;
   let rounds = 0;
+  // 打开时还在确认的，和从这一页发出去的一样：这时排在它后面的等它。
+  for (const { id, status, sentAs } of unsentAt(place)) {
+    const as = sentAs.at(-1);
+    if (status === "checking" && as !== undefined)
+      sentFrom(place.channelId).set(id, as);
+  }
   const waiting = () =>
     unsentAt(place).some((message) => message.status === "checking");
   const look = async (first = false) => {
@@ -702,10 +709,15 @@ export type Sending = {
 };
 
 /**
- * 每段对话里从这一页发出去、还不知道送到的是哪几条，各用的哪个编号。从哪儿发的都算：输入框、通话、卡片上的按钮、
+ * 每段对话里从这一页发出去（或者打开时还在确认）、还不知道送到的是哪几条，各用的哪个编号。从哪儿发的都算：输入框、通话、卡片上的按钮、
  * 新对话的第一句。
  */
 const sentFromHere = new Map<string, Map<string, string>>();
+function sentFrom(channelId: string): Map<string, string> {
+  const sent = sentFromHere.get(channelId) ?? new Map<string, string>();
+  sentFromHere.set(channelId, sent);
+  return sent;
+}
 
 /** 员工接着做的是这个编号的一句（不忙，放行了）：以前没送到的那些，不再拦着它后面的。 */
 export function turnBegins(channelId: string, sentAs: string): void {
@@ -725,6 +737,13 @@ export function waitsBehind(place: UnsentPlace, id: string): boolean {
   );
 }
 
+/** 这一页上还有排着队的。 */
+const hasQueue = (place: UnsentPlace): boolean =>
+  keysUnder(prefixOf(place)).some((key) => {
+    const stored = read(key);
+    return stored?.holder?.page === page && stored.message.status === "queued";
+  });
+
 /** 刚断的、服务器说没做成的，正在问它收到没有：这一会儿不接着发别的。 */
 const beingAsked = new Map<string, number>();
 export const isBeingAsked = (channelId: string): boolean =>
@@ -735,7 +754,7 @@ export const isBeingAsked = (channelId: string): boolean =>
  *
  * 成功就忘掉。失败分两种：服务器说清楚了的（拒绝了，或者这一轮出错收尾），`box` 那一条还给输入框，错误照旧抛出；
  * 没听到回音的，和账号断开的，一条都不还：留在这里，先问服务器收到没有，再告诉本人。还回输入框的话，人会以为没发，
- * 再按一次就是让员工做第二遍。
+ * 再按一次就是让员工做第二遍。后面还排着别的，也不还：还了就没有东西拦着后面的，员工会丢下这一句先做下一句。
  */
 export async function sendUnsent(
   place: UnsentPlace,
@@ -749,8 +768,7 @@ export async function sendUnsent(
     tell?: (settled: Settled) => void;
   } = {},
 ): Promise<"sent" | "kept"> {
-  const sent = sentFromHere.get(place.channelId) ?? new Map<string, string>();
-  sentFromHere.set(place.channelId, sent);
+  const sent = sentFrom(place.channelId);
   let sending: readonly UnsentMessage[] = parts;
   const mark = (as: string) => {
     sending = parts.map((part) => ({
@@ -776,7 +794,9 @@ export async function sendUnsent(
     const failure = classifySendFailure(error);
     // 员工还忙着，没有接：它没有发过，不排在别的前面。
     if (failure.notNow) for (const part of parts) sent.delete(part.id);
-    const box = failure.keep && !place.pageOnly ? undefined : options.box?.();
+    const stays =
+      (failure.keep && !place.pageOnly) || (!failure.notNow && hasQueue(place));
+    const box = stays ? undefined : options.box?.();
     if (box !== undefined) forgetUnsent(place, box);
     const kept = sending.filter((part) => part.id !== box);
     if (failure.outcome === "unknown" && !place.pageOnly)

@@ -1221,6 +1221,21 @@ describe("请他来以前已经动过手，他来了以后一动手模型就限�
     expect(s.told[0]).not.toContain("什么都没有改动");
   }, 30_000);
 
+  test("更早动过手，这次刚接下活就限流：那张卡也只说这次交代的还没开始", async () => {
+    const s = await start("自动任务", ["请他来", "接下活", "模型断了"]);
+    await s.sentBefore();
+    await s.carriesOn(s.answers("completed"));
+    await Bun.sleep(100);
+    expect(s.told).toEqual([notBegun(limited, false, false, true)]);
+    expect(await s.takenOn()).toEqual([
+      {
+        卡: "failed",
+        还在跟: false,
+        写着: "员工接下以后出错停了，这次交代的还没开始做；以前做过的不用再交代。",
+      },
+    ]);
+  }, 30_000);
+
   test("群组流程的一步里也有更早的一件：重新开是整步从头来，写先看看", async () => {
     const s = await start("群组流程", ["请他来", "模型断了"]);
     await s.sentBefore();

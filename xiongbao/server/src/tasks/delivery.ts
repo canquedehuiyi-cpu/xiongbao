@@ -68,6 +68,9 @@ const PROGRESS_CHARS = 60;
 const ERROR_CHARS = 200;
 /** On a card that a round took on and broke off before it had begun. */
 const NOT_BEGUN_ON_CARD = "员工接下以后出错停了，还没开始做，什么都没有改动。";
+/** 同上，这段对话里更早动过手：那是不是这件活，只能看话，所以不说什么都没有改动（`work-began.ts`）。 */
+const NOT_BEGUN_THIS_ON_CARD =
+  "员工接下以后出错停了，这次交代的还没开始做；以前做过的不用再交代。";
 /** Said when a round failed without a message of its own. */
 const UNNAMED_FAILURE = "这一轮出错了";
 
@@ -156,6 +159,8 @@ export type Delivery = {
        * done and not followed any more, or the work would be chased on it as well.
        */
       notBegun?: boolean;
+      /** With `notBegun`: something was done in this conversation before they said this. */
+      earlier?: boolean;
     },
   ): Promise<void>;
   /**
@@ -1010,7 +1015,11 @@ export function createDelivery(database: Database): Delivery {
             round.notBegun === true &&
             open.status === "running" &&
             !(await wasDispatched(transaction, tenantId, taskId));
-          const error = notBegun ? NOT_BEGUN_ON_CARD : broke;
+          const error = !notBegun
+            ? broke
+            : round.earlier
+              ? NOT_BEGUN_THIS_ON_CARD
+              : NOT_BEGUN_ON_CARD;
           // The card is followed and open, and this run has not already been recorded on it.
           const [card] = await transaction
             .update(tasks)

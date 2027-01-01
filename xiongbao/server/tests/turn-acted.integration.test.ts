@@ -28,6 +28,7 @@ import { eq } from "drizzle-orm";
 import { DEFERRED_TOOLS, TOOL_BRIEFS } from "../src/agents/prompt-slim";
 import { wakeUpInstruction } from "../src/agents/wake-up";
 import { DESKTOP_WRITE_TOOLS } from "../src/approvals/desktop-policy";
+import { questionAnswerId } from "../src/approvals/questions";
 import { groupFraming, groupTurnMessage } from "../src/channels/group";
 import { createDatabase } from "../src/db/client";
 import { users } from "../src/db/schema";
@@ -408,6 +409,11 @@ test.each([
     true,
   ],
   [
+    "发过、说完了，本人答了早先的一个提问",
+    ["人", "mail_send", "说", `人:${questionAnswerId("q")}`, "look"],
+    true,
+  ],
+  [
     "发过、说完了，本人在卡上又回了一句",
     ["人", "mail_send", "说", "人:card-user", "look"],
     true,
@@ -462,6 +468,30 @@ test.each([
   ],
   ["它请他确认，没带问号", ["说:甲已经发了，乙的请你确认。", "人说:2"]],
   ["它要他回一句，没带问号", ["说:甲已经发了。乙的回复我一声。", "人说:行"]],
+  ...[
+    ...["可以。", "行，发吧", "没问题", "没意见", "就这么办", "那就发", "都发"],
+    ...[
+      "2",
+      "第二个",
+      "用第二版",
+      "OK",
+      "go ahead",
+      "looks good",
+      "👍",
+      "沒問題",
+    ],
+  ].map((words): [string, string[]] => [
+    `没带问号，他短短地答应「${words}」`,
+    ["说:甲已经发了，乙、丙打算用这一版。", `人说:${words}`],
+  ]),
+  ...[
+    "说:甲已经发了。乙的邮箱有问题，要不要换成新邮箱再发？",
+    "说:甲已经发了。需要的话，我把乙、丙也发了，可以吗？",
+    "说:甲已经发了。还有其他两家，现在发吗？",
+  ].map((said): [string, string[]] => [
+    `像客套、其实在问：「${said.slice(2)}」`,
+    [said, "人说:老客户打九五折再发"],
+  ]),
 ] as [string, string[]][])(
   "发过邮件，接着说的还是那件活：%s",
   (_name, turns) => {
@@ -482,11 +512,10 @@ test.each([
 );
 
 test.each([
-  ["2", "说:甲已经发了。乙、丙按第二版来。"],
-  ["那就发", "说:甲已经发了。乙、丙打算用这一版。"],
-  ["go ahead", "说:甲已经发了。乙、丙打算用这一版。"],
+  ["老客户打九五折再发", "说:甲已经发了。乙、丙打算用这一版。"],
   ["把剩下两家也发了", "说:甲已经发了，接着"],
-  ["收尾客气了一句：另外交代一件", "说:都发了。还有什么需要的告诉我。"],
+  ["查一下明天的天气", "说:都发了。还有什么需要的告诉我。"],
+  ["对比一下两家的报价", "说:都发了，有问题随时联系我。"],
 ])(
   "看不出是不是接着那件活说的「%s」：这件活里不算，整段对话里查得到，不能说什么都没有改动",
   (words, said) => {
@@ -496,6 +525,17 @@ test.each([
         ({ name }) => name === "mail_send",
       );
     expect([sent(), sent(true)]).toEqual([false, true]);
+  },
+);
+
+test.each(["人:task-nudge", "人:card-user", `人说:${followUp}`])(
+  "接着做的是更早的一件，中间隔着别的事：分不清是哪一件，整段都算（%#）",
+  (wakes) => {
+    expect(
+      askedBeforeWait(
+        talked("人", "mail_send", "说", "人", "look", "说", wakes, "look"),
+      ).some(({ name }) => name === "mail_send"),
+    ).toBe(true);
   },
 );
 

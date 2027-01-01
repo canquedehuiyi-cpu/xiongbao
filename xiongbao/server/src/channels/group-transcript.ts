@@ -9,14 +9,39 @@ export const GROUP_TRANSCRIPT_HEADER =
 /** 群组里每一轮的话都以「You are 谁」加这一句开头（`groupFraming`），后面空一行才是这一轮要说的。 */
 export const GROUP_ROLE = ", one of several Bots in this group conversation";
 
-/** 群组一轮的 user 消息里，这一轮要说的那几句：去掉开头的身份说明，和后面拼着的群聊记录。别的消息原样返回。 */
+/**
+ * A peer's hop carries the paragraph that named it and the rest of the reply as context (`addressedPart`).
+ * Both are said plainly, and in that order: the peer is doing a part of what was written, not reviewing the
+ * whole answer the person has already read -- which is what it answered with when the whole reply arrived
+ * under one heading (2026-11-16, L4-3).
+ */
+export const handedOn = (
+  from: string,
+  said: string,
+  context?: string | null,
+): string =>
+  [
+    `${from} addressed you in this group conversation: do the part it asks of you, and answer that in your own words. The person has already read its reply, so do not repeat it back.`,
+    `What ${from} asks of you:\n${said}`,
+    ...(context
+      ? [`The rest of ${from}'s reply, for context:\n${context}`]
+      : []),
+  ].join("\n\n");
+
+const HANDED_ON =
+  /^[^\n]+ addressed you in this group conversation: [^\n]*\n\nWhat [^\n]+ asks of you:\n([\s\S]*?)(?:\n\nThe rest of [^\n]+'s reply, for context:\n[\s\S]*)?$/;
+
+/**
+ * 群组一轮的 user 消息里，这一轮要说的那几句：去掉开头的身份说明、后面拼着的群聊记录，和别的员工转过来时的说明、它其余的话。
+ * 别的消息原样返回。
+ */
 export function groupWords(text: string): string {
   const at = text.indexOf(`\n\n${GROUP_TRANSCRIPT_HEADER}\n`);
   const own = at < 0 ? text : text.slice(0, at);
-  const [role = "", ...said] = own.split("\n\n");
-  return role.startsWith("You are ") && role.includes(GROUP_ROLE)
-    ? said.join("\n\n")
-    : own;
+  const [role = "", ...rest] = own.split("\n\n");
+  if (!role.startsWith("You are ") || !role.includes(GROUP_ROLE)) return own;
+  const said = rest.join("\n\n");
+  return HANDED_ON.exec(said)?.[1] ?? said;
 }
 
 /** 群聊记录里人说的话的说话人（员工用名字）。 */

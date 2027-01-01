@@ -40,18 +40,18 @@ export function wentOnNote(said: string): string {
  * too busy, say. Nothing was done, so starting the run again does nothing twice.
  */
 export const NOT_BEGUN_IN_STEP =
-  "员工接着做的时候停了，还没开始做，什么都没有改动。要让员工做，请重新开一次；已经自己处理好了，就点「我处理完了」，直接做下一步。";
+  "员工接着做的时候停了，这一步还没开始做，什么都没有改动。要让员工做，请重新开一次；已经自己处理好了，就点「我处理完了」，直接做下一步。";
 
 /**
  * The same, with a question of the Bot's still open: the answer carries it on. Said of the moment it
  * stopped: nothing changes this line when the answer has come and the work is done.
  */
 export const NOT_BEGUN_ASKED_IN_STEP =
-  "员工接着做的时候停了，停下时什么都还没有改动。它问了你一句话：答了它就在对话里接着做，不用重新开一次。做成了就点「我处理完了」，直接做下一步。";
+  "员工接着做的时候停了，停下时这一步什么都还没有改动。它问了你一句话：答了它就在对话里接着做，不用重新开一次。做成了就点「我处理完了」，直接做下一步。";
 
 /** The same, with the work it took on still followed: that is taken up again by itself, so not started anew. */
 export const STILL_FOLLOWED_IN_STEP =
-  "员工接着做的时候停了，停下时什么都还没有改动。它接下的这件活还在跟进，到时间会再叫它接着做，先不要重新开，免得做两遍。做成了就点「我处理完了」，直接做下一步；不想等，就先在看板上取消那件活，再重新开一次。";
+  "员工接着做的时候停了，停下时这一步什么都还没有改动。它接下的这件活还在跟进，到时间会再叫它接着做，先不要重新开，免得做两遍。做成了就点「我处理完了」，直接做下一步；不想等，就先在看板上取消那件活，再重新开一次。";
 
 /**
  * On a crew's step that stays parked after its Bot went on and broke, when something may have been done: by

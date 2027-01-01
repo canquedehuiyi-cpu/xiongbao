@@ -5,6 +5,7 @@
 import { describe, expect, test } from "bun:test";
 import { type BaseEvent, EventType, type Message } from "@ag-ui/client";
 import { groupFraming, groupTurnMessage } from "../src/channels/group";
+import { handedOn } from "../src/channels/group-transcript";
 import {
   ANSWER_ASKED,
   ANSWERED_IN_FULL,
@@ -165,6 +166,35 @@ describe("要的是实物，写了也不算", () => {
     expect(handed(HANDED_IN, `${ASK}，只读，不要改`, "再做成表格")).toBe(false);
   });
 
+  test("前面写明只读，后面只说是哪一张：不是要表格", () => {
+    expect(
+      handed(
+        HANDED_IN,
+        "看看订单表格，上周有几单，只读，不要改",
+        "共享盘里 2026 年的订单表格",
+      ),
+    ).toBe(true);
+  });
+
+  test("要过表格，员工说了打算怎么做，他短短地答应：还是要表格", () => {
+    for (const plan of [
+      "我先登录后台把订单导出来，再整理。",
+      "需要的话，我现在登录后台去导出，可以吗？",
+      "后台有问题，要你先登录一下，现在登录可以吗？",
+    ])
+      for (const words of ["可以。", "好", "行，做吧", "就这么办", "ok"])
+        expect(
+          answerHandedIn(
+            [
+              { id: "u1", role: "user", content: "把上周的订单做成表格" },
+              { id: "a1", role: "assistant", content: plan },
+              { id: "u2", role: "user", content: words },
+            ] as Message[],
+            [...says(HANDED_IN), ends("stop")],
+          ),
+        ).toBe(false);
+  });
+
   test("上一件要过表格，说完了客气了一句：再交代的是新的一件，要的不是表格", () => {
     const told = (closing: string) =>
       answerHandedIn(
@@ -194,6 +224,19 @@ describe("要的是实物，写了也不算", () => {
       );
     expect(inGroup(`@小王 ${ASK}`)).toBe(true);
     expect(inGroup(`@小王 ${ASK}，做成表格`)).toBe(false);
+    expect(inGroup("@文档助手 上周有几单？说个数就行")).toBe(true);
+    // 答员工问的：问的那一句不算他要的，他答应了才算。
+    const answers = (said: string) =>
+      inGroup(`In response to your question: 要做成表格吗？\n\n${said}`);
+    expect(answers("不用，说个数就行")).toBe(true);
+    expect(answers("要")).toBe(false);
+    // 别的员工转过来的：只看叫它做的那一段。
+    const handed = (said: string) =>
+      inGroup(
+        handedOn("小李", said, "我那份表格已经做好了。\n\n其余的你们看。"),
+      );
+    expect(handed(`@小王 ${ASK}，告诉大家`)).toBe(true);
+    expect(handed(`@小王 ${ASK}，\n\n做成表格`)).toBe(false);
   });
 
   test("几段内容里的字也看", () => {

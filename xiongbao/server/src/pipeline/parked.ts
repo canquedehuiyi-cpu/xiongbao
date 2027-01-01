@@ -103,6 +103,10 @@ export const stepCalledOff = ({ tenantId, runId, runRef }: CrewStep) =>
     sql`exists (select 1 from jsonb_array_elements(${groupTaskRuns.steps}) step where step ->> 'runRef' = ${runRef})`,
   )})`;
 
+/** 前面还有步骤的，接在后面说：流程重新开是从第一步来，做过的会再做一遍。 */
+export const STEPS_BEFORE =
+  "前面的步骤已经走过了，从头重新开会把它们再做一遍。";
+
 /**
  * 群组流程停在等本人的那一步，写上员工为什么不会自己接着做。流程照样停着，本人自己决定怎么办；已经往下走了的，停着的
  * 就是另一步，不写。WakerFlow 的一步不这样停着，它记失败，从那一步重试。
@@ -118,7 +122,7 @@ export async function noteOnParkedStep(
   await database
     .update(groupTaskRuns)
     .set({
-      steps: sql`jsonb_set(${steps}, array[${cursor}::text, 'error'], to_jsonb(${reason}::text))`,
+      steps: sql`jsonb_set(${steps}, array[${cursor}::text, 'error'], to_jsonb(${reason}::text || case when ${cursor} > 0 then ${STEPS_BEFORE}::text else '' end))`,
     })
     .where(and(parkedOn(step), isNull(groupTaskRuns.flowId)));
 }

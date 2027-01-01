@@ -1825,14 +1825,14 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
       failed: boolean,
       thrown?: unknown,
       tenantId = tenant,
-      notBegun = false,
+      unbegun?: { notBegun: boolean; earlier: boolean },
     ) =>
       this.delivery.runEnded(tenantId, taskId, {
         runId,
         failed,
         ...(failed
           ? {
-              notBegun,
+              ...unbegun,
               error:
                 runErrorOf(events) ??
                 (thrown instanceof Error ? thrown.message : undefined) ??
@@ -1868,23 +1868,26 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
         failed && carried?.atComputer === true && !wasStopped(runId);
       const otherRounds = async (done?: string | null) => {
         if (rounds.length === 0) return;
-        const notBegun =
-          brokeAtComputer &&
-          (await runAsTenant(tenant, () =>
+        // As `passwords/resume.ts` tells it in the conversation: of this work, and of all before it.
+        const got = (ever: boolean) =>
+          runAsTenant(tenant, () =>
             gotTo(this.database, [
-              ...askedBeforeWait(request.input.messages, request.input.context),
+              ...askedBeforeWait(
+                request.input.messages,
+                request.input.context,
+                ever,
+              ),
               ...toolsAsked(events),
             ]),
-          )) === "not begun";
+          );
+        const notBegun = brokeAtComputer && (await got(false)) === "not begun";
+        const earlier = notBegun && (await got(true)) === "unclear";
         for (const round of rounds)
           if (round.taskId !== done)
-            await roundEnded(
-              round.taskId,
-              failed,
-              thrown,
-              round.tenantId,
+            await roundEnded(round.taskId, failed, thrown, round.tenantId, {
               notBegun,
-            );
+              earlier,
+            });
       };
       if (followed) {
         /*
