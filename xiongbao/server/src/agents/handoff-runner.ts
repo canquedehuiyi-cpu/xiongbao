@@ -144,6 +144,13 @@ const BUSY_RETRY_MAX_MS = 60_000;
  */
 const REAP_OLDER_THAN_MS = 24 * 60 * 60 * 1_000;
 
+/**
+ * The queue's key of a hop's answer going home. Outside the run's fan-out prefix and keyed on the hop, for
+ * the same two reasons as the notice of one that failed: a relay is not a Bot this run asked for, and one
+ * run may legally ask the same Bot two different things.
+ */
+export const relayKey = (hopKey: string) => `relay:${hopKey}`;
+
 export function createHandoffRunner(options: {
   queue: WorkQueue;
   delivery: HandoffDelivery;
@@ -921,10 +928,7 @@ export const offerAnswerHome = (
 ) =>
   queue.offer({
     kind: HANDOFF_KIND,
-    // Outside the run's fan-out prefix and keyed on the hop, for the same two reasons as the
-    // runner's notice: a relay is not a Bot this run asked for, and one run may legally ask the
-    // same Bot two different things.
-    key: `relay:${key}`,
+    key: relayKey(key),
     payload: {
       fromBotId: work.toBotId,
       toBotId: work.fromBotId,

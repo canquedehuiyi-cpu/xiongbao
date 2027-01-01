@@ -1,6 +1,15 @@
 import { randomUUID } from "node:crypto";
 import { workOwner } from "@xiongbao/shared/work-owner";
-import { and, eq, inArray, isNotNull, notInArray, sql } from "drizzle-orm";
+import {
+  and,
+  eq,
+  inArray,
+  isNotNull,
+  isNull,
+  lt,
+  notInArray,
+  sql,
+} from "drizzle-orm";
 import { type AuditStore, handoffInitiator } from "../audit";
 import type { StartupScope } from "../auth/role-writer-lifecycle";
 import type { GroupConversations } from "../channels/group";
@@ -32,7 +41,11 @@ import {
   type WorkOfferedListener,
 } from "../work/queue";
 import { QUEUED_CUT_REASON } from "../xiongbao-account/sign-in";
-import type { DroppedTurn } from "./acp/account-cut";
+import {
+  type DroppedTurn,
+  HOP_OF_CHANGED_COMPUTER,
+  TURN_OF_REMOVED_COMPUTER,
+} from "./acp/account-cut";
 import { FINAL_ACP_TURN_STATUSES } from "./acp/turns";
 import { HANDOFF_KIND, handoffRunId } from "./handoff";
 import {
@@ -44,6 +57,7 @@ import {
   createHandoffRunner,
   type HandoffWork,
   offerAnswerHome,
+  relayKey,
 } from "./handoff-runner";
 import { signHandoffDeliveryRun } from "./handoff-signing";
 import type { AgentActor } from "./profile-types";
@@ -138,11 +152,7 @@ const HANDED_OVER = /^(?:之前排队|转交出去)的这件活/;
 const hopCard = async (database: Database, tenantId: string, runRef: string) =>
   (
     await database
-      .select({
-        askedIn: tasks.channelRef,
-        doneBy: tasks.executorAgentId,
-        title: tasks.title,
-      })
+      .select()
       .from(tasks)
       .where(
         and(
@@ -157,18 +167,19 @@ const hopCard = async (database: Database, tenantId: string, runRef: string) =>
 /**
  * Says that an external employee's waiting turn was given up, where it was asked: for work handed to
  * it, the conversation that handed it on, by the card its hop opened there, and not the scratch thread
- * nobody reads. Its hop, over since the turn was queued, then no longer reads as delivered.
+ * nobody reads. Its hop, over since the turn was queued, then no longer reads as delivered. Queued by a
+ * second try, some of it may be done: it is not said to be unbegun.
  */
 export const sayWhereTurnWasAsked =
   (database: Database, say: (line: Line) => Promise<boolean>) =>
   async (turn: DroppedTurn): Promise<boolean> => {
     const { tenantId, agentId, threadId, turnId, runRef, text } = turn;
     const line = { tenantId, agentId, id: `acp-dropped-${turnId}`, text };
-    const askedIn =
+    const asked =
       runRef &&
       (await runAsTenant(tenantId, async () => {
         const card = await hopCard(database, tenantId, runRef);
-        if (!card) return null;
+        if (!card?.channelRef) return null;
         const hops = await database
           .select({ key: workItems.key, attempts: workItems.attempts })
           .from(workItems)
@@ -180,28 +191,77 @@ export const sayWhereTurnWasAsked =
               sql`${workItems.payload}->>'toBotId' = ${agentId}`,
             ),
           );
-        // Any try's: a later one leaves the work to the turn that has it (`alreadyAtIt`).
-        const hop = hops.find(({ key, attempts }) =>
-          Array.from({ length: attempts }, (_, before) =>
-            handoffRunId(key, before + 1),
-          ).includes(runRef),
-        );
-        if (hop)
+        // Which try of which hop queued it.
+        const hop = hops
+          .map(({ key, attempts }) => ({
+            key,
+            nth:
+              1 +
+              Array.from({ length: attempts }, (_, before) =>
+                handoffRunId(key, before + 1),
+              ).indexOf(runRef),
+          }))
+          .find(({ nth }) => nth > 0);
+        const triedBefore = hop
+          ? hop.nth > 1
+          : await failedBefore(database, card);
+        const why = !triedBefore
+          ? text
+          : text === TURN_OF_REMOVED_COMPUTER
+            ? HOP_OF_CHANGED_COMPUTER
+            : QUEUED_CUT_REASON;
+        if (hop) {
+          const row = (key: string) =>
+            and(eq(workItems.kind, HANDOFF_KIND), eq(workItems.key, key));
           await database
             .update(workItems)
-            .set({ lastError: text })
+            .set({ lastError: why })
+            .where(row(hop.key));
+          // "It goes on once the computer is back", still on its way there, would be the last word.
+          await database
+            .update(workItems)
+            .set({ finishedAt: sql`now()`, lastError: why })
             .where(
-              and(eq(workItems.kind, HANDOFF_KIND), eq(workItems.key, hop.key)),
+              and(
+                row(relayKey(hop.key)),
+                isNull(workItems.finishedAt),
+                isNull(workItems.claimedBy),
+              ),
             );
-        return card.askedIn;
+        }
+        return { threadId: card.channelRef, text: why };
       }));
-    return askedIn
+    return asked
       ? sayWhereHopWasAsked(
           database,
           say,
-        )({ ...line, threadId: askedIn, handedTo: agentId })
+        )({ ...line, ...asked, handedTo: agentId })
       : say({ ...line, threadId });
   };
+
+/** Whether an earlier try of a card's hop went wrong, by the card it left: the hop's row is gone in a day. */
+const failedBefore = async (
+  database: Database,
+  card: typeof tasks.$inferSelect,
+): Promise<boolean> =>
+  (
+    await database
+      .select({ id: tasks.id })
+      .from(tasks)
+      .where(
+        and(
+          eq(tasks.tenantId, card.tenantId),
+          eq(tasks.source, "handoff"),
+          eq(tasks.status, "failed"),
+          eq(tasks.title, card.title),
+          sql`${tasks.executorAgentId} is not distinct from ${card.executorAgentId}`,
+          sql`${tasks.channelRef} is not distinct from ${card.channelRef}`,
+          sql`${tasks.parentTaskId} is not distinct from ${card.parentTaskId}`,
+          lt(tasks.createdAt, card.createdAt),
+        ),
+      )
+      .limit(1)
+  ).length > 0;
 
 /**
  * Whether the external employee a hop is for works on a computer of the person's that was removed, or was
@@ -248,7 +308,7 @@ export const handedWorkComesBack = (database: Database) => {
     runAsTenant(tenantId, async () => {
       const card = runRef && (await hopCard(database, tenantId, runRef));
       if (!card) return false;
-      const { askedIn, doneBy, title } = card;
+      const { channelRef: askedIn, executorAgentId: doneBy, title } = card;
       const [asked] = askedIn
         ? await database
             .select({ by: threads.agentId })
