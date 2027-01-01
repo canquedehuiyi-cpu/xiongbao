@@ -284,17 +284,18 @@ async function world(name: string, queued = true) {
     sent.push(args);
     return { text: "sent", isError: false };
   };
-  /** The employee wants to run the command, is asked about it, and the person says yes. */
+  /** The employee wants to run the command, is asked about it, and the person says yes, or no. */
   const approved = async (
     asker: AuditInitiator = PERSON_INITIATOR,
-    /** What they say, or what happens before they allow it. */
-    decision: "allow_once" | "deny" | (() => Promise<void>) = "allow_once",
+    decision: "allow_once" | "deny" = "allow_once",
     byApp:
       | boolean
       | "host"
       | "host_write"
       | "connector_host"
       | "local_app" = false,
+    /** What they do between the question and the answer. */
+    before: () => Promise<void> = async () => undefined,
   ) => {
     const toolCallId = randomUUID();
     const isHost = byApp === "host" || byApp === "host_write";
@@ -379,15 +380,8 @@ async function world(name: string, queued = true) {
     );
     if (!id) throw new Error("no approval");
     decided.push(id);
-    if (typeof decision === "function") await decision();
-    await as(() =>
-      approvals.decide(
-        tenant,
-        id,
-        decision === "deny" ? "deny" : "allow_once",
-        "web",
-      ),
-    );
+    await before();
+    await as(() => approvals.decide(tenant, id, decision, "web"));
     return id;
   };
   const said: string[] = [];
@@ -1156,26 +1150,29 @@ test("approved for an app on one computer, and another chosen in the settings: n
   expect(here.continued).toHaveLength(1);
 });
 
-for (const how of ["later", "new"] as const)
-  test(`approved for an app on a computer removed since it was asked about, then ${how === "later" ? "「暂不」" : "they go on with another"}, and the first is paired again: not carried out`, async () => {
-    const here = await world(`removed-first-${how}`);
-    await here.back.choose("old");
-    const id = await here.approved(
-      PERSON_INITIATOR,
-      () => here.back.removed("old"),
-      "local_app",
-    );
-    await settle(5);
-    if (how === "later") await here.back.later();
-    else await here.back.goesOn("new", true);
-    await here.back.pairedAgain("old");
-    await here.back.choose("old");
-    await here.turnComes(id, { machine: "workspace" });
-    expect(here.sent).toEqual([]);
-    expect(here.said).toEqual([
-      notDone(WHY[how === "later" ? "later" : "moved"]),
-    ]);
-  });
+for (const [choose, kind, machine] of MODES.filter(
+  ([, kind]) => kind !== "host",
+))
+  for (const how of ["later", "new"] as const)
+    test(`${kind || "a command"}, approved for a computer removed since it was asked about${choose ? ", one computer per person" : ""}, then ${how === "later" ? "「暂不」" : "they go on with another"}, and the first is paired again: not carried out`, async () => {
+      const here = await world(`removed-first-${kind}-${how}`);
+      here.comesOnline();
+      if (choose) await here.back.choose("old");
+      const id = await here.approved(PERSON_INITIATOR, "allow_once", kind, () =>
+        here.back.removed("old"),
+      );
+      await settle(5);
+      if (how === "later") await here.back.later();
+      else await here.back.goesOn("new", choose);
+      await here.back.pairedAgain("old");
+      if (choose) await here.back.choose("old");
+      else await here.back.goesOn("old");
+      await here.turnComes(id, { machine });
+      expect([...here.ran, ...here.sent]).toEqual([]);
+      expect(here.said).toEqual([
+        notDone(WHY[how === "later" ? "later" : "moved"]),
+      ]);
+    });
 
 test("one computer per person, refused or already done when the computer is removed: the turn goes on with what became of the step", async () => {
   const no = await world("removed-refused");

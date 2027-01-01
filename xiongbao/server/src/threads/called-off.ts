@@ -581,9 +581,6 @@ export async function calledOff(
           ? `left:${threadId}/${deviceId}`
           : `left:${threadId}`,
     );
-  // Gone from their list when they went on with another one here, it was not written down as left.
-  if (about === "approved" && deviceId && !work.noComputer)
-    scopes.push(`moved:${threadId}`);
   const keys = scopes.map((scope) => sql`${keyOf(tenantId, scope)}`);
   /** It would begin by itself: not a turn going on, nor a card that speaks. */
   const begins =
