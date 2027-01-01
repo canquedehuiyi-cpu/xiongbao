@@ -860,7 +860,7 @@ describe("carrying the task on once the app is ready", () => {
           "没有连上服务器，什么都没有改。请看一下网络，再试一次。",
         );
         fireEvent.click(view.getByRole("button", { name: "暂不使用 Gmail" }));
-        await view.findByText("先不用 Gmail，没有给出任何权限。");
+        await view.findByText("先不用 Gmail。");
         await network.isBack();
         expect(network.posts).toEqual([]);
       } finally {

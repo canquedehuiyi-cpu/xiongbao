@@ -472,7 +472,7 @@ test("allowed with no network, it says so at once, and is not sent after 暂不 
     fireEvent.click(
       view.getByRole("button", { name: "暂不使用你的 Gmail 账号" }),
     );
-    await view.findByText("先不用你的 Gmail 账号，没有给出任何权限。");
+    await view.findByText("先不用你的 Gmail 账号。");
     await network.isBack();
     expect(network.posts).toEqual([]);
     expect(sent).toEqual([]);

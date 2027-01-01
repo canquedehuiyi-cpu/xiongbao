@@ -195,11 +195,13 @@ function LiveAppAccessCard({
   const edition =
     useQuery(deploymentCapabilitiesQueryOptions()).data?.edition ?? "team";
   const conversation = useConversation();
-  /** 「暂不」：这张卡先收起按钮，随时能再打开。没有给出任何权限，也不用记到服务器上。 */
+  /** 「暂不」：这张卡先收起按钮，随时能再打开。什么都没给，也不用记到服务器上。 */
   const [declined, setDeclined] = useState(false);
+  /** 在这张卡上动过手：应用也许已经开了、给了，只差登录，或者回话丢了。「没有给出任何权限」就不能说了。 */
+  const [acted, setActed] = useState(false);
   /** 「暂不」以后替他说过的那一句：只有确定没发出去才允许重试，避免点「重新选择」再点「暂不」或连点时重复发送。 */
   const toldWithout = useRef(false);
-  /** 「允许」还在路上时不能说「没有给出任何权限」：等它有了结果再选。 */
+  /** 「允许」还在路上时先不让选「暂不」：等它有了结果再选。 */
   const allowing = useIsMutating({ mutationKey: ALLOWING }) > 0;
   const scope = access ? appAccessScope(access, edition) : null;
   const decline = () => {
@@ -276,7 +278,7 @@ function LiveAppAccessCard({
             重新选择
           </Button>
           <p className="text-muted-foreground text-sm" role="status">
-            先不用 {name}，没有给出任何权限。
+            {acted ? `先不用 ${name}。` : `先不用 ${name}，没有给出任何权限。`}
           </p>
         </div>
       ) : access && access.state !== "ready" ? (
@@ -298,7 +300,10 @@ function LiveAppAccessCard({
             access={access}
             account={prompt.account}
             agentId={agentId}
-            onAct={() => place && actedOnCard(place.toolCallId)}
+            onAct={() => {
+              setActed(true);
+              if (place) actedOnCard(place.toolCallId);
+            }}
           />
         </div>
       ) : offer ? (

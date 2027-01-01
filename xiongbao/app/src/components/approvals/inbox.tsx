@@ -21,6 +21,7 @@ import {
   offersStandingRule,
   POLICY_SOURCE_LABELS,
 } from "@/lib/approvals";
+import { atOnce } from "@/lib/at-once";
 import { ApprovalContent } from "./approval-content";
 import { approvalTargetName } from "./inline-approval";
 import { isShareApproval, ShareApprovalCard } from "./share-approval-card";
@@ -47,8 +48,9 @@ export function ApprovalInbox({
   const inbox = useQuery(approvalInboxOptions());
   const refresh = () => cache.invalidateQueries({ queryKey: ["approvals"] });
   const decision = useMutation({
-    mutationFn: ({ id, choice }: { id: string; choice: ApprovalDecision }) =>
+    ...atOnce(({ id, choice }: { id: string; choice: ApprovalDecision }) =>
       decideApproval(id, choice),
+    ),
     onSuccess: refresh,
   });
   const [answers, setAnswers] = useState<Record<string, string>>({});

@@ -201,7 +201,10 @@ export function TeamBotConsentCard({
       ) : declined ? (
         <div className="flex flex-wrap items-center gap-2">
           <p className="text-muted-foreground" role="status">
-            先不用你的 {app} 账号，没有给出任何权限。
+            {/* 在这张卡上按过「允许」却没等到回话，就说不准给没给。 */}
+            {answer.isIdle
+              ? `先不用你的 ${app} 账号，没有给出任何权限。`
+              : `先不用你的 ${app} 账号。`}
           </p>
           <Button onClick={() => setDeclined(false)} size="sm" variant="ghost">
             重新选择
