@@ -2834,8 +2834,10 @@ export function createGroupConversations(deps: {
         ...withPlan(shownPlan),
         ...withReasoning(shownReasoning),
       };
-      const closeRunStopped = () =>
-        closeStoppedRow(
+      const closeRunStopped = async () => {
+        // Disabled since it was asked above, which takes them out of a shared group: void, not stopped.
+        if (await workVoided(turn.ownerUserId)) throw new GroupTurnVoidError();
+        await closeStoppedRow(
           {
             id,
             ownerUserId: turn.ownerUserId,
@@ -2847,6 +2849,7 @@ export function createGroupConversations(deps: {
           compaction,
           GROUP_WAITING_ENDED,
         );
+      };
       if (!detached && !(await stillInGroup(turn.channelId, agentId))) {
         await closeRunStopped();
         return;
@@ -3064,8 +3067,14 @@ export function createGroupConversations(deps: {
           agentId,
           ownerUserId: turn.ownerUserId,
         };
-        const closeFailureStopped = () =>
-          closeStoppedRow(
+        const closeFailureStopped = async () => {
+          // As above: disabled since it was asked.
+          if (await workVoided(turn.ownerUserId)) {
+            if (cardTurn !== turn)
+              await closeCard(cardTurn, agentId, runId, true, round());
+            throw new GroupTurnVoidError();
+          }
+          await closeStoppedRow(
             {
               id,
               ownerUserId: turn.ownerUserId,
@@ -3077,6 +3086,7 @@ export function createGroupConversations(deps: {
             failedDetails,
             GROUP_WAITING_ENDED,
           );
+        };
         if (
           leftFiles.length > 0 &&
           !(await stillInGroup(turn.channelId, agentId))
@@ -3527,6 +3537,9 @@ export function createGroupConversations(deps: {
           // Never detach into `run()` when the group row is closed, removed, or hidden by RLS.
           // Approval refusals in `resume-sweep.ts` close unseen waiting rows via `endGroupWaiting`;
           // direct callers leave `group_message_private` intact so cleanup can still match the row.
+          // Closed because its person's whole account was disabled: void, and its card says that.
+          if (await workVoided(ownerUserId))
+            throw new BotPausedError(VOIDED_REASON);
           return { replyText: "", stopped: true };
         }
         if (
