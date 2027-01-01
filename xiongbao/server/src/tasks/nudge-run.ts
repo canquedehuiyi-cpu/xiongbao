@@ -2,7 +2,7 @@ import { and, eq, inArray, isNotNull } from "drizzle-orm";
 import type { Database } from "../db/client";
 import { tasks } from "../db/schema";
 import { runAsTenant } from "../tenant/context";
-import { currentSignIn } from "../tenant/sign-in-frame";
+import { currentSignIn, pressedBy } from "../tenant/sign-in-frame";
 import {
   type CardTurns,
   type CardTurnsDeps,
@@ -267,7 +267,9 @@ export function createNudgeRuns(deps: NudgeRunsDeps): NudgeRuns {
       );
       let outcome: "started" | "skipped_running";
       try {
-        outcome = await startNudgeRun(tenantId, taskId, text);
+        outcome = await pressedBy(tenantId, () =>
+          startNudgeRun(tenantId, taskId, text),
+        );
       } catch (error) {
         await giveBack();
         if (error instanceof NotNudgeable)

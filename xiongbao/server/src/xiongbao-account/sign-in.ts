@@ -32,6 +32,7 @@ import {
   xiongbaoAccountLinks,
 } from "../db/schema";
 import { TEAM_TENANT } from "../db/schema/tenant";
+import { actAs } from "../tenant/act-as";
 import { asPlatform, runAsTenant } from "../tenant/context";
 import {
   configureQueuedSignIn,
@@ -406,13 +407,48 @@ export async function cutSinceAsked(
   const since = workSince();
   if (!database) return false;
   if (await state.accessRevokedOf?.(userId)) return true;
-  const everyWay = await ownAlsoEnds(userId);
+  return cutForWork(database, userId, via, since, async () =>
+    accountCut(database, userId),
+  );
+}
+
+async function cutForWork(
+  database: Pick<Database, "select">,
+  userId: string,
+  via: SignedInWith,
+  since: number,
+  cutNow: () => Promise<boolean | undefined>,
+): Promise<boolean> {
+  const everyWay = await ownAlsoEnds(userId, database);
   if (via === "own" && !everyWay) return false;
   return (
-    ((via !== "unknown" || everyWay) &&
-      (await accountCut(database, userId)) === true) ||
+    ((via !== "unknown" || everyWay) && (await cutNow()) === true) ||
     (await cutSince(database, userId, since))
   );
+}
+
+/**
+ * 同 {@link cutSinceAsked}，在往同事那边排进去的那笔事务里、第一句问：刚问过没有断开，还没排进去就断开了，断开看不见它。
+ * 先锁对应，等得到正在提交的断开，所以要么赶在断开之前排进去、被它收走，要么在这里拦下。`tenantId`：这笔事务是谁的，问完
+ * 换回去。整个人停着没有，要另占一条连接，排以前问过了。
+ */
+export async function refusedSinceAsked(
+  transaction: Pick<Database, "select" | "execute">,
+  tenantId: string,
+  asker: { userId: string; via: SignedInWith },
+): Promise<boolean> {
+  const since = workSince();
+  await actAs(transaction, asker.userId);
+  const cutNow = await refusedAtCut(transaction, asker.userId, "unknown");
+  const refused = await cutForWork(
+    transaction,
+    asker.userId,
+    asker.via,
+    since,
+    async () => cutNow,
+  );
+  await actAs(transaction, tenantId);
+  return refused;
 }
 
 /**

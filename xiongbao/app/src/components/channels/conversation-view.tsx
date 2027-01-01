@@ -9,6 +9,7 @@ import {
   useMemo,
   useRef,
   useState,
+  useSyncExternalStore,
 } from "react";
 import { useBotLook } from "@/components/agents/bot-look";
 import {
@@ -41,20 +42,25 @@ import {
   attachmentRow,
   forgetUnsent,
   heldHere,
+  inFrontOf,
+  inOtherHands,
   isHereOnly,
   keepAsking,
   keepUnsent,
   leaveUnsent,
   newUnsent,
+  nothingTakenOver,
   readyToResend,
   type Sending,
   type Settled,
   sendUnsent,
   takeUpUnsent,
+  turnsTakenOver,
+  turnsThrough,
   type UnsentMessage,
   type UnsentPlace,
   unsentAt,
-  waitsBehind,
+  untilOver,
   watchUnsent,
 } from "@/lib/channels/unsent";
 import { newId } from "../../lib/new-id";
@@ -279,12 +285,33 @@ export function ConversationView({
     useState<DroppedAttachments>();
 
   const [running, setRunning] = useState(false);
+  const runningRef = useRef(running);
+  runningRef.current = running;
   const [retryingId, setRetryingId] = useState<string | null>(null);
   const retryingRef = useRef(false);
   const inFlight = pending || running;
   const inFlightRef = useRef(inFlight);
   inFlightRef.current = inFlight;
   const mounted = useRef(true);
+  /**
+   * What the queue has waited for, by every id it went under, and when. Gone from the list does not mean
+   * over: whoever took it off, this page or another window, may have done so because it had arrived, and a
+   * coworker may still be at it. Only one whose own turn went through here, under whichever of its ids
+   * (`sentAs`), holds nothing back any more.
+   */
+  const waitedFor = useRef(
+    new Map<string, { at: number; sentAs: readonly string[] }>(),
+  );
+  const waited = useCallback(() => {
+    const over = turnsThrough(placeRef.current.channelId);
+    for (const [id, { sentAs }] of waitedFor.current)
+      if (sentAs.some((as) => over.has(as))) waitedFor.current.delete(id);
+    return waitedFor.current;
+  }, []);
+  /** The server is being asked whether what the queue waits for is over. */
+  const askingForQueue = useRef(false);
+  /** It said no: the conversation counts as busy for the queue's sake, with no turn of this screen's going. */
+  const waitsElsewhere = useRef(false);
   /** Rows staged by the composer on this screen: what its per-message cap counts on the server. */
   const stagedHere = useRef(new Set<string>());
 
@@ -397,18 +424,50 @@ export function ConversationView({
     [tell],
   );
 
+  /** The coworker this conversation is with: naming anybody else hands them the message. */
+  const workerRef = useRef(typist?.agentId);
+  workerRef.current = typist?.agentId;
+
   const submit = useCallback(
-    (draft: ComposerDraft, whileBusy: boolean) => {
+    (draft: ComposerDraft, busy: boolean) => {
       const id = newId();
       // Another window may have sent or removed one of these since.
       mirror();
+      /*
+       * The queue waits for something this screen does not see going: sent with it now, this one would cut
+       * that off. Not where what it waits for is drawn here as not sent: sending is the person's answer to it.
+       * Nor one for another coworker, which the queue would not remember.
+       */
+      const handsOff =
+        draft.agentId !== null && draft.agentId !== workerRef.current;
+      // Handed over as it always was where this screen has no turn going, though the composer lets go of it.
+      const handedOver =
+        busy && handsOff && waitsElsewhere.current && !runningRef.current;
+      const whileBusy =
+        (busy && !handedOver) ||
+        (draft.crewTemplateId === null &&
+          !handsOff &&
+          (askingForQueue.current ||
+            queuedRef.current.some(
+              (message) =>
+                !isHeldMessage(message) &&
+                inFrontOf(placeRef.current, message.id).some((one) =>
+                  inOtherHands(placeRef.current, one.id),
+                ),
+            )));
       if (whileBusy)
         keepUnsent(placeRef.current, leavingBox(draft, id, "queued"));
       for (const attachment of draft.attachments) {
         const row = attachmentRow(attachment);
         if (row) stagedHere.current.add(row);
       }
-      const next = apply({ busy: whileBusy, draft, id, type: "submit" });
+      const next = apply({
+        busy: whileBusy,
+        draft,
+        id,
+        type: "submit",
+        handsOff,
+      });
       if (!next.run) {
         return undefined;
       }
@@ -428,7 +487,8 @@ export function ConversationView({
             "sending",
           ),
         ],
-        id,
+        // The composer has emptied already, and puts nothing back: refused, it stays here as not sent.
+        handedOver ? undefined : id,
       );
     },
     [apply, mirror, send],
@@ -469,25 +529,88 @@ export function ConversationView({
     [disabled, send, tell],
   );
 
-  useEffect(() => {
-    if (inFlight || disabled) return;
-    if (!queued.some((message) => !isHeldMessage(message))) return;
-    mirror();
-    // What was sent from here and did not arrive, wherever from: what was typed behind it waits until it
-    // is gone from the queue, or until another turn has begun.
-    if (
-      queuedRef.current.some(
-        (message) =>
-          !isHeldMessage(message) && waitsBehind(placeRef.current, message.id),
-      )
-    )
-      return;
+  const waitsForOne = useCallback(() => {
+    const ahead = queuedRef.current.flatMap((message) =>
+      isHeldMessage(message) ? [] : inFrontOf(placeRef.current, message.id),
+    );
+    const ids = waited();
+    // One whose turn went through here is only still to be taken off the list: it is not waited for again.
+    const over = turnsThrough(placeRef.current.channelId);
+    for (const { sentAs, at } of ahead)
+      if (!sentAs.some((id) => over.has(id)))
+        for (const id of sentAs) ids.set(id, { at, sentAs });
+    return ahead.length > 0;
+  }, [waited]);
+  /** Read as it changes: the one it waits for may be in another window's hands, and is not in the queue here. */
+  const held = useSyncExternalStore(watchUnsent, waitsForOne, () => false);
+  /** Send what is in line, if nothing is in its way now. */
+  const drain = useCallback(() => {
+    if (inFlightRef.current || waitsForOne()) return;
     const next = apply({ type: "settle" });
     if (!next.run) {
       return;
     }
     void send(next.run, next.restoreIfRunFails).catch(() => undefined);
-  }, [apply, disabled, inFlight, mirror, queued, send]);
+  }, [apply, send, waitsForOne]);
+
+  useEffect(() => {
+    if (inFlight || disabled) return;
+    waitsElsewhere.current = false;
+    if (!queued.some((message) => !isHeldMessage(message))) {
+      waited().clear();
+      return;
+    }
+    mirror();
+    // What was sent from here and did not arrive, wherever from: what was typed behind it waits until it
+    // is gone from the queue and no turn is going on it, or until another turn has begun.
+    if (held || waitsForOne()) return;
+    const over = turnsTakenOver(place.channelId);
+    const ids = new Map([
+      ...[...waited()].map(([id, { at }]) => [id, at] as const),
+      ...over,
+    ]);
+    if (ids.size === 0 || place.pageOnly) {
+      drain();
+      return;
+    }
+    askingForQueue.current = true;
+    const stop = untilOver(place.channelId, ids, (answer) => {
+      const missing = answer.missing.filter((id) => !over.has(id));
+      if (!answer.idle) {
+        waitsElsewhere.current = true;
+        // The conversation counts as busy from here on, and asks on by itself until that turn is over.
+        tell({
+          taken: [],
+          missing,
+          waiting: [],
+          running: false,
+          idle: false,
+          elsewhere: true,
+        });
+        return;
+      }
+      tell({ ...answer, missing });
+      askingForQueue.current = false;
+      waited().clear();
+      nothingTakenOver(place.channelId);
+      drain();
+    });
+    return () => {
+      askingForQueue.current = false;
+      stop();
+    };
+  }, [
+    disabled,
+    drain,
+    held,
+    inFlight,
+    mirror,
+    place,
+    queued,
+    tell,
+    waited,
+    waitsForOne,
+  ]);
 
   const drawn = useMemo(
     () => new Set(messages.map((message) => message.id)),

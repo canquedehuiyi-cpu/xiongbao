@@ -117,8 +117,9 @@ export type TurnScope = <T>(
     continuation?: {
       snapshot: {
         runId: string;
-        /** The tool the turn stopped at. */
+        /** The tool the turn stopped at, and that call of it. */
         toolName: string;
+        toolCallId: string;
         cardRef?: string;
         initiator?: AuditInitiator;
       };
