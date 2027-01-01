@@ -76,13 +76,15 @@ export function isAccountCutMessage(message: string): boolean {
 export function isUnheard(error: unknown): boolean {
   const status = httpStatusOfError(error);
   if (status !== undefined) return status >= 500 || status === 408;
-  const name = (error as { name?: unknown } | null | undefined)?.name;
+  const { name, cause } = (error ?? {}) as { name?: unknown; cause?: unknown };
   return (
     error instanceof TypeError ||
     name === "TypeError" ||
     name === "NetworkError" ||
     name === "TimeoutError" ||
-    name === "AbortError"
+    name === "AbortError" ||
+    // 换成人看得懂的话以后（`lib/at-once.ts`）。
+    (cause !== undefined && isUnheard(cause))
   );
 }
 
