@@ -1,7 +1,7 @@
 import type { AbstractAgent } from "@ag-ui/client";
 import { toolSegmentsFor, turnTimeoutFor } from "@xiongbao/toolkit/limits";
 import { verifyPassword } from "better-auth/crypto";
-import { and, eq, inArray, isNull, sql } from "drizzle-orm";
+import { and, eq, inArray, sql } from "drizzle-orm";
 import { computerGuidance } from "../../shared/bot-prompt";
 import { commandTimeoutMs } from "../../shared/computer-tool-words";
 import { computerCalled } from "../../shared/device-name";
@@ -64,14 +64,12 @@ import {
   createActorAgentResolver,
 } from "./agents/agent-resolver";
 import { ownerTenantOfBot, ownerTenantsOfBots } from "./agents/bot-owner";
-import {
-  type RunAssertion,
-  readApprovedRunAssertion,
-} from "./agents/callback-token";
+import { readApprovedRunAssertion } from "./agents/callback-token";
 import { canUseComputer, computerAccessCheck } from "./agents/computer-access";
 import { wireCoordination } from "./agents/coordination-wiring";
 import { createAgentFetch } from "./agents/endpoint";
 import { createHandoffDesk } from "./agents/handoff";
+import { createLaterAnswers } from "./agents/handoff-home";
 import { createHandoffRunner } from "./agents/handoff-runner";
 import { startHandoffDelivery } from "./agents/handoff-wiring";
 import {
@@ -105,6 +103,7 @@ import { promptSlimOn } from "./agents/prompt-slim";
 import { createPurposeModel } from "./agents/purpose-model";
 import { isUnattended, runModeOf } from "./agents/run-mode";
 import { createRunSigner } from "./agents/run-signing";
+import { runSources } from "./agents/run-source";
 import {
   createRuntimeAgentLoader,
   loadDeviceAcpEmployee,
@@ -246,11 +245,7 @@ import {
   notifyChannelActivity,
   startChannelActivityListener,
 } from "./channels/events";
-import {
-  createGroupConversations,
-  createGroupStore,
-  groupSourceForRun,
-} from "./channels/group";
+import { createGroupConversations, createGroupStore } from "./channels/group";
 import { createGroupRoster } from "./channels/group-roster";
 import { createModelChoices } from "./channels/model-choice";
 import {
@@ -340,9 +335,6 @@ import { reasonWithoutStatement } from "./db/query-failure";
 import { ROLE_FACTS_SQL } from "./db/rls-role";
 import {
   agents,
-  channelAgents,
-  channelMemberships,
-  channels,
   intelligenceChannelMappings,
   modelTokenCalls,
   users,
@@ -3929,41 +3921,8 @@ await startupLifecycle.run(async (startup) => {
     return { id: ownerUserId, role };
   };
 
-  /*
-   * A run's source conversation: a channel's own thread, or a Bot's thread in a group conversation.
-   * The group lookup applies the same live-membership and own-Bot checks. See channels/group.ts.
-   */
-  const sourceForCoordinationRun = async (run: RunAssertion) =>
-    (await channelSourceForRun(run)) ?? groupSourceForRun(database, run);
-  const channelSourceForRun = async (run: RunAssertion) => {
-    if (!run.threadId) return null;
-    const sources = await database
-      .select({ channelId: channels.id, botId: channelAgents.agentId })
-      .from(intelligenceChannelMappings)
-      .innerJoin(
-        channels,
-        eq(channels.id, intelligenceChannelMappings.channelId),
-      )
-      .innerJoin(
-        channelMemberships,
-        and(
-          eq(channelMemberships.channelId, channels.id),
-          eq(channelMemberships.userId, run.actorId),
-        ),
-      )
-      .innerJoin(channelAgents, eq(channelAgents.channelId, channels.id))
-      .where(
-        and(
-          eq(intelligenceChannelMappings.threadId, run.threadId),
-          eq(intelligenceChannelMappings.userId, run.actorId),
-          isNull(channels.deletedAt),
-        ),
-      );
-    return (
-      sources.find((source) => source.botId === run.botId) ??
-      (run.handoff ? (sources[0] ?? null) : null)
-    );
-  };
+  const { channelSourceForRun, sourceForCoordinationRun } =
+    runSources(database);
   /*
    * Bots coordinating with each other and with people: handing work on, asking a person a question,
    * and the per-run tools a Bot is given for both (agents/coordination-wiring.ts).
@@ -5248,6 +5207,8 @@ await startupLifecycle.run(async (startup) => {
         })
       : [];
   };
+  const readApprovedRun = (carried: unknown) =>
+    readApprovedRunAssertion(carried, config.keyEncryptionKey);
   const executeApprovedAction = createApprovedActionExecutor({
     sourceFor: sourceForCoordinationRun,
     gate: approvalService.gate,
@@ -5270,8 +5231,7 @@ await startupLifecycle.run(async (startup) => {
     credentialActorFor: (actorId, botId, ref) =>
       teamBots.credentialActorFor(actorId, botId)(ref),
     coordinationCall: (input) => coordination.call(input),
-    readRun: (value) =>
-      readApprovedRunAssertion(value, config.keyEncryptionKey),
+    readRun: readApprovedRun,
     answer: vendorAnswer,
     privateShareToolRef: PRIVATE_SHARE_TOOL_REF,
     legacyPrivateShareToolRef: LEGACY_PRIVATE_SHARE_TOOL_REF,
@@ -5353,6 +5313,12 @@ await startupLifecycle.run(async (startup) => {
               groupConversations.announceTranscript(channelId),
           },
           say: sayAsBot,
+          tellAsker: createLaterAnswers({
+            database,
+            queue: approvalQueue,
+            readRun: readApprovedRun,
+            sourceFor: sourceForCoordinationRun,
+          }),
           reopen: (approval) =>
             reopenStoppedApproval(database, approval, taskProjector),
           approvalContinuationRunner: waitingContinuationRunner,

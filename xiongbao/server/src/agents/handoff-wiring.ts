@@ -28,7 +28,7 @@ import {
   startWorkOfferedListener,
   type WorkOfferedListener,
 } from "../work/queue";
-import { QUEUED_CUT_REASON } from "../xiongbao-account/sign-in";
+import { forEveryone, QUEUED_CUT_REASON } from "../xiongbao-account/sign-in";
 import { HANDOFF_KIND } from "./handoff";
 import { createHandoffDelivery } from "./handoff-delivery";
 import { createHandoffRunner, type HandoffWork } from "./handoff-runner";
@@ -78,7 +78,7 @@ export function answerGoneFrom(database: Database) {
 }
 
 /** Whether the conversation an answer goes home to is in a group others are in. */
-const answerIsSharedIn = (database: Database) => (work: HandoffWork) =>
+export const answerIsSharedIn = (database: Database) => (work: HandoffWork) =>
   runAsTenant("platform", async () => {
     if (!work.answerIn) return false;
     const [row] = (await database.execute(
@@ -257,7 +257,9 @@ export async function startHandoffDelivery(deps: {
             threadId: input.threadId,
             actorId: input.actorId,
             agentId: input.answeredBy ?? input.agentId,
-            text: input.text,
+            // Every member reads it there: whose account it stopped with is not theirs to learn.
+            text: forEveryone(input.text),
+            answerId: input.answerId,
           });
           return;
         }

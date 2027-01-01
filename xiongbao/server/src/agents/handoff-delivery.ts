@@ -133,6 +133,8 @@ export function createHandoffDelivery(options: {
     text: string;
     /** The Bot whose words these are, when they are not the thread's own Bot's. */
     answeredBy?: string;
+    /** `HandoffWork.answerId`. */
+    answerId?: string;
   }) => Promise<void>;
   /**
    * Show the asking conversation as working while a FORWARD hop runs, and stop when it is over.
@@ -664,6 +666,7 @@ export function createHandoffDelivery(options: {
               agentId: work.toBotId,
               text: said.join("\n\n"),
               ...(spoken ? { answeredBy: work.fromBotId } : {}),
+              ...(work.answerId ? { answerId: work.answerId } : {}),
             }).catch(() => {
               // The turn happened. A roster that has not caught up is worth less than a hop reported
               // as failed and run a second time.
