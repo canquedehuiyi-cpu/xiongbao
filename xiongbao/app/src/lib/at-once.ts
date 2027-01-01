@@ -16,13 +16,14 @@ export async function reached<T>(send: () => Promise<T>): Promise<T> {
       !(late || name === "TypeError" || name === "AbortError")
     )
       throw failed;
-    // 原来的错误跟着：没发出去的话要不要替本人留着，看的是它（`isUnheard`）。
+    // 发出去以前就没有网：肯定没送到，话留在原处，照实说什么都没有改。
+    if (offline)
+      throw new Error("没有连上服务器，什么都没有改。请看一下网络，再试一次。");
+    // 断在路上的带着原来的错误：要不要替本人留着、等核对，看的是它（`isUnheard`）。
     throw new Error(
-      offline
-        ? "没有连上服务器，什么都没有改。请看一下网络，再试一次。"
-        : late
-          ? "服务器一直没有回应，不知道改过来没有。请再试一次。"
-          : "和服务器的连接断了，不知道改过来没有。请再试一次。",
+      late
+        ? "服务器一直没有回应，不知道改过来没有。请再试一次。"
+        : "和服务器的连接断了，不知道改过来没有。请再试一次。",
       { cause: failed },
     );
   }
