@@ -25,6 +25,7 @@ import {
   type FilePreviewTarget,
   usePreviewTarget,
 } from "@/lib/computers/preview";
+import { isFileVersion } from "../../../../shared/file-version";
 import { previewKindOf } from "../../../../shared/preview-kind";
 
 /*
@@ -270,7 +271,7 @@ export function PreviewButton({ target }: { target: FilePreviewTarget }) {
  *
  * 这一轮留下的那一版有摘要时，「下载」指明这一版（审计 F05）：之后同名文件被换掉、哪怕一样大，
  * 点开也会如实说「后来改过」并给出「下载当前版本」，不会把新的一版当成这一轮的产物存下来。
- * 预览看的是工作区里现在的文件（面板上标着「当前版本」）。
+ * 预览也一样；没有摘要的看的是工作区里现在的文件（面板上标着「当前版本」）。
  */
 function EventArtifactRow({
   botId,
@@ -294,7 +295,14 @@ function EventArtifactRow({
         <span className="min-w-0 truncate">{file.path}</span>
         <span className="shrink-0 opacity-70">{formatBytes(file.bytes)}</span>
         {href === undefined ? null : (
-          <PreviewButton target={{ botId, path: file.path, scope }} />
+          <PreviewButton
+            target={{
+              botId,
+              path: file.path,
+              scope,
+              ...(isFileVersion(file.sha256) ? { version: file.sha256 } : {}),
+            }}
+          />
         )}
         {versioned === undefined ? null : (
           <a

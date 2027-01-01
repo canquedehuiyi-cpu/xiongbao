@@ -1931,6 +1931,13 @@ export function mergeDeliverables(
   // 「已核算」 or 「核算不一致」 was about contents that may have changed since. Other files keep
   // their lines, once per file and kind.
   const redelivered = new Set(added.workspaceFiles ?? []);
+  // The same for the copy kept of it: a file handed in again that could not be read this time has none,
+  // rather than the earlier hand-in's.
+  const keptFiles = [
+    ...(held?.keptFiles ?? []).filter((file) => !redelivered.has(file.path)),
+    ...(added.keptFiles ?? []),
+  ];
+  if (keptFiles.length) merged.keptFiles = keptFiles;
   const fileChecks = [
     ...new Map(
       [

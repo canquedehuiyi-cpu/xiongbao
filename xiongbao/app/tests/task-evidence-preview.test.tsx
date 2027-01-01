@@ -88,6 +88,30 @@ test("a workspace file on the task page has 预览, and it opens the pane scoped
   expect(ui().getByRole("button", { name: "预览 测试-test.txt" })).toBeTruthy();
 });
 
+test("the pane asks for the delivered version, and says which one it shows", async () => {
+  const asked = serve();
+  const sha256 = "a".repeat(64);
+  render(
+    <DeliveryEvidence
+      agentId="bot-1"
+      deliverable={{
+        kind: "deliverable",
+        workspaceFiles: ["报价.txt"],
+        keptFiles: [{ path: "报价.txt", sha256 }],
+      }}
+      taskId="t1"
+    />,
+  );
+  await act(async () => {
+    ui().getByRole("button", { name: "预览 报价.txt" }).click();
+  });
+  await waitFor(() => expect(ui().getByText("核对完了")).toBeTruthy());
+  expect(ui().getByText("交付时的版本")).toBeTruthy();
+  expect(asked).toContain(
+    `/api/computers/bot-1/files/text?path=${encodeURIComponent("报价.txt")}&task=t1&sha256=${sha256}`,
+  );
+});
+
 test("without the card's employee there is no 预览, as there is no download", () => {
   serve();
   render(

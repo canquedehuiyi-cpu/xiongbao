@@ -1,13 +1,16 @@
 import { afterAll, afterEach, beforeAll, expect, test } from "bun:test";
 import { GlobalRegistrator } from "@happy-dom/global-registrator";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { cleanup, render } from "@testing-library/react";
+import { cleanup, fireEvent, render, waitFor } from "@testing-library/react";
 import type { ReactNode } from "react";
 import {
   type ChatDeliveryEvent,
   readDeliveryEvent,
 } from "@/lib/tasks/delivery-chat";
-import { EvidenceLine } from "@/routes/_authed/_app/tasks.$taskId";
+import {
+  DeliveryEvidence,
+  EvidenceLine,
+} from "@/routes/_authed/_app/tasks.$taskId";
 import { setSkin } from "@/skins/store";
 import { DeliveryChatCard } from "@/skins/xiongbao/delivery-chat";
 import { settleReactWork } from "./settle-react-work";
@@ -195,4 +198,82 @@ test("a recomputed summary says 已核算 or 核算不一致 on both cards", () 
   expect(line("passed").getByText("工作区文件 · 已核算")).toBeDefined();
   cleanup();
   expect(line("mismatch").getByText("工作区文件 · 核算不一致")).toBeDefined();
+});
+
+/*
+ * 旧交付卡打开的是别的客户的内容（商用审计第 8 条）：卡上的下载指明交付时的那一版，服务器给那一份；
+ * 没记下是哪一版的旧卡写明链接给的是现在的文件。对话里的卡和任务页是同一条规则。
+ */
+const V1 = "a".repeat(64);
+const NOT_KEPT_LINE = "交付时没有留底，这是现在的版本";
+const keptRef = {
+  kind: "deliverable",
+  workspaceFiles: ["报价单.md", "旧.md"],
+  keptFiles: [{ path: "报价单.md", sha256: V1 }],
+};
+const keptHref = `/api/computers/bot-1/files/download?path=${encodeURIComponent("报价单.md")}&task=t1&sha256=${V1}`;
+const oldHref = `/api/computers/bot-1/files/download?path=${encodeURIComponent("旧.md")}&task=t1`;
+const surfaces = {
+  "the card in the chat": () =>
+    draw({
+      kind: "delivered",
+      taskId: TASK,
+      agentId: "bot-1",
+      deliverable: keptRef,
+    }),
+  "the task page": () =>
+    render(
+      <DeliveryEvidence agentId="bot-1" deliverable={keptRef} taskId={TASK} />,
+    ),
+};
+
+for (const [name, show] of Object.entries(surfaces)) {
+  test(`${name}: 下载 names the delivered version; a file with none says so`, () => {
+    const view = show();
+    expect(
+      view
+        .getAllByRole("link", { name: "下载" })
+        .map((link) => link.getAttribute("href")),
+    ).toEqual([keptHref, oldHref]);
+    // 只有没留底的那一个写这一句。
+    expect(view.getAllByText(NOT_KEPT_LINE)).toHaveLength(1);
+  });
+
+  test(`${name}: when that version cannot be given, it says why and offers the current one by name`, async () => {
+    const view = show();
+    for (const [status, version, says] of [
+      [409, "changed", "这个文件后来改过，现在的内容和当时保存的不一样。"],
+      [410, "missing", "这个文件已经不在了，可能被删除或改了名。"],
+    ] as const) {
+      const asked: string[] = [];
+      globalThis.fetch = (async (input: RequestInfo | URL) => {
+        if (!String(input).includes("/files/")) return Response.json({});
+        asked.push(String(input));
+        return Response.json({ version }, { status });
+      }) as unknown as typeof fetch;
+      fireEvent.click(
+        view.getAllByRole("link", { name: "下载" })[0] as Element,
+      );
+      await waitFor(() => expect(view.getByText(says)).toBeTruthy());
+      expect(asked).toEqual([keptHref]);
+    }
+    expect(view.queryByRole("link", { name: "下载当前版本" })).toBeNull();
+  });
+}
+
+test("a digest that is not one is not put in a link", () => {
+  const view = draw({
+    kind: "delivered",
+    taskId: TASK,
+    agentId: "bot-1",
+    deliverable: {
+      kind: "deliverable",
+      workspaceFiles: ["旧.md"],
+      keptFiles: [{ path: "旧.md", sha256: "nope" }, null, "x"],
+    },
+  });
+  expect(view.getByRole("link", { name: "下载" }).getAttribute("href")).toBe(
+    oldHref,
+  );
+  expect(view.getByText(NOT_KEPT_LINE)).toBeTruthy();
 });

@@ -6,6 +6,7 @@ import {
   ARTIFACT_DOWNLOAD_LINK,
   PreviewButton,
 } from "@/components/channels/turn-artifacts";
+import { useVersionedDownload } from "@/components/channels/versioned-download";
 import { currentUserQueryOptions } from "@/lib/auth/queries";
 import { ConversationWorkingContext } from "@/lib/channels/conversation-working";
 import { artifactHref } from "@/lib/computers/artifact";
@@ -26,6 +27,7 @@ import {
   type FollowedCard,
   followedCardQueryOptions,
   grantExtension,
+  NOT_KEPT,
   pendingExtension,
   type TaskEvent,
   taskEventsQueryOptions,
@@ -464,13 +466,19 @@ function EvidenceItem({
   row: Exclude<EvidenceRow, { kind: "check" }>;
   /** 附件只有派活的人打得开（在它和员工的线程里）。 */
   linked: boolean;
-  /** 工作区文件的下载地址；交付事件没带员工 id（旧事件）时为 undefined，这行只念文件名。 */
+  /**
+   * 工作区文件的下载地址，指明交付时的那一版；交付事件没带员工 id（旧事件）时为 undefined，这行只念文件名。
+   */
   download?: string;
   /** 同一个文件的预览目标（范围是这张卡的任务）；和下载一样，没有员工 id 就没有。 */
   previewTarget?: FilePreviewTarget;
   /** 程序行的打开目标；没有员工 id 就没有。 */
   appTarget?: AppPreviewTarget;
 }) {
+  const save = useVersionedDownload(
+    download,
+    row.label.split("/").pop() || row.label,
+  );
   const link = "text-inherit underline-offset-2 hover:underline";
   const label =
     row.kind === "attachment" && linked ? (
@@ -506,7 +514,7 @@ function EvidenceItem({
     ) : (
       row.label
     );
-  return (
+  const line = (
     <span className="flex items-start gap-2">
       <span className="pt-[3px]">
         <FileIcon kind={row.kind} />
@@ -519,11 +527,26 @@ function EvidenceItem({
         <AppOpenButton label={row.label} target={appTarget} />
       ) : null}
       {row.kind === "workspace_file" && download ? (
-        <a className={ARTIFACT_DOWNLOAD_LINK} href={download}>
+        <a
+          className={ARTIFACT_DOWNLOAD_LINK}
+          href={download}
+          onClick={save.onClick}
+        >
           下载
         </a>
       ) : null}
     </span>
+  );
+  if (row.kind !== "workspace_file" || !download) return line;
+  return (
+    <>
+      {line}
+      {row.version ? (
+        save.notice
+      ) : (
+        <span className="pl-6 text-(--wb-muted) text-[12px]">{NOT_KEPT}</span>
+      )}
+    </>
   );
 }
 
@@ -579,6 +602,7 @@ function DeliveredCard({
                   botId: event.agentId,
                   path: row.path,
                   scope: { task: event.taskId },
+                  ...(row.version ? { version: row.version } : {}),
                 })
               : undefined
           }
@@ -599,6 +623,7 @@ function DeliveredCard({
                   botId: event.agentId,
                   path: row.path,
                   scope: { task: event.taskId },
+                  ...(row.version ? { version: row.version } : {}),
                 }
               : undefined
           }

@@ -53,6 +53,7 @@ afterAll(async () => {
   GlobalRegistrator.unregister();
 });
 
+const V1 = "a".repeat(64);
 const target = (path: string): FilePreviewTarget => ({
   botId: "b1",
   path,
@@ -98,6 +99,13 @@ describe("preview param", () => {
     expect(
       decodePreview(raw({ botId: "b", path: "p", scope: { task: "t" } })),
     ).toEqual({ botId: "b", path: "p", scope: { task: "t" } });
+    // 指明的那一版要读得回来；不是摘要的是坏参数，不能悄悄当成「现在的文件」。
+    expect(decodePreview(encodePreview({ ...t, version: V1 }))).toEqual({
+      ...t,
+      version: V1,
+    });
+    for (const version of ["nope", "", 1, null])
+      expect(decodePreview(raw({ ...t, version }))).toBeUndefined();
   });
 
   test("special-character path encodes the same as the download link", () => {
@@ -305,6 +313,134 @@ describe("ArtifactPreview", () => {
     ).toBe(artifactHref(target("d/a.pdf")) as string);
     (ui().getByRole("button", { name: /关闭/ }) as HTMLButtonElement).click();
     expect(closed).toBe(1);
+  });
+});
+
+/*
+ * 交付卡、本轮产物上的「预览」指明了是哪一版：面板给那一版，给不出来就说清楚，
+ * 绝不拿工作区里现在的内容（可能是别的客户的）冒充。
+ */
+describe("a named version", () => {
+  const delivered = (path: string): FilePreviewTarget => ({
+    botId: "b1",
+    path,
+    scope: { task: "t1" },
+    version: V1,
+  });
+  const refuse =
+    (version: "changed" | "missing", kept = false) =>
+    () =>
+      Response.json(
+        { version, ...(kept ? { kept } : {}) },
+        { status: version === "changed" ? 409 : 410 },
+      );
+  const answerText = (text: string) =>
+    Response.json({ kind: "text", text, truncated: false, bytes: 1 });
+
+  test("everything in the pane asks for that version: the picture, the new tab and 下载", async () => {
+    serve(
+      () => new Response("png", { headers: { "content-type": "image/png" } }),
+    );
+    const { container } = render(
+      <ArtifactPreview target={delivered("a.png")} />,
+    );
+    await waitFor(() => expect(container.querySelector("img")).not.toBeNull());
+    const href = `/api/computers/b1/files/preview?path=a.png&task=t1&sha256=${V1}`;
+    expect(container.querySelector("img")?.getAttribute("src")).toBe(href);
+    expect(
+      ui()
+        .getByRole("link", { name: /新标签页/ })
+        .getAttribute("href"),
+    ).toBe(href);
+    expect(
+      ui().getByRole("link", { name: "下载 a.png" }).getAttribute("href"),
+    ).toBe(href.replace("/files/preview?", "/files/download?"));
+    expect(ui().getByText("交付时的版本")).toBeTruthy();
+    expect(ui().queryByText("当前版本")).toBeNull();
+  });
+
+  test("changed or gone: no frame, no picture, no text, only what happened", async () => {
+    for (const path of ["a.pdf", "a.png", "a.mp4", "a.html", "a.docx", "a.txt"])
+      for (const [version, says] of [
+        [
+          "changed",
+          "这个文件后来改过，现在的内容和交付时的不一样。交付时的那一份没有留底。",
+        ],
+        [
+          "missing",
+          "这个文件已经不在了，可能被删除或改了名。交付时的那一份没有留底。",
+        ],
+      ] as const) {
+        serve(refuse(version));
+        const { container } = render(
+          <ArtifactPreview target={delivered(path)} />,
+        );
+        await waitFor(() => expect(ui().getByText(says)).toBeTruthy());
+        expect(container.querySelector("iframe, img, video, audio")).toBeNull();
+        expect(ui().queryByRole("link", { name: /新标签页/ })).toBeNull();
+        // 文件不在了，也就没有「现在的版本」可看。
+        expect(
+          ui().queryByRole("button", { name: "看现在的版本" }) !== null,
+        ).toBe(version === "changed");
+        cleanup();
+      }
+  });
+
+  test("an Office file that changed but was kept points to 下载", async () => {
+    serve(refuse("changed", true));
+    render(<ArtifactPreview target={delivered("报价.xlsx")} />);
+    await waitFor(() =>
+      expect(
+        ui().getByText(
+          "这个文件后来改过，现在的内容和交付时的不一样。交付时的那一份不能在这里预览，点「下载」可以拿到。",
+        ),
+      ).toBeTruthy(),
+    );
+    const href = artifactHref(delivered("报价.xlsx"));
+    expect(href).toContain(`sha256=${V1}`);
+    for (const link of ui().getAllByRole("link", { name: /^下载/ }))
+      expect(link.getAttribute("href")).toBe(href as string);
+  });
+
+  test("看现在的版本 shows the file as it is now, under that name; another file starts over", async () => {
+    serve((url) =>
+      url.searchParams.has("sha256")
+        ? refuse("changed")()
+        : answerText("现在的内容"),
+    );
+    const { rerender } = render(
+      <ArtifactPreview target={delivered("a.txt")} />,
+    );
+    const button = await ui().findByRole("button", { name: "看现在的版本" });
+    expect(ui().queryByText("现在的内容")).toBeNull();
+    button.click();
+    await waitFor(() => expect(ui().getByText("现在的内容")).toBeTruthy());
+    expect(ui().getByText("当前版本")).toBeTruthy();
+    expect(ui().queryByText("交付时的版本")).toBeNull();
+
+    rerender(<ArtifactPreview target={delivered("b.txt")} />);
+    await ui().findByRole("button", { name: "看现在的版本" });
+    expect(ui().getByText("交付时的版本")).toBeTruthy();
+    expect(ui().queryByText("现在的内容")).toBeNull();
+  });
+
+  test("a turn's own file says 当时, not 交付时", async () => {
+    serve(refuse("changed"));
+    render(<ArtifactPreview target={{ ...target("a.txt"), version: V1 }} />);
+    await waitFor(() =>
+      expect(
+        ui().getByText(
+          "这个文件后来改过，现在的内容和当时的不一样。这里没有留下当时的那一份；交付过的，可以到交付卡上找。",
+        ),
+      ).toBeTruthy(),
+    );
+    expect(ui().getByText("当时的版本")).toBeTruthy();
+  });
+
+  test("another kind of failure is a failure, not 改过", async () => {
+    serve(() => Response.json({ error: "busy" }, { status: 409 }));
+    render(<ArtifactPreview target={delivered("a.pdf")} />);
+    await waitFor(() => expect(ui().getByText("预览加载失败")).toBeTruthy());
   });
 });
 

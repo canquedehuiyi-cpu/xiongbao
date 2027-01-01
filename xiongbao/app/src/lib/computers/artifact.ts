@@ -101,20 +101,25 @@ export function scopedFileHref(
     botId: string;
     path: string;
     scope?: { channel: string; run: string } | { task: string };
+    /** 要的是哪一版（{@link withFileVersion}）；没有就是当前版本。 */
+    version?: string;
   },
 ): string | undefined {
   const base = workspaceFileHref(action, input.botId, input.path);
   if (base === undefined) return undefined;
-  const scope = input.scope;
-  if (scope === undefined) return base;
+  const { scope, version } = input;
+  if (scope === undefined) return withFileVersion(base, version);
   const query = (name: string, value: string) =>
     `&${name}=${encodeURIComponent(value)}`;
   if ("task" in scope)
     return scope.task.trim() === ""
       ? undefined
-      : base + query("task", scope.task);
+      : withFileVersion(base + query("task", scope.task), version);
   if (scope.channel.trim() === "" || scope.run.trim() === "") return undefined;
-  return base + query("channel", scope.channel) + query("run", scope.run);
+  return withFileVersion(
+    base + query("channel", scope.channel) + query("run", scope.run),
+    version,
+  );
 }
 
 /** The download address for a file the server announced (see {@link scopedFileHref}). */
@@ -122,6 +127,7 @@ export function artifactHref(input: {
   botId: string;
   path: string;
   scope?: { channel: string; run: string } | { task: string };
+  version?: string;
 }): string | undefined {
   return scopedFileHref("download", input);
 }

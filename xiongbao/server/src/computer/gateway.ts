@@ -35,6 +35,7 @@ import {
   snapshotForStorage,
 } from "@xiongbao/shared/desktop-control";
 import { HeadlessToolSuspension } from "@xiongbao/toolkit/headless-tools";
+import { FILE_VERSION_MAX_BYTES } from "../../../shared/file-version";
 import { isOwnersMachineTool } from "../../../shared/local-tools";
 import { DEVICE_CHECK_READ_MAX_BYTES } from "../../../shared/runner-actions";
 import type { TurnArtifact } from "../../../shared/turn-artifacts";
@@ -75,6 +76,7 @@ import {
 import { CONSENT_DUE_MESSAGE, consentDue } from "../legal/gate";
 import type { PinnedProject, ProjectRoot } from "../projects/context";
 import { pinnedProjectFor } from "../projects/pin";
+import { readBoundedStream } from "../tasks/file-evidence";
 import { tenantFrame } from "../tenant/context";
 import { withUntrustedNotice } from "../untrusted-content";
 // --- end app discovery ---
@@ -560,10 +562,14 @@ export interface ComputerGateway {
     input: ReadFileInput,
     signal?: AbortSignal,
   ): Promise<ReadFileResult>;
+  /**
+   * 下载一份文件。给了 `kept`（交付时留的底，`tasks/delivery-copies.ts`），字节就是它，不去电脑上取，电脑没开也行；
+   * 规则照问、记录照写：能不能下载这份文件，不因为它另存了一份就不同。
+   */
   downloadFile(
     seat: ComputerSeat,
     actor: ActionActor,
-    input: DownloadFileInput,
+    input: DownloadFileInput & { kept?: Uint8Array },
     signal?: AbortSignal,
   ): Promise<{
     body: ReadableStream<Uint8Array>;
@@ -622,14 +628,20 @@ export interface ComputerGateway {
    * hidden preview folder and this reads the result back as a stream. `unavailable` when the
    * computer has no converter. Decided and recorded as the file's download, since the bytes leave
    * the workspace the same way.
+   *
+   * With `version` (the SHA-256 of the contents the caller wants shown), the file is read before and
+   * after the conversion, and `changed` is the answer when it is not that one either time: the
+   * converter only ever takes the file as it is now.
    */
   previewPdf(
     seat: ComputerSeat,
     actor: ActionActor,
-    input: { path: string },
+    input: { path: string; version?: string },
     signal?: AbortSignal,
   ): Promise<
-    { body: ReadableStream<Uint8Array>; bytes: number } | { unavailable: true }
+    | { body: ReadableStream<Uint8Array>; bytes: number }
+    | { unavailable: true }
+    | { changed: true }
   >;
   listFiles(
     seat: ComputerSeat,
@@ -3454,7 +3466,7 @@ export function createComputerGateway(
     downloadFile(
       seat: ComputerSeat,
       actor: ActionActor,
-      input: DownloadFileInput,
+      input: DownloadFileInput & { kept?: Uint8Array },
       signal?: AbortSignal,
     ) {
       return govern(
@@ -3463,12 +3475,19 @@ export function createComputerGateway(
         actor,
         { filePath: input.path, ...(signal ? { signal } : {}) },
         async () => {
-          const download = await transport.download(
-            ...route(seat, await locate(seat)),
-            `/files/download?path=${encodeURIComponent(input.path)}`,
-            signal,
-            DOWNLOAD_BACKSTOP_MS,
-          );
+          const download = input.kept
+            ? {
+                body: new Blob([
+                  input.kept as Uint8Array<ArrayBuffer>,
+                ]).stream(),
+                bytes: input.kept.byteLength,
+              }
+            : await transport.download(
+                ...route(seat, await locate(seat)),
+                `/files/download?path=${encodeURIComponent(input.path)}`,
+                signal,
+                DOWNLOAD_BACKSTOP_MS,
+              );
           return {
             ...download,
             name: describeFile(input.path).name || "download",
@@ -3577,7 +3596,7 @@ export function createComputerGateway(
     previewPdf(
       seat: ComputerSeat,
       actor: ActionActor,
-      input: { path: string },
+      input: { path: string; version?: string },
       signal?: AbortSignal,
     ) {
       return govern(
@@ -3587,6 +3606,24 @@ export function createComputerGateway(
         { filePath: input.path, ...(signal ? { signal } : {}) },
         async () => {
           const address = await locate(seat);
+          const isVersion = async () => {
+            if (input.version === undefined) return true;
+            const source = await transport.download(
+              ...route(seat, address),
+              `/files/download?path=${encodeURIComponent(input.path)}`,
+              signal,
+              DOWNLOAD_BACKSTOP_MS,
+            );
+            const bytes = await readBoundedStream(
+              source.body,
+              FILE_VERSION_MAX_BYTES,
+            );
+            return (
+              bytes !== null &&
+              createHash("sha256").update(bytes).digest("hex") === input.version
+            );
+          };
+          if (!(await isVersion())) return { changed: true as const };
           const converted = await post<{
             path?: unknown;
             unavailable?: unknown;
@@ -3607,6 +3644,9 @@ export function createComputerGateway(
           ) {
             throw new Error("The computer did not return a converted PDF.");
           }
+          // Converting takes a while: a file written over meanwhile is not the one that was checked.
+          if (input.version !== undefined && !(await isVersion()))
+            return { changed: true as const };
           return await transport.download(
             ...route(seat, address),
             `/files/download?path=${encodeURIComponent(converted.path)}`,

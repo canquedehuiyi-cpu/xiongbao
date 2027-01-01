@@ -5,6 +5,7 @@ import {
   runStopText,
 } from "@xiongbao/shared/run-stop";
 import { OVERDUE_AFTER_DUE_MS } from "../../../../shared/delivery-timing";
+import { isFileVersion } from "../../../../shared/file-version";
 import { client } from "../client";
 
 /*
@@ -329,6 +330,11 @@ export type EvidenceRow =
       unverified?: boolean;
       /** 员工声明了口径的汇总表，服务器从来源重算的结果：「已核算」或「核算不一致」。 */
       checked?: "passed" | "mismatch";
+      /**
+       * 交付时的那一版（`deliverableRef.keptFiles`）：下载和预览都指明它。没有的是交付时没记下来的（以前的旧卡、
+       * 太大的、当时读不到的），链接给的是现在的文件，卡上要写明（{@link NOT_KEPT}）。
+       */
+      version?: string;
     }
   | {
       kind: "app";
@@ -342,6 +348,9 @@ export type EvidenceRow =
   | { kind: "diff"; label: string; detail: string }
   | { kind: "note"; label: string }
   | { kind: "check"; label: string };
+
+/** 交付时没记下是哪一版的文件，链接旁边写的那一句。 */
+export const NOT_KEPT = "交付时没有留底，这是现在的版本";
 
 const strings = (value: unknown): string[] =>
   Array.isArray(value)
@@ -388,14 +397,24 @@ export function evidenceOf(ref: unknown): EvidenceRow[] {
       )
       .map((line) => [line.path, line.result as "passed" | "mismatch"]),
   );
+  const versions = new Map<string, string>();
+  if (Array.isArray(record.keptFiles))
+    for (const file of record.keptFiles) {
+      if (!file || typeof file !== "object") continue;
+      const { path, sha256 } = file as Record<string, unknown>;
+      if (typeof path === "string" && isFileVersion(sha256))
+        versions.set(path, sha256);
+    }
   for (const path of strings(record.workspaceFiles)) {
     const checked = recomputed.get(path);
+    const version = versions.get(path);
     rows.push({
       kind: "workspace_file",
       path,
       label: path,
       ...(unverified.has(path) ? { unverified: true } : {}),
       ...(checked ? { checked } : {}),
+      ...(version ? { version } : {}),
     });
   }
   const unverifiedApps = new Set(

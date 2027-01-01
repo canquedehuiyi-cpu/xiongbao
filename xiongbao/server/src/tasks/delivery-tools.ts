@@ -16,6 +16,7 @@ import { type GrantedTool, REFUSAL_MARKER } from "../plugins/tools";
 import { TenantContextError } from "../tenant/context";
 import { emitRunEvent } from "../threads/run-side-events";
 import type { Delivery } from "./delivery";
+import type { DeliveryCopies } from "./delivery-copies";
 import { DELIVERY_EVENTS } from "./delivery-events";
 import { dueRefusalText, readDueTime } from "./due-time";
 import {
@@ -41,7 +42,7 @@ import {
   RECOMPUTE_HINT,
   uncheckedPhysical,
 } from "./physical-gate";
-import type { TaskProjector, TriggerSource } from "./projector";
+import type { DeliverableRef, TaskProjector, TriggerSource } from "./projector";
 import {
   bouncedThisTurn,
   CLAIM_BOUNCE_KEY,
@@ -353,6 +354,11 @@ export function deliveryTools(options: {
    * the hand-in goes through as before.
    */
   seatOf?: () => Promise<string | undefined>;
+  /**
+   * 交付时把工作区文件另存一份（`delivery-copies.ts`）：交付卡打开的是那一份，不是工作区里后来的。没有时卡上
+   * 不记版本，页面照实写「这是现在的版本」。
+   */
+  copies?: DeliveryCopies;
   /**
    * 交付时复跑员工声明的核对命令要的（`rerun-gate.ts`）：这张卡的运行事件、因复跑挡回过几次、员工的电脑能不能
    * 由服务器执行、规则放不放行、真去执行。没有时声明的命令都记「未复核」，不挡回。
@@ -846,9 +852,20 @@ export function deliveryTools(options: {
               )}\n\n用代码从来源数据重算、改好表或改对 recompute 口径后再交。`,
             RECOMPUTE_BOUNCE_KEY,
           );
-        const deliverable = reruns?.length
-          ? { ...verdict.ref, reruns }
-          : verdict.ref;
+        /*
+         * 留底（`delivery-copies.ts`）：交付成立之前把文件读出来、记下摘要，成立了才存。读不到、存不了都不拦交付，
+         * 只是这份文件没有底。
+         */
+        const taken = await options.copies?.take({
+          tenantId,
+          card: { taskId: card.id, agentId },
+          paths: verdict.ref.workspaceFiles ?? [],
+        });
+        const deliverable: DeliverableRef = {
+          ...verdict.ref,
+          ...(reruns?.length ? { reruns } : {}),
+          ...(taken ? { keptFiles: taken.files } : {}),
+        };
         /*
          * 交付卡上的文件和程序在哪台电脑上：记下服务器这时给这位员工和这个人算出的座位。卡片预览按它找电脑，
          * 不再靠这张卡的某一轮发过 `computer.turn_artifacts`：经过审批的写入在所有轮之外执行，没有那条事件。
@@ -869,11 +886,21 @@ export function deliveryTools(options: {
         });
         if (!merged)
           return `${REFUSAL_MARKER} 这件活现在交不了：它已经结束、还在等对方处理，或已经换给别的员工。`;
+        await options.copies?.store(taken);
         said(run.runId, DELIVERY_EVENTS.delivered, {
           taskId: card.id,
           eventId: deliveredLine,
           agentId,
-          deliverable,
+          // 卡片只用得上「是哪一版」；存在哪一行是服务器自己的事，不进聊天记录。
+          deliverable: taken
+            ? {
+                ...deliverable,
+                keptFiles: taken.files.map(({ path, sha256 }) => ({
+                  path,
+                  sha256,
+                })),
+              }
+            : deliverable,
         });
         return JSON.stringify({
           delivered: true,
