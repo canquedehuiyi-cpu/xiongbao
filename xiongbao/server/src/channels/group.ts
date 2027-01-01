@@ -242,6 +242,16 @@ class GroupTurnVoidError extends Error {
     this.name = "GroupTurnVoidError";
   }
 }
+/**
+ * The group's own turn that asked has not written its row yet: nothing of what follows ran, and it is
+ * asked again a little later. Named as `conversationBusy` recognises it (`threads/one-at-a-time.ts`).
+ */
+class GroupRowUnfinishedError extends Error {
+  override readonly name = "ThreadBusyError";
+  constructor() {
+    super("The group turn that asked is still writing its row.");
+  }
+}
 /** A request that can never succeed as sent. */
 export class GroupRefusedError extends Error {
   constructor(message: string) {
@@ -350,6 +360,14 @@ export type GroupStore = {
   waitingFor(approvalId: string): Promise<GroupMessage | null>;
   /** Whether a thread belongs to a group (`group_bot_threads` or `group_messages`) in the caller's frame. */
   isGroupThread?(threadId: string): Promise<boolean>;
+  /**
+   * How the group's own row stands that the turn `runRef` answers on `threadId`; null when it answers
+   * none: a round the server starts on a group's thread (a card's nudge) writes no row.
+   */
+  rowOfRun?(
+    threadId: string,
+    runRef: string,
+  ): Promise<GroupMessage["status"] | null>;
   /** Whether the owner still has a private waiting row for this wait id (visible even after leaving a shared group). */
   hasPrivateWait?(approvalId: string, ownerUserId: string): Promise<boolean>;
   /** Whether a channel still exists and has not been soft-deleted in the caller's frame. */
@@ -1522,6 +1540,20 @@ export function createGroupStore(
         .where(eq(groupMessages.threadId, threadId))
         .limit(1);
       return message !== undefined;
+    },
+    async rowOfRun(threadId, runRef) {
+      // A row's run id is derived from its own id (`runIdFor`), so the rows of the thread are asked.
+      const rows = await database
+        .select({ id: groupMessages.id, status: groupMessages.status })
+        .from(groupMessages)
+        .where(
+          and(
+            eq(groupMessages.threadId, threadId),
+            eq(groupMessages.ownerUserId, currentTenant()),
+          ),
+        )
+        .orderBy(desc(groupMessages.createdAt));
+      return rows.find(({ id }) => runIdFor(id) === runRef)?.status ?? null;
     },
     async hasPrivateWait(approvalId, ownerUserId) {
       if (!ownerUserId || ownerUserId === "platform") return false;
@@ -3529,10 +3561,28 @@ export function createGroupConversations(deps: {
       const row = await deps.store.waitingFor(approvalId);
       if (!row?.agentId) {
         const ownerUserId = currentTenant();
+        const own =
+          options?.threadId && options.runRef
+            ? ((await deps.store.rowOfRun?.(
+                options.threadId,
+                options.runRef,
+              )) ?? null)
+            : null;
+        // Answered before the turn that asked was over (its files are still being listed): its row says
+        // in a moment that it waits on this, and it is carried on from there. Until then the row is
+        // running, or, for a turn carried on before, still waiting on what that one had asked.
+        if (own === "running" || own === "waiting")
+          throw new GroupRowUnfinishedError();
+        // A round that answers no row of the group goes on by itself, while its Bot is still in it.
+        const outOfGroup = async (threadId: string) => {
+          if (!(await deps.store.isGroupThread?.(threadId))) return false;
+          const home = await deps.store.threadRow(threadId);
+          return !home || !(await stillInGroup(home.channelId, home.agentId));
+        };
         if (
-          (options?.threadId &&
-            (await deps.store.isGroupThread?.(options.threadId))) ||
-          (await deps.store.hasPrivateWait?.(approvalId, ownerUserId))
+          own !== null ||
+          (await deps.store.hasPrivateWait?.(approvalId, ownerUserId)) ||
+          (options?.threadId && (await outOfGroup(options.threadId)))
         ) {
           // Never detach into `run()` when the group row is closed, removed, or hidden by RLS.
           // Approval refusals in `resume-sweep.ts` close unseen waiting rows via `endGroupWaiting`;
