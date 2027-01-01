@@ -368,7 +368,7 @@ export function createInboundLine(database: Database) {
     },
     /**
      * 本人在这个会话里说的、还在等或者在做的，落在和这位员工的别的对话里的几句：等着的时候他在网页上用了另一段，会话就连到
-     * 那段去了，先说的还在原来那段里。
+     * 那段去了，先说的还在原来那段里。停下来等他批准过的（`accepted`）也算：批准以后可能正接着做。
      */
     async elsewhere(
       { agentId, threadId }: DeliveryScope,
@@ -383,13 +383,13 @@ export function createInboundLine(database: Database) {
             // 换连到别的员工的账号（Slack、Teams）编号不变：那边的活不归这声「停下」管。
             eq(deliveryInbox.agentId, agentId),
             ne(deliveryInbox.threadId, threadId),
-            inArray(deliveryInbox.state, ["queued", "running"]),
+            inArray(deliveryInbox.state, ["queued", "running", "accepted"]),
             gt(deliveryInbox.createdAt, sql`now() - interval '1 day'`),
           ),
         );
       return rows.map((row) => ({
         id: row.id,
-        begun: row.state === "running",
+        begun: row.state !== "queued",
         ownerUserId: row.ownerUserId,
         channelId: row.channelId,
         agentId: row.agentId,

@@ -45,6 +45,7 @@ import type { Database } from "../db/client";
 import { loggable } from "../db/query-failure";
 import {
   acpTurns,
+  taskEvents,
   tasks,
   threadRunEvents,
   threadRunLiveness,
@@ -107,6 +108,7 @@ import {
   endedWaiting,
   isOwnWork,
   isRunHere,
+  nowDoneBy,
   onlyStopped,
   ownWorkOf,
   stoppedBeforeItBegan,
@@ -249,8 +251,10 @@ type EnteringTurn = {
   asksAnew?: boolean;
   /** Its person's own message, which what they say after it waits for ({@link PostgresAgentRunner.ownWork}). */
   message?: boolean;
+  /** The turn whose work it goes on with, which stopped for its person ({@link carriedOnCardRef}). */
+  carriesOn?: string;
   /** The calls its page answers with it ({@link answersIn}), for as long as it has not begun. */
-  answers?: string[];
+  answers?: string[][];
   /** All of them were answered again while it waited, and the later answers go; or they are at work already. */
   answeredAgain?: boolean;
   stopped?: Stopper;
@@ -337,7 +341,7 @@ function sameWords(one: Message | undefined, other: Message): boolean {
 }
 
 /** Per thread, the turn that began with its page's answers, and the calls it answers. */
-const answering = new Map<string, { runId: string; calls: string[] }>();
+const answering = new Map<string, { runId: string; calls: string[][] }>();
 
 /**
  * What a page fills in, as it sends the conversation, for a call that nobody has answered yet (`UNANSWERED` in the
@@ -351,13 +355,20 @@ const HOLDS_THE_PLACE =
  * already, in these words, is no news. In other words it is, for what a card was given to hold its place counts
  * for nothing once its person has chosen. Nor is what only holds a place ({@link HOLDS_THE_PLACE}), or an empty result
  * brought along; sent for its own sake, as the last of them, an empty one says that the page's step is done.
+ *
+ * The calls of one message of the employee's are together: a page goes on once it has answered all of them.
  */
-function answersIn(threadId: string, messages: Message[]): string[] {
+function answersIn(threadId: string, messages: Message[]): string[][] {
   const held = new Map<string, string>();
-  for (const message of ɵGLOBAL_STORE.peek(threadId)?.messagesSnapshot ?? [])
+  const askedIn = new Map<string, string>();
+  const stored = ɵGLOBAL_STORE.peek(threadId)?.messagesSnapshot ?? [];
+  for (const message of [...stored, ...messages])
+    if (message.role === "assistant")
+      for (const { id } of message.toolCalls ?? []) askedIn.set(id, message.id);
+  for (const message of stored)
     if (message.role === "tool")
       held.set(message.toolCallId, textOf(message.content));
-  return messages.flatMap((message) => {
+  const answered = messages.flatMap((message) => {
     if (message.role !== "tool") return [];
     const answer = textOf(message.content);
     return answer.startsWith(HOLDS_THE_PLACE) ||
@@ -366,16 +377,25 @@ function answersIn(threadId: string, messages: Message[]): string[] {
       ? []
       : [message.toolCallId];
   });
+  return [
+    ...Map.groupBy(answered, (call) => askedIn.get(call) ?? call).values(),
+  ];
 }
 
-/** Whether there are any, and `others` answers every one of them: a turn that answers one call more has work of its own. */
+/**
+ * Whether there are any, and `others` answers them all again: a turn that answers one message more has work of its
+ * own. Of each message one call is enough: a page opened later does not run again what only shows something (a table
+ * drawn beside the question), so what it brings is the choice alone.
+ */
 const allAnsweredBy = (
-  calls: string[] | undefined,
-  others: string[] | undefined,
+  calls: string[][] | undefined,
+  others: string[][] | undefined,
 ): boolean =>
   calls !== undefined &&
   calls.length > 0 &&
-  calls.every((call) => others?.includes(call));
+  calls.every((together) =>
+    together.some((call) => others?.some((other) => other.includes(call))),
+  );
 
 /**
  * The threads whose turn was given up while it was still on its way in ({@link PostgresAgentRunner.windDown}):
@@ -1021,6 +1041,17 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
       : this.ownWork(threadId, runId);
   }
 
+  /**
+   * Stops the work on the message `runId`, whichever turn does it by now: what follows its person's approval is
+   * a turn of its own (`nowDoneBy`).
+   */
+  stopWorkOn(threadId: string, runId: string): Promise<boolean | undefined> {
+    const [onItsWay] = [...(enteringRuns.get(threadId) ?? [])].find(
+      ([, turn]) => turn.carriesOn === runId,
+    ) ?? [nowDoneBy(runId)];
+    return this.stop({ threadId, runId: onItsWay });
+  }
+
   /** The message whose work is going on here ({@link ownWork}). */
   atWorkOn(threadId: string): Message | undefined {
     const store = ɵGLOBAL_STORE.peek(threadId);
@@ -1348,6 +1379,68 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
     return super.run(request);
   }
 
+  /**
+   * The card of the work that asked `calls`, which a page's answer carries on: the one that turn opened or was a
+   * round of. Where the asking turn is not at hand (before a restart), the card the answer would hang on.
+   */
+  private async askedFor(
+    tenant: string,
+    threadId: string,
+    agentId: string,
+    calls: string[],
+  ): Promise<string | undefined> {
+    const askedBy = ɵGLOBAL_STORE
+      .peek(threadId)
+      ?.historicRuns.findLast(({ events }) =>
+        events.some(
+          (event) =>
+            event.type === EventType.TOOL_CALL_START &&
+            calls.includes(String(event.toolCallId)),
+        ),
+      )?.runId;
+    if (!askedBy)
+      return (await this.delivery.openTrackedCard(tenant, threadId, agentId))
+        ?.id;
+    const [card] = await runAsTenant(tenant, () =>
+      this.database
+        .select({ id: tasks.id })
+        .from(tasks)
+        .where(
+          and(
+            eq(tasks.tenantId, tenant),
+            eq(tasks.executorAgentId, agentId),
+            // Called off before they answered, it is the answer that came last.
+            ne(tasks.status, "cancelled"),
+            or(
+              eq(tasks.runRef, askedBy),
+              and(
+                eq(tasks.threadRef, threadId),
+                sql`exists (select 1 from ${taskEvents} where ${taskEvents.tenantId} = ${tenant} and ${taskEvents.taskId} = ${tasks.id} and ${taskEvents.detail}->>'runId' = ${askedBy})`,
+              ),
+            ),
+          ),
+        )
+        .limit(1),
+    );
+    return card?.id;
+  }
+
+  /** Whether its person has called the card off since, or given it to another employee. */
+  private async calledOff(
+    tenant: string,
+    cardId: string,
+    agentId: string,
+  ): Promise<boolean> {
+    const [card] = await runAsTenant(tenant, () =>
+      this.database
+        .select({ status: tasks.status, agentId: tasks.executorAgentId })
+        .from(tasks)
+        .where(and(eq(tasks.tenantId, tenant), eq(tasks.id, cardId)))
+        .limit(1),
+    );
+    return card?.status === "cancelled" || card?.agentId !== agentId;
+  }
+
   /** Whether a card is filed under `runRef` for `tenant`; a failed read answers yes (no extra charge). */
   private async cardFiled(tenant: string, runRef: string): Promise<boolean> {
     try {
@@ -1482,6 +1575,7 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
       )
         return standBack(threadId, runId, arriving).subscribe(subscriber);
       arriving.message = message;
+      arriving.carriesOn = carriedOn;
       // Sent by the page itself, it goes on without the page, as a turn that has begun does (`afterOwnWork`).
       const kept =
         message && personChat && request.input.messages.at(-1)?.role !== "user";
@@ -1542,6 +1636,18 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
               threadId: request.threadId,
             });
         if (refused) throw refused;
+        const askedFor =
+          this.board && !cardIsTaken && chosen.length > 0
+            ? await this.askedFor(
+                tenant,
+                threadId,
+                agentId,
+                chosen.flat(),
+              ).catch((error) => {
+                console.error("tracked card lookup failed", error);
+                return undefined;
+              })
+            : undefined;
         // Before anything is opened, charged or written for it.
         if (message) {
           await this.afterOwnWork(
@@ -1558,6 +1664,11 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
           // Stopped as it waited, it makes way for what its person said since.
           if (!neverBegins(arriving)) becomesLatest();
         }
+        // Called off while the answer waited, the work is not taken up again for it.
+        if (askedFor && (await this.calledOff(tenant, askedFor, agentId)))
+          throw new ThreadUnavailableError(
+            "这件活已经取消或者换人做了，你在卡片上的答复没有再交给它。",
+          );
         const followed =
           this.board && !cardIsTaken
             ? await this.delivery
@@ -2267,7 +2378,8 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
       const asStopped = stopperOf(arriving);
       if (neverBegins(arriving)) neverRuns(request.agent);
       const watch = watchForStop(request.agent, runId, events);
-      if (personsWork && !isModelFree(request.agent)) isOwnWork(runId);
+      if (personsWork && !isModelFree(request.agent))
+        isOwnWork(runId, arriving.carriesOn);
       // Running from here, as the store counts it; `finally` covers a `run` that throws instead.
       let started: Observable<BaseEvent>;
       try {

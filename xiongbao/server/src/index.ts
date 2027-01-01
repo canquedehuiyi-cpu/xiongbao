@@ -5462,7 +5462,9 @@ await startupLifecycle.run(async (startup) => {
         (await localThreadRunner.waitsBehind(threadId, id)) !== undefined,
       stop: async ({ threadId }, runId) => {
         const asked = textOf(localThreadRunner.atWorkOn(threadId)?.content);
-        const stopped = await localThreadRunner.stop({ threadId, runId });
+        const stopped = await (runId
+          ? localThreadRunner.stopWorkOn(threadId, runId)
+          : localThreadRunner.stop({ threadId }));
         return stopped ? (asked ? { asked } : {}) : undefined;
       },
     },

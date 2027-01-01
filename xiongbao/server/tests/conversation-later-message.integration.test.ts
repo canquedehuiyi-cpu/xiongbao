@@ -9,6 +9,7 @@ import {
 import { randomUUID } from "node:crypto";
 import {
   AbstractAgent,
+  type AssistantMessage,
   type BaseEvent,
   EventType,
   type Message,
@@ -31,6 +32,8 @@ import {
   users,
 } from "../src/db/schema";
 import { serverTurnScope } from "../src/routines/run-turn";
+import { createCardTurns } from "../src/tasks/card-turns";
+import { createDelivery } from "../src/tasks/delivery";
 import { createTaskProjector } from "../src/tasks/projector";
 import { runAsTenant } from "../src/tenant/context";
 import { withWorkSignIn } from "../src/tenant/sign-in-frame";
@@ -538,6 +541,33 @@ describe("本人交代的活正在做，他又说了一句", () => {
     expect(await restOver).toBe("over");
   });
 
+  test("批准以后接着做的那部分刚进来、还没开工：按他原来那句也停得住", async () => {
+    const here = server();
+    const preflight = Promise.withResolvers<null>();
+    Object.assign(here, { preflight: () => preflight.promise });
+    const first = said("整理周报");
+    const rest = said("整理周报", first.threadId);
+    const restOver = heard(here, rest, (start) =>
+      serverTurnScope(
+        {
+          initiator: { kind: "person" },
+          continuation: {
+            snapshot: { runId: first.input.runId },
+            result: {},
+          },
+        } as Parameters<typeof serverTurnScope>[0],
+        async () => start(),
+      ),
+    );
+    await Bun.sleep(50);
+    expect(
+      await as(() => here.stopWorkOn(first.threadId, first.input.runId)),
+    ).toBe(true);
+    preflight.resolve(null);
+    expect(await restOver).toBe("over");
+    expect(atWork.get(rest.input.runId)?.state).toBe("stopped");
+  });
+
   test("两句前后脚到：先到的做，后到的不顶掉它", async () => {
     const here = server();
     const first = said("整理周报");
@@ -605,6 +635,30 @@ const onCard = (call: string, choice?: string): Message[] => [
     content: choice ?? UNANSWERED,
   },
 ];
+/**
+ * 员工在同一条消息里先画一张表，再问他：画表的结果只有当时开着的那个页面交得出来（`drawn`），后来打开的页面不再画一遍。
+ */
+const besideTable = (choice: string, drawn: boolean): Message[] => {
+  const [asks, answer] = onCard("call-1", choice) as [Message, Message];
+  const table = {
+    id: "table-1",
+    type: "function" as const,
+    function: { name: "renderTable", arguments: "{}" },
+  };
+  return [
+    {
+      ...asks,
+      toolCalls: [table, ...((asks as AssistantMessage).toolCalls ?? [])],
+    } as Message,
+    {
+      id: randomUUID(),
+      role: "tool",
+      toolCallId: table.id,
+      content: drawn ? "It is now on screen for the person." : UNANSWERED,
+    },
+    answer,
+  ];
+};
 /** 在网页的卡片上点了一个，这就把网页关了。 */
 const answersAndLeaves = (runner: PostgresAgentRunner, turn: Turn) =>
   as(async () => {
@@ -698,6 +752,68 @@ describe("他在卡片上点的答复，赶上前一件还在做", () => {
     await whenRunPersisted(answer.input.runId);
     expect(atWork.has(again.input.runId)).toBe(false);
   });
+
+  test("同一条消息里还画了一张表：在后来打开的页面上改选，只照后选的做", async () => {
+    const here = server();
+    const { checking, otherOver, chosen } = await askedWhileBusy(here);
+    const before = chosen(besideTable("发给老王", true));
+    await answersAndLeaves(here, before);
+    const after = chosen(besideTable("发给老李", false));
+    const afterOver = inPage(here, after);
+    await Bun.sleep(300);
+    checking.finish();
+    await otherOver;
+    (await begun(after)).finish();
+    expect(await afterOver).toBe("over");
+    await Bun.sleep(1_200);
+    expect(atWork.has(before.input.runId)).toBe(false);
+  }, 15_000);
+
+  test("同一条消息里还画了一张表：照后来打开的页面上点的在做，先开的页面又点了一次，不做第二遍", async () => {
+    const here = server();
+    const { checking, otherOver, chosen } = await askedWhileBusy(here);
+    const answer = chosen(besideTable("发给老李", false));
+    await answersAndLeaves(here, answer);
+    checking.finish();
+    await otherOver;
+    const sending = await begun(answer);
+    const again = chosen(besideTable("发给老王", true));
+    expect(await inPage(here, again)).toBe("over");
+    expect(heardSaying.get(again.input.runId)).toContain("它正在做，不用再发");
+    expect(sending.state).toBe("working");
+    sending.finish();
+    await whenRunPersisted(answer.input.runId);
+    expect(atWork.has(again.input.runId)).toBe(false);
+  });
+
+  test("同一条消息里两张都要他答的卡，两个页面各答了一张：两张都照做", async () => {
+    const here = server();
+    const { checking, otherOver, chosen } = await askedWhileBusy(here);
+    const both = (one?: string, two?: string): Message[] => {
+      const [first, firstAnswer] = onCard("call-1", one) as [Message, Message];
+      const [second, secondAnswer] = onCard("call-2", two) as [
+        Message,
+        Message,
+      ];
+      const calls = [first, second].flatMap(
+        (message) => (message as AssistantMessage).toolCalls ?? [],
+      );
+      return [
+        { ...first, toolCalls: calls } as Message,
+        firstAnswer,
+        secondAnswer,
+      ];
+    };
+    const one = chosen(both("发给老王"));
+    await answersAndLeaves(here, one);
+    const two = chosen(both(undefined, "明早九点"));
+    await answersAndLeaves(here, two);
+    checking.finish();
+    await otherOver;
+    (await begun(one)).finish();
+    (await begun(two)).finish();
+    await whenRunPersisted(two.input.runId);
+  }, 15_000);
 
   for (const [how, first] of [
     ["还没有人答，占着位置", []],
@@ -847,6 +963,174 @@ describe("他在卡片上点的答复，赶上前一件还在做", () => {
     await Bun.sleep(1_200);
     expect(atWork.has(answer.input.runId)).toBe(false);
   });
+});
+
+describe("答复还在等的时候，问他的那件活取消了，或者换人做了", () => {
+  const delivery = createDelivery(database);
+  /** 他在跟的一件活；`minutes`：比现在早接（负）、晚接（正）多少分钟。 */
+  const followed = (threadId: string, title: string, minutes = 0) =>
+    as(async () => {
+      const [card] = await database
+        .insert(tasks)
+        .values({
+          title,
+          executorAgentId: BOT,
+          source: "chat",
+          status: "running",
+          tracked: true,
+          acceptedAt: new Date(Date.now() + minutes * 60_000),
+          threadRef: threadId,
+        })
+        .returning({ id: tasks.id });
+      if (!card) throw new Error("no card was filed");
+      return card.id;
+    });
+  const card = (id: string) =>
+    as(async () => {
+      const [row] = await database.select().from(tasks).where(eq(tasks.id, id));
+      return row;
+    });
+  const cardsIn = (threadId: string) =>
+    as(async () =>
+      (await database.select().from(tasks)).filter(
+        (one) => one.threadRef === threadId || one.channelRef === threadId,
+      ),
+    );
+  /** 在跟的一件活问他发给谁；他还没答，手机上补的一句正在做。 */
+  async function askedOnItsCard(here: PostgresAgentRunner) {
+    const asking = said("写封信，问我发给谁");
+    const { threadId } = asking;
+    const cardId = await followed(threadId, "把报价发给客户");
+    const askingOver = inPage(here, asking);
+    const at = await begun(asking);
+    const call = `call-${randomUUID()}`;
+    for (const event of [
+      {
+        type: EventType.TOOL_CALL_START,
+        toolCallName: "askChoice",
+        parentMessageId: `answer-${asking.input.runId}`,
+      },
+      { type: EventType.TOOL_CALL_ARGS, delta: "{}" },
+      { type: EventType.TOOL_CALL_END },
+    ])
+      at.emit({ ...event, toolCallId: call });
+    at.finish();
+    await askingOver;
+    const other = turnOf(threadId, [
+      ...asking.input.messages,
+      { id: randomUUID(), role: "user", content: "顺便查下库存" },
+    ]);
+    const otherOver = inPage(here, other);
+    const checking = await begun(other);
+    const answer = turnOf(threadId, [
+      ...asking.input.messages,
+      ...onCard(call, "发给老王"),
+    ]);
+    /** 和看板上、聊天软件里取消一件活一样：先收卡，再停它那一轮。 */
+    const cancels = async (id: string) => {
+      const cancelled = await as(() =>
+        delivery.cancelTask(alice, id, `user:${alice}`),
+      );
+      await stopsRound(cancelled?.runId ?? null);
+    };
+    const { stopRound } = createCardTurns({
+      database,
+      runner: here,
+      runTurn: async () => {
+        throw new Error("no turn is started here");
+      },
+    });
+    const stopsRound = (runId: string | null) =>
+      as(() => stopRound(alice, { threadId, agentId: BOT, runId }));
+    return {
+      threadId,
+      cardId,
+      checking,
+      otherOver,
+      answer,
+      cancels,
+      stopsRound,
+    };
+  }
+
+  test("取消了：关着网页点的答复不再做，也不另开一张卡、不挂到别的活上", async () => {
+    const here = server();
+    const { threadId, cardId, otherOver, answer, cancels } =
+      await askedOnItsCard(here);
+    const older = await followed(threadId, "更早接的一件", -60);
+    await answersAndLeaves(here, answer);
+    await cancels(cardId);
+    await otherOver;
+    await Bun.sleep(1_500);
+    expect(atWork.has(answer.input.runId)).toBe(false);
+    expect((await card(cardId))?.status).toBe("cancelled");
+    expect((await card(older))?.activeRunRef).toBeNull();
+    expect(await cardsIn(threadId)).toHaveLength(2);
+  }, 15_000);
+
+  test("取消了，网页还开着：告诉他答复没有再交给员工", async () => {
+    const here = server();
+    const { cardId, otherOver, answer, cancels } = await askedOnItsCard(here);
+    const over = inPage(here, answer).then(
+      () => "over",
+      (error: Error) => error.message,
+    );
+    await Bun.sleep(300);
+    await cancels(cardId);
+    await otherOver;
+    expect(await over).toBe(
+      "这件活已经取消或者换人做了，你在卡片上的答复没有再交给它。",
+    );
+    expect(atWork.has(answer.input.runId)).toBe(false);
+  }, 15_000);
+
+  test("换了人做：原来那位不再照答复做", async () => {
+    const here = server();
+    const { cardId, otherOver, answer, stopsRound } =
+      await askedOnItsCard(here);
+    await answersAndLeaves(here, answer);
+    const round = (await card(cardId))?.activeRunRef ?? null;
+    await as(() =>
+      database
+        .update(tasks)
+        .set({
+          executorAgentId: `another-${suite}`,
+          threadRef: `elsewhere-${suite}`,
+          activeRunRef: null,
+        })
+        .where(eq(tasks.id, cardId)),
+    );
+    await stopsRound(round);
+    await otherOver;
+    await Bun.sleep(1_500);
+    expect(atWork.has(answer.input.runId)).toBe(false);
+  }, 15_000);
+
+  test("取消的是同一段对话里的另一件：这个答复照做，还挂在问他的那张卡上", async () => {
+    const here = server();
+    const { threadId, cardId, checking, otherOver, answer } =
+      await askedOnItsCard(here);
+    const later = await followed(threadId, "后来接的一件", 1);
+    await answersAndLeaves(here, answer);
+    await as(() => delivery.cancelTask(alice, later, `user:${alice}`));
+    checking.finish();
+    await otherOver;
+    const sending = await begun(answer);
+    expect((await card(cardId))?.activeRunRef).toBe(answer.input.runId);
+    sending.finish();
+    await whenRunPersisted(answer.input.runId);
+  }, 15_000);
+
+  test("先取消，过后才点的答复：是他最后的意思，照做", async () => {
+    const here = server();
+    const { cardId, checking, otherOver, answer } = await askedOnItsCard(here);
+    await as(() => delivery.cancelTask(alice, cardId, `user:${alice}`));
+    await answersAndLeaves(here, answer);
+    checking.finish();
+    await otherOver;
+    (await begun(answer)).finish();
+    await whenRunPersisted(answer.input.runId);
+  }, 15_000);
 });
 
 describe("后一句还在等的时候断开熊宝账号：停不停，看在做的那件自己凭哪种登录", () => {

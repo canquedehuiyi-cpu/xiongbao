@@ -98,8 +98,8 @@ one go, and never by the process that finds it on the queue later. A text or the
 A chat app has no stop button, so a message there that says no more than 「停下」 (or 「停止」, 「别做了」) is
 not kept waiting: it stops the work that is going on, calls off everything said before it that has not begun,
 and is answered with what was stopped and what was not started. What was said in that chat before it moved on
-to another conversation is stopped with it, and the work that waits for; what was asked there from elsewhere is
-left alone. Where one chat reaches several employees, the line above names the
+to another conversation is stopped with it, and the work that waits for, and what goes on there since its
+person approved it; what was asked there from elsewhere is left alone. Where one chat reaches several employees, the line above names the
 one to say it to.
 
 **Several replicas.** A turn's live stream (the events a page that is watching receives) is held in the

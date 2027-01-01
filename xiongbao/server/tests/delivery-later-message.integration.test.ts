@@ -19,10 +19,12 @@ import { workItems } from "../src/db/schema/work";
 import { createInboundLine, type InboundLine } from "../src/delivery/line";
 import { createDeliveryRouter } from "../src/delivery/router";
 import { createDeliveryStore } from "../src/delivery/store";
+import { entryCardRefOf } from "../src/tasks/turn-cards";
 import { runAsTenant } from "../src/tenant/context";
 import { configureQueuedSignIn } from "../src/tenant/sign-in-frame";
 import {
   NEVER_FREE_REASON,
+  oneAtATime,
   WAIT_AT_MOST_MS,
 } from "../src/threads/one-at-a-time";
 import { ThreadBusyError } from "../src/threads/postgres-runner";
@@ -133,7 +135,9 @@ function server(
           (await runner.waitsBehind(threadId, id)) !== undefined),
       stop: async ({ threadId }, runId) => {
         const asked = runner.atWorkOn(threadId)?.content;
-        return (await runner.stop({ threadId, runId }))
+        return (await (runId
+          ? runner.stopWorkOn(threadId, runId)
+          : runner.stop({ threadId })))
           ? typeof asked === "string"
             ? { asked }
             : {}
@@ -883,6 +887,104 @@ describe("等着的时候，这个会话连到了和同一位员工的另一段�
     await due();
     void here.router.sweep("delivery.inbound");
     expect((await begun(where, 2)).text).toBe("整理客户名单");
+  }, 20_000);
+
+  /** 他批准了：服务器照 `index.ts` 的 `waitingContinuationRunner` 先占住对话，再接着做。`ref`：停下来的是哪一轮。 */
+  const approved = (where: Conversation, ref: string, cardRef?: string) => {
+    const toolCallId = randomUUID();
+    return as(() =>
+      oneAtATime(
+        (turn) => runner.hold(turn),
+        runTurn,
+      )({
+        ...scopeOf(where),
+        routineId: "approval",
+        instruction: "",
+        initiator: { kind: "person" },
+        continuation: {
+          snapshot: {
+            runId: ref,
+            ...(cardRef ? { cardRef } : {}),
+            threadId: where.threadId,
+            toolCallId,
+            toolName: "pay",
+            args: {},
+            messages: [
+              { id: randomUUID(), role: "user", content: NEEDS_APPROVAL },
+              {
+                id: randomUUID(),
+                role: "assistant",
+                content: "",
+                toolCalls: [
+                  {
+                    id: toolCallId,
+                    type: "function",
+                    function: { name: "pay", arguments: "{}" },
+                  },
+                ],
+              },
+            ],
+            state: {},
+            context: [],
+            forwardedProps: {},
+          },
+          result: { content: "付好了，接着通知老王" },
+          messageId: randomUUID(),
+        },
+      } as Parameters<typeof runTurn>[0]),
+    ).catch(() => {});
+  };
+  /** 说了一句要他批准的，停下来等着；随后这个会话连到了另一段。 */
+  async function waitsForHim(here: Server) {
+    const where = await conversation();
+    const waits = await say(here, where, NEEDS_APPROVAL);
+    if (waits?.kind !== "waiting") throw new Error("it did not stop for him");
+    return { where, inboxId: waits.inboxId, other: await movedOn(where) };
+  }
+
+  for (const busyThere of [false, true])
+    test(`原来那段里批准以后正接着做${busyThere ? "，新的那段里也在做一件" : ""}：说「停下」也停得住`, async () => {
+      const here = server();
+      const { where, inboxId, other } = await waitsForHim(here);
+      const rest = approved(where, inboxId);
+      const paying = await begun(where, 1);
+      const there = busyThere ? say(here, other, "查下库存") : undefined;
+      if (busyThere) await begun(other, 1);
+      expect(await say(here, other, "停下")).toMatchObject({
+        kind: "replied",
+        replyText: `${busyThere ? "「查下库存」、" : ""}「${NEEDS_APPROVAL}」停下了，已经做了的部分不会撤回。`,
+      });
+      expect(paying.state).toBe("aborted");
+      await Promise.all([rest, there]);
+    }, 20_000);
+
+  test("接着做的时候又停下来等他批准一次，再批准：还是停得住", async () => {
+    const here = server();
+    const { where, inboxId, other } = await waitsForHim(here);
+    const once = approved(where, inboxId);
+    const paying = await begun(where, 1);
+    // 第二次停下来时，快照里记着它挂在哪张卡上（`approvals/types.ts`）。
+    const cardRef = entryCardRefOf(paying.runId);
+    paying.finish();
+    await once;
+    const twice = approved(where, paying.runId, cardRef);
+    const telling = await begun(where, 2);
+    expect(await say(here, other, "停下")).toMatchObject({ kind: "replied" });
+    expect(telling.state).toBe("aborted");
+    await twice;
+  }, 20_000);
+
+  test("还在等他批准、原来那段里正做着他从手机上交代的：说「停下」，手机上的不动", async () => {
+    const here = server();
+    const { where, other } = await waitsForHim(here);
+    await onPhone(here, where, "整理客户名单");
+    void here.router.sweep("delivery.inbound");
+    const sorting = await begun(where, 1);
+    const stop = say(here, other, "停下");
+    // 没有什么可停的，照常交给员工来答。
+    (await begun(other, 1)).finish();
+    expect((await stop).kind).toBe("replied");
+    expect(sorting.state).toBe("running");
   }, 20_000);
 
   test("Slack 账号换连了另一位员工：说「停下」，先前那位的活不动", async () => {
