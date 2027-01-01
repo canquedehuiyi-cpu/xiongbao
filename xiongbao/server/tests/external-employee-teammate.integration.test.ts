@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import { and, eq, inArray } from "drizzle-orm";
 import {
   createDroppedTurnNotices,
+  DROPPED_TURN,
   dropAcpTurnsOf,
   dropTurnsOfOthers,
   endFollowedCard,
@@ -50,6 +51,7 @@ import {
   workItems,
 } from "../src/db/schema";
 import { teamBotAssignments } from "../src/db/schema/team-bots";
+import { endAskedElsewhere } from "../src/devices/asked-elsewhere";
 import { createThreadResultPoster } from "../src/devices/queued-results";
 import { restoreTenant, suspendTenant } from "../src/platform/store";
 import { createTurnRunner } from "../src/routines/run-turn";
@@ -826,8 +828,8 @@ const computerRemoved = async (hirer: AgentActor) => {
   );
   await tellDropped(hirer.id);
 };
-/** Its hirer presses 再催 on the card; the computer is off. */
-const nudged = async (hirer: AgentActor, agentId: string) => {
+/** Its hirer presses 再催 on the card, or the board does it for them; the computer is off. */
+const nudged = async (hirer: AgentActor, agentId: string, byBoard = false) => {
   const [card] = await runAsTenant(hirer.id, () =>
     database.select().from(tasks).where(eq(tasks.executorAgentId, agentId)),
   );
@@ -859,11 +861,13 @@ const nudged = async (hirer: AgentActor, agentId: string) => {
     } as unknown as Parameters<typeof createTurnRunner>[0]),
   });
   const before = (await turnsOf(hirer, agentId)).length;
-  await nudges.nudgeNow(hirer.id, card?.id ?? "", {
-    actor: `user:${hirer.id}`,
-    now: new Date(Date.now() + 120_000),
-    timeZone: "Asia/Shanghai",
-  });
+  if (byBoard) await nudges.startNudgeRun(hirer.id, card?.id ?? "", "接着做");
+  else
+    await nudges.nudgeNow(hirer.id, card?.id ?? "", {
+      actor: `user:${hirer.id}`,
+      now: new Date(Date.now() + 120_000),
+      timeZone: "Asia/Shanghai",
+    });
   while ((await turnsOf(hirer, agentId)).length === before) await Bun.sleep(20);
 };
 const turnsOf = (who: AgentActor, agentId: string) =>
@@ -1001,6 +1005,8 @@ test("the same where the work never began: what was asked in the group is given 
 for (const [what, over] of [
   ["their account was disabled and is back", VOIDED_QUEUED],
   ["the computer went away in the middle of it", LEFT_WORK.lost],
+  // Nudged by the board, and not by them: it goes with what the colleague had asked for.
+  ["the colleague's 熊宝 account is cut", forEveryone(DROPPED_TURN)],
 ] as const)
   test(`its hirer has left the group and nudged their own card, and ${what}: only they are told`, async () => {
     const here = await brought();
@@ -1008,12 +1014,19 @@ for (const [what, over] of [
     const turn = await here.begins();
     await turns.setStatus(here.hirer.id, turn.turnId, "done");
     await here.hirerLeaves();
-    await nudged(here.hirer, here.external);
+    await nudged(here.hirer, here.external, over === forEveryone(DROPPED_TURN));
     const own = (await here.work()).at(-1);
     if (!own) throw new Error("no round of their own");
     const before = await here.said();
 
-    if (over === VOIDED_QUEUED) {
+    if (over === forEveryone(DROPPED_TURN)) {
+      for (const hirer of await endAskedElsewhere(database, here.teammate.id, {
+        keepOwn: true,
+      }))
+        await tellDropped(hirer);
+      expect(await here.statuses()).toEqual(["done", "cancelled"]);
+      expect(over).not.toMatch(/账号/);
+    } else if (over === VOIDED_QUEUED) {
       await suspendTenant(database, here.hirer.id, { id: "operator" });
       await serverStarts();
       await restoreTenant(database, here.hirer.id);

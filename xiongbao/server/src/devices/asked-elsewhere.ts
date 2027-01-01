@@ -111,7 +111,8 @@ export async function takeBackAskedElsewhere(
     .update(acpTurns)
     .set({
       status: "cancelled",
-      prompt: promptMarked(CUT_MARKS.untold),
+      // 系统替招聘人催的一轮也在这段对话里，那句话说给招聘人一个人：不说是谁的账号（`createDroppedTurnNotices`）。
+      prompt: sql`${promptMarked(CUT_MARKS.untold)} || '{"askedByOther": true}'::jsonb`,
       updatedAt: sql`now()`,
     })
     .where(

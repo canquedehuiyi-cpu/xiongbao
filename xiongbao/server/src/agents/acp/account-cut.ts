@@ -26,6 +26,7 @@ import type { Delivery } from "../../tasks/delivery";
 import { isAccessRevoked } from "../../tenant/access";
 import { asPlatform, runAsTenant } from "../../tenant/context";
 import { VOIDED_QUEUED, VOIDED_QUEUED_ACTED } from "../../tenant/voided";
+import { forEveryone } from "../../xiongbao-account/sign-in";
 import {
   acpPromptOf,
   CUT_MARKS,
@@ -422,7 +423,8 @@ export function createDroppedTurnNotices(deps: {
       const [row] = await move(tenantId, untold, told, turnId);
       if (!row) continue;
       const prompt = acpPromptOf(row);
-      const { runRef, computerRemoved, voided, notTheirs } = prompt;
+      const { runRef, computerRemoved, voided, notTheirs, askedByOther } =
+        prompt;
       // 对话是问它的那个人的。
       const askedBy = notTheirs?.askedBy ?? tenantId;
       const text = whyDropped(tenantId, prompt);
@@ -441,7 +443,8 @@ export function createDroppedTurnNotices(deps: {
         ...row,
         tenantId: askedBy,
         runRef,
-        text,
+        // 说给招聘人一个人的，断开的是别人：不说是谁的账号。群里的另外去掉（`sayFixed`）。
+        text: askedByOther && own.length > 0 ? forEveryone(text) : text,
         ...(own.length > 0 ? { ownRoundOf: tenantId } : {}),
       };
       try {

@@ -107,6 +107,8 @@ export function acpPromptOf(row: Pick<AcpTurnRow, "prompt">): {
   claimedAt?: number;
   /** Cancelled because whoever asked (`askedBy`) did not hire the employee, and told the same way. */
   notTheirs?: { askedBy: string };
+  /** Cancelled with the 熊宝 account of the colleague in whose conversation it was: not its hirer's. */
+  askedByOther?: true;
   /**
    * For work another employee handed to it: the conversation that waits for what comes of it. Kept here, for
    * the card moves when its person gives it to somebody else.
@@ -128,6 +130,7 @@ export function acpPromptOf(row: Pick<AcpTurnRow, "prompt">): {
       voided,
       claimedAt,
       notTheirs,
+      askedByOther,
       askedIn,
       failed,
     } = prompt as {
@@ -140,6 +143,7 @@ export function acpPromptOf(row: Pick<AcpTurnRow, "prompt">): {
       computerRemoved?: unknown;
       voided?: unknown;
       notTheirs?: unknown;
+      askedByOther?: unknown;
       askedIn?: unknown;
       failed?: unknown;
     };
@@ -158,6 +162,7 @@ export function acpPromptOf(row: Pick<AcpTurnRow, "prompt">): {
       ...(voided === true || voided === "acted" ? { voided } : {}),
       ...(typeof claimedAt === "number" ? { claimedAt } : {}),
       ...(notTheirs ? { notTheirs: notTheirs as { askedBy: string } } : {}),
+      ...(askedByOther ? { askedByOther: true as const } : {}),
       ...(typeof askedIn === "string" ? { askedIn } : {}),
       ...(failed === true ? { failed: true as const } : {}),
     };
