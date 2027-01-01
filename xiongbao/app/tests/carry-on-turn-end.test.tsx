@@ -120,9 +120,12 @@ type NotTaken =
   | "model_not_connected"
   | "legal_consent_required";
 let sayFailsAs: NotTaken = 503;
-/** 送出去以后断的：没有回话、回话开了头就断、员工收下了一直没有出声（服务器等不下去）、开始了才断。 */
-type Broken = "no answer" | "cut" | "stalled" | "begun";
+/** 送出去以后断的：没有回话、回话开了头就断、员工收下了一直没有出声（服务器等不下去）、开始了才断（运行时说的，或者连接自己断）。 */
+type Broken = "no answer" | "cut" | "stalled" | "begun" | "under way";
 let sayBreaks: Broken | null = null;
+/** 断了以后问过服务器哪几句；服务器答都收到了，那一轮还在做。没开的时候答不上来。 */
+let asked: string[][] = [];
+let atWork = false;
 /** 这一轮跑起来以后，收件箱里有什么。 */
 let waiting: { requests: unknown[]; questions: unknown[] } | "unreadable";
 /** 刷新以后读回来的历史。 */
@@ -255,6 +258,21 @@ beforeAll(() => {
               code: "AGENT_STREAM_STALLED",
             },
           ]);
+        if (sayBreaks === "under way")
+          return new NativeResponse(
+            new ReadableStream({
+              async start(controller) {
+                controller.enqueue(
+                  new TextEncoder().encode(
+                    frame([{ type: "RUN_STARTED", ...run }]),
+                  ),
+                );
+                await new Promise((soon) => setTimeout(soon, 20));
+                controller.error(new TypeError("network error"));
+              },
+            }),
+            { headers: { "content-type": "text/event-stream" } },
+          );
         if (sayBreaks)
           return sse([
             { type: "RUN_STARTED", ...run },
@@ -347,6 +365,11 @@ beforeAll(() => {
       }
       if (pathname === "/api/devices/cards")
         return new NativeResponse(null, { status: 204 });
+      if (atWork && pathname.endsWith("/taken")) {
+        const { ids } = (await request.json()) as { ids: string[] };
+        asked.push(ids);
+        return NativeResponse.json({ taken: ids, gone: [], running: true });
+      }
       if (/\/api\/channels\/[^/]+\/(activity|busy)$/.test(pathname))
         return new NativeResponse(null, { status: 204 });
       return NativeResponse.json({ error: "Not found" }, { status: 404 });
@@ -365,6 +388,8 @@ beforeEach(() => {
   sayFails = 0;
   sayFailsAs = 503;
   sayBreaks = null;
+  asked = [];
+  atWork = false;
   replay = [];
   joined = null;
   stopped = null;
@@ -639,6 +664,27 @@ for (const how of ["no answer", "cut", "stalled"] as const)
     await pause();
     expect(words()).toHaveLength(2);
     expect(back.queryByRole("button", { name: "继续刚才的事" })).toBeNull();
+  }, 20_000);
+
+for (const how of ["under way", "cut"] as const)
+  test(`the line broke (${how}) on what the page said for them, and the server is at it: the page says so, and what they type next waits`, async () => {
+    answer = plainTurn;
+    atWork = true;
+    const view = render(page());
+    const user = await ask(view);
+    await pressConnect(view);
+    sayBreaks = how;
+    await comesOnline();
+    await waitFor(() => expect(asked).toHaveLength(1));
+    await pause();
+    await user.type(
+      await view.findByRole("textbox", { name: "消息" }),
+      "标题也改一下",
+    );
+    await user.keyboard("{Enter}");
+    await pause();
+    expect(words()).toHaveLength(2);
+    expect(view.getByText("标题也改一下")).toBeTruthy();
   }, 20_000);
 
 test("a turn of several runs is judged by its last, and the computer may be on before it is over", async () => {

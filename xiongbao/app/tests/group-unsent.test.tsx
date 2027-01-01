@@ -253,6 +253,23 @@ test("回答提问时断了：重发仍是回答那个问题，哪怕别的员�
   ]);
 });
 
+test("回答其实收下了、只是没听到回音：字不还回来，也不叫他再说一遍", async () => {
+  questions = [{ id: "q-1", botId: "ann" }];
+  taken = (ids) => ids;
+  on = () => {
+    questions = [];
+    throw CUT();
+  };
+  const page = open();
+  await page.findByText("问题 q-1");
+  await say(page, "先做市区的");
+  await waitFor(() => expect(writes).toHaveLength(1));
+  await waitFor(() => expect(unsentAt(place)).toEqual([]));
+  expect(row(page)).toBeNull();
+  expect(box(page)).toBe("");
+  expect(page.queryByText(/再试一次/)).toBeNull();
+});
+
 test("那个问题已经不在了：当作一句话发到群里，用自己的编号", async () => {
   questions = [{ id: "q-1", botId: "ann" }];
   on = () => {

@@ -2171,22 +2171,39 @@ export function ChannelChat({
         return;
       }
       const words = { id: newId(), role: "user" as const, content: text };
+      const at = Date.now();
       void sayRef.current(text, [], words).catch((error: Error) => {
         const how = heardOf.has(error)
           ? heardOf.get(error)
           : error instanceof SendFailureError
             ? error.outcome
             : undefined;
-        if (!how) return;
-        const target = agentRef.current;
-        if (how === "unsent")
+        if (how === "unsent") {
+          const target = agentRef.current;
           target.setMessages(
             target.messages.filter(({ id }) => id !== words.id),
           );
-        failed(how);
+          failed(how);
+          return;
+        }
+        // It may be at it: asked as of any other message, so that what is typed next waits for that turn.
+        void askTaken(channel.id, { ids: [words.id], since: at }).then(
+          (answer) => {
+            if (answer.taken.includes(words.id))
+              onSettled({
+                taken: [words.id],
+                missing: [],
+                running: answer.running,
+              });
+            else if (how) failed(how);
+          },
+          () => {
+            if (how) failed(how);
+          },
+        );
       });
     },
-    [sayKept],
+    [channel.id, onSettled, sayKept],
   );
 
   /**
