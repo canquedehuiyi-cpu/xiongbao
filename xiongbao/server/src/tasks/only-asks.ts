@@ -35,7 +35,7 @@ const ACTS = [
   "把|然[后後](?!再?[查看核告])|[列出][一个個份张張套]|列(?![表车車])|[将將](?![来來近要会會])|替|[让讓]|假",
   "[帮幫](?![我忙你]{0,2}(?:[查看瞧]|核|[对對]比|比|登|打[开開]|[进進]|去|到|推|介|解))",
   "[给給](?!我?(?:[查看算]|[说說讲講]{2}|推|介|解))",
-  "告[诉訴知](?!我)|[和跟向对對][^，我]{1,10}?(?:[说說讲講]|[汇匯][报報]|解[释釋]|道歉)(?<!向(?:用户|本人)[汇匯][报報])",
+  "告[诉訴知](?!我)|[和跟向对對][^，我]{1,10}?(?:[说說讲講聊谈談]|[汇匯][报報]|解[释釋]|道歉)(?<!向(?:用户|本人)[汇匯][报報])",
   "[说說讲講][一]?[声聲]|(?<![请請想])[问問](?![题題你您])|喊|叫|通知(?!我)|提醒|[转轉](?![化速])|[联聯][系繫]|[电電][话話][给給联聯]|打[电電][话話]",
   "取消|撤|重置|屏蔽|接受|[审審](?!核[中的])|作[废廢]|[上下][架线線]|下[单單载載]|[开開](?![门門始业業放支销銷店])|[关關](?![于於注系係联聯门門])|注[册冊]",
   "退|[换換](?!算)|同意|通[过過](?!率)|批|拒|[驳駁]|催|[订訂](?![单單])|[预預][约約订訂定]|[买買](?!家)|[购購](?!物)|[进進](?:[点點几幾一两兩]|[货貨])|采[购購]",
@@ -44,8 +44,13 @@ const ACTS = [
   "[发發](?![现現生展薪布])|[发發]布(?![会會])|寄|送(?![达達])|(?<![收几幾])回(?![头頭来來去到])|(?<![差好中新])[评評](?![分价價论論级級])|[点點](?![钟鐘半0-9一二三四五六七八九十左前以之评評])(?<![扣几幾0-9一二三四五六七八九十两兩零半早晚整重地差网網缺优優]点|[几幾0-9一二三四五六七八九十两兩零半早晚整重地差网網缺优優]點)",
   "[处處]理|解[决決]|[办辦](?![公法])|搞|弄|做|作(?![用息为為])|[写寫]|[画畫]|建(?![议議])|[编編](?![号號])|拟|[擬]|整理|[汇匯彙][总總]|合并|合併|[归歸]|分析|翻",
   "核[销銷]|[确確][认認]收|印(?!店)|[扫掃]|(?<!登)[录錄](?![取用])|拍|截(?![止至])|保存|(?<![库庫])存(?![货貨款量在])|[备備]份|安[装裝排]|[运運]行|停(?![车車])|恢[复復]|投|接[单單]|派|[补補]|拷|抄|抠|[贴貼]|挂|放(?![假心])|[记記](?![得录錄者])|留(?!意)|留意|盯|[变變]成|生成|制|[设設][计計]",
+  "打[^，几幾]{0,3}折|[隐隱]?藏|[冻凍]|[启啟]|(?<![大])[约約](?![定多莫数數0-9几幾])|踢|[赶趕]|延|推[迟遲后後]|砍|(?<!折)扣(?![点點多率])|解散|[结結][账賬帐帳清]|[锁鎖]|(?<![日年月订])[冲沖](?!突)|掐|艾特|@",
   "来[几幾一两兩点點份]|要[几幾一两兩份个個]|[几幾一两兩]份|拿(?![到])|[选選]|挑|就(?![是在有])|都(?=[^，]{0,4}了$|[过過]了)|[顺順][便手](?![查看问問告说說])|[并並](?![且不告向说說查看])",
 ].join("|");
+/** 问完紧接着叫它动手，动手的字没列到：「哪几个群没人说话了散掉」「谁占着会议室占一下」。 */
+const TAIL = new RegExp(
+  `(?:${QUESTION.source}).*(?:(?<![没沒]有)掉|出去|(?<![查看瞧核对對说說讲講问問比])一下|一半)[吗嗎]?[？?]*$`,
+);
 /** 动手的那几个字后面常跟着的，算在一起。 */
 const DONE_TO =
   "(?:款|[货貨]|[单單]|票|信|[复復]|消|架|置|[门門]|名|出[来來去]?|完|好|成|到|上)?";
@@ -59,6 +64,8 @@ const STATE = new RegExp(
   "g",
 );
 const ACT = new RegExp(ACTS);
+/** 「能帮我……吗」：里面的动作是叫它做的，不是说已经怎么样了。 */
+const ASKS_HELP = /^[你您]?(?:能|可以|可不可以|[会會])(?:不能)?[帮幫替]/;
 
 /** 英文的问句，看开头；「How about …」「Are you able to …」是叫它做。 */
 const EN_QUESTION =
@@ -70,6 +77,10 @@ const EN_GOES =
   /^(?:please )?(?:(?:log|sign) ?in(?: to (?:the |our |my )?[\w ]{1,30})?|(?:open|go to) (?:the |our |my )?(?:[\w]+ ){0,2}(?:site|website|page|backend|admin|dashboard|portal|store|shop|inbox|mailbox|app))$/i;
 const EN_ACT =
   /\b(?:send|e-?mail|give|get me|forward|share|attach|put|make|create|build|write|draft|export|download|upload|fill|add|change|update|delete|remove|reply|respond|answer (?:them|every|all)|post|publish|buy|pay|book|renew|cancel|click|press|submit|save|print|scan|record|take|draw|design|prepare|generate|compile|organi[sz]e|convert|turn|need|want|refund|approve|reject|accept|restock|reorder|order (?:\d|some|more|the|a|an|it|them)|ship (?:it|them|the)|call|message|text|ask|remind|invite|notify|schedule|set|fix|move|copy|pull|push|sync|translate|then|let (?!me know)|tell (?!me)|do it|go ahead|apply|enable|disable|activate|start|stop|pause|resume|close|lower|raise|increase|reduce|redeem|transfer|wake|every(?:one)?|handle|resolve|clear|mark|sign (?!in)|list (?:it|them))\b/i;
+
+/** 英文的叫它去看，后面又接着一件不是看的：「Check who hasn't signed and chase them」。 */
+const EN_MORE =
+  /\b(?:and|then|also)\b(?! (?:how|what|who|whose|when|where|which|why|whether|if|check|see|find out|tell me|let me know|compare)\b)/i;
 
 /** 说到一样东西：表、文件、单据、图。 */
 const THING =
@@ -105,14 +116,20 @@ function asks(part: string): boolean {
     // 问句里的动作说的是别人做没做；后面又接着一件的才是叫它做。
     if (EN_QUESTION.test(part))
       return !/\b(?:and|then|also|so|if|please)\b/i.test(part.slice(3));
-    return EN_LOOK.test(part) && !EN_ACT.test(part);
+    const look = EN_LOOK.exec(part);
+    return (
+      look !== null &&
+      !EN_ACT.test(part) &&
+      !EN_MORE.test(part.slice(look[0].length))
+    );
   }
   const rest = part.replace(GOES, "");
   // 「登录后台……看看」：中间还有话的，那是叫它先做一件事。
   if (rest !== part && LOOK.test(rest) && !LOOKS_NEXT.test(rest)) return false;
   return (
     (QUESTION.test(rest) || LOOK.test(rest)) &&
-    !ACT.test(rest.replace(STATE, " ")) &&
+    !ACT.test(ASKS_HELP.test(rest) ? rest : rest.replace(STATE, " ")) &&
+    !TAIL.test(rest) &&
     !EN_ACT.test(rest)
   );
 }

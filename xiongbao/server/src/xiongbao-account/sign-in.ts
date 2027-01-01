@@ -32,6 +32,7 @@ import {
   xiongbaoAccountLinks,
 } from "../db/schema";
 import { TEAM_TENANT } from "../db/schema/tenant";
+import { isAccessRevoked } from "../tenant/access";
 import { asPlatform, runAsTenant } from "../tenant/context";
 import {
   configureQueuedSignIn,
@@ -391,9 +392,9 @@ async function cutSince(
 }
 
 /**
- * 凭 `via` 做的一件活，收下以后断开了没有，后来又恢复的也算：做着做着要排到同事的电脑上时问，那里看不见他的账号。
- * 断开以后才收下的，只有写明凭熊宝账号的不做；看不出凭什么的（从队列里领来的群组一轮、批准过的一步）多半是他用原来的登录
- * 交代的，照做。
+ * 凭 `via` 做的一件活，收下以后断开了没有，后来又恢复的也算：做着做着要排到同事的电脑上时问，那里看不见他的账号。整个人
+ * 停着的（停用、注销）一律不做。断开以后才收下的，写明凭熊宝账号的不做；看不出凭什么的（从队列里领来的群组一轮、批准过的
+ * 一步）多半是他用原来的登录交代的，照做，原来的登录也关着的除外。
  */
 export async function cutSinceAsked(
   userId: string,
@@ -401,10 +402,13 @@ export async function cutSinceAsked(
 ): Promise<boolean> {
   const { database } = state;
   const since = workSince();
-  if (!database || (via === "own" && !(await ownAlsoEnds(userId))))
-    return false;
+  if (!database) return false;
+  if (await isAccessRevoked(database, userId)) return true;
+  const everyWay = await ownAlsoEnds(userId);
+  if (via === "own" && !everyWay) return false;
   return (
-    (via !== "unknown" && (await accountCut(database, userId)) === true) ||
+    ((via !== "unknown" || everyWay) &&
+      (await accountCut(database, userId)) === true) ||
     (await cutSince(database, userId, since))
   );
 }

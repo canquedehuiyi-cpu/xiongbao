@@ -1897,9 +1897,11 @@ async function reviewTrackedCard(
  * link, file path or line not twice.
  */
 export function mergeDeliverables(
-  held: DeliverableRef | undefined,
+  before: DeliverableRef | undefined,
   added: DeliverableRef,
 ): DeliverableRef {
+  // 「只答了一段话，还没有做完」 said of an earlier turn is no longer so.
+  const held = before?.wordsOnly ? undefined : before;
   const unique = <T>(items: T[], key: (item: T) => string) => {
     const seen = new Set<string>();
     return items.filter((item) => {
@@ -1909,7 +1911,9 @@ export function mergeDeliverables(
       return true;
     });
   };
-  const both = <K extends Exclude<keyof DeliverableRef, "kind">>(key: K) =>
+  const both = <K extends Exclude<keyof DeliverableRef, "kind" | "wordsOnly">>(
+    key: K,
+  ) =>
     [...(held?.[key] ?? []), ...(added[key] ?? [])] as NonNullable<
       DeliverableRef[K]
     >;

@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, expect, test } from "bun:test";
+import { afterAll, beforeAll, expect, setSystemTime, test } from "bun:test";
 import { randomUUID } from "node:crypto";
 import {
   AbstractAgent,
@@ -569,30 +569,39 @@ test("回话没有人读了，那一轮早做完了：不会一直说还在跑",
   }
 }, 15_000);
 
-test("话在路上就按了停止：员工不会开始，说没收到，可以重新发", async () => {
-  const who = await person();
-  const { called, loading, post, stop, close } = page(who);
-  try {
-    const open = Promise.withResolvers<void>();
-    loading.until = open.promise;
-    const words = said("把报价发给客户");
-    const sent = post([words]);
-    await until(async () => (await ask(who, [words.id]))?.running === true);
-    // 读名单的只有前一句卡着，停止这个请求不卡。
-    loading.until = Promise.resolve();
-    expect(await stop()).toMatchObject({ stopped: true });
-    open.resolve();
-    await sent;
-    await until(async () => (await ask(who, [words.id]))?.running === false);
-    expect(called).toEqual([]);
-    // 停的是那一句，不是这段对话：重新发的照样做。
-    const again = said("把报价发给客户");
-    await post([again]);
-    expect(called).toEqual([again.id]);
-  } finally {
-    close();
-  }
-}, 15_000);
+test.each([
+  ["马上", 0],
+  ["过了一分多钟", 70_000],
+])(
+  "话在路上就按了停止，员工%s才准备好：不会开始，说没收到，可以重新发",
+  async (_when, later) => {
+    const who = await person();
+    const { called, loading, post, stop, close } = page(who);
+    try {
+      const open = Promise.withResolvers<void>();
+      loading.until = open.promise;
+      const words = said("把报价发给客户");
+      const sent = post([words]);
+      await until(async () => (await ask(who, [words.id]))?.running === true);
+      // 读名单的只有前一句卡着，停止这个请求不卡。
+      loading.until = Promise.resolve();
+      expect(await stop()).toMatchObject({ stopped: true });
+      setSystemTime(Date.now() + later);
+      open.resolve();
+      await sent;
+      await until(async () => (await ask(who, [words.id]))?.running === false);
+      expect(called).toEqual([]);
+      // 停的是那一句，不是这段对话：重新发的照样做。
+      const again = said("把报价发给客户");
+      await post([again]);
+      expect(called).toEqual([again.id]);
+    } finally {
+      setSystemTime();
+      close();
+    }
+  },
+  15_000,
+);
 
 test("那一轮已经做完，只是回话还没读完：按停止，答的是没有在跑的，不说停下了", async () => {
   const who = await person();

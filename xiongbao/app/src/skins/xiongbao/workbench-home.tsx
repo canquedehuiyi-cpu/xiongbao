@@ -56,6 +56,7 @@ import {
 import { offeredIn, useNavigationEdition } from "@/lib/navigation";
 import { shows, useSettingsAudience } from "@/lib/settings/audience";
 import { type BotTask, taskListQueryOptions } from "@/lib/tasks/queries";
+import { wordsOnlyOf } from "@/lib/tasks/words-only";
 import { cn } from "@/lib/utils";
 import { workbenchTasksQueryOptions } from "@/lib/workbench/queries";
 import {
@@ -853,7 +854,9 @@ export function WorkbenchHome({ now: fixedNow }: { now?: Date } = {}) {
         : undefined,
     toAccept: toAccept?.map((task) => ({
       key: task.id,
-      text: `${doing(task)} 已提交「${task.title}」，待验收`,
+      text: wordsOnlyOf(task.deliverableRef)
+        ? `${doing(task)} 只答了一段话「${task.title}」，待你看够不够`
+        : `${doing(task)} 已提交「${task.title}」，待验收`,
       link: taskLink(task, true),
       count: 1,
     })),

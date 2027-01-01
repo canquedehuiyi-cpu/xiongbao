@@ -504,8 +504,16 @@ export function createDeviceChannel(options?: {
             const asker =
               origin?.actorId === target.tenantId ? undefined : origin?.actorId;
             const askedWith = asker ? await arrangedNow(asker) : undefined;
-            if (asker && askedWith && (await cutSinceAsked(asker, askedWith)))
-              throw new DeviceDeliveryError(ASKED_ACTION_CUT, false);
+            if (asker && askedWith && (await cutSinceAsked(asker, askedWith))) {
+              // One that was sent before, and may have been done, is answered as what became of it, below.
+              const before = (await queue.receipt(target, key))?.state;
+              if (
+                before !== "completed" &&
+                before !== "unknown" &&
+                before !== "failed"
+              )
+                throw new DeviceDeliveryError(ASKED_ACTION_CUT, false);
+            }
             await queue.enqueue(target, {
               key,
               action,

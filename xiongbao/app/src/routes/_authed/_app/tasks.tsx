@@ -53,6 +53,7 @@ import {
   type FollowedFields,
   isFollowed,
 } from "@/lib/tasks/delivery";
+import { wordsOnlyOf } from "@/lib/tasks/words-only";
 import { cn } from "@/lib/utils";
 import { wakerGroupsQueryOptions } from "@/lib/waker-groups/queries";
 import { useSkinId } from "@/skins/store";
@@ -868,6 +869,8 @@ export function deliverableSummary(ref: unknown): string | null {
       notes?: unknown;
     };
   if (kind !== "deliverable") return null;
+  const onlyWords = wordsOnlyOf(ref);
+  if (onlyWords) return onlyWords;
   const titles = Array.isArray(components)
     ? [
         ...new Set(

@@ -191,6 +191,11 @@ export type DeliverableComponent = {
  */
 export type DeliverableRef = {
   kind: "deliverable";
+  /**
+   * Nothing but words came of a turn its person had not helped along (`tasks/answer-only.ts`): the first
+   * of `notes` says so. Nowhere shown as work that was done before its person has looked at it.
+   */
+  wordsOnly?: true;
   components?: DeliverableComponent[];
   /** Attachment ids, as `/api/attachments/<id>` serves them. */
   attachments?: string[];

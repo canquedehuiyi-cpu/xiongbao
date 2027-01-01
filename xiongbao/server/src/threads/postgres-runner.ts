@@ -62,6 +62,7 @@ import { HELD_EVENT_COUNT, RUN_STALE_MS } from "../recovery/interrupted-runs";
 import { gotTo, mayHaveActed } from "../tasks/acted";
 import {
   answerHandedIn,
+  leftFiles,
   withAnswerAsked,
   wordsOnly,
 } from "../tasks/answer-only";
@@ -408,6 +409,8 @@ const onTheirWay = new Map<
     runId: string;
     /** The runner has its turn, maybe over by now: nothing a stop could still keep from starting. */
     here?: boolean;
+    /** Its person was told that it is stopped: it does not start, however long it takes to get here. */
+    stopped?: boolean;
   }>
 >();
 
@@ -429,10 +432,15 @@ export function noteOnTheirWay(
   };
 }
 
-/** The runner has the turn `runId` from here on. */
-function cameIn(threadId: string, runId: string): void {
+/** The runner has the turn `runId` from here on. True when it was stopped on its way. */
+function cameIn(threadId: string, runId: string): boolean {
+  let stopped = false;
   for (const note of onTheirWay.get(threadId) ?? [])
-    if (note.runId === runId) note.here = true;
+    if (note.runId === runId) {
+      note.here = true;
+      stopped ||= note.stopped === true;
+    }
+  return stopped;
 }
 
 function entering(threadId: string): boolean {
@@ -1218,7 +1226,7 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
        */
       const threadId = request.threadId;
       const runId = request.input.runId;
-      cameIn(threadId, runId);
+      const stoppedOnItsWay = cameIn(threadId, runId);
       // A held turn is on the list already, and may have been stopped since.
       const arriving: EnteringTurn = enteringRuns.get(threadId)?.get(runId) ?? {
         tenant,
@@ -1245,7 +1253,7 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
       const runs = enteringRuns.get(threadId) ?? new Map();
       runs.set(runId, arriving);
       enteringRuns.set(threadId, runs);
-      if (wasStoppedAhead(runId, tenant, threadId))
+      if (stoppedOnItsWay || wasStoppedAhead(runId, tenant, threadId))
         stopEntering(threadId, tenant, { runId });
       let entered = false;
       const enter = () => {
@@ -1884,20 +1892,20 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
        */
       const brokeAtComputer =
         failed && carried?.atComputer === true && !wasStopped(runId);
+      // As `passwords/resume.ts` tells it in the conversation: of this work, and of all before it.
+      const got = (ever: boolean) =>
+        runAsTenant(tenant, () =>
+          gotTo(this.database, [
+            ...askedBeforeWait(
+              request.input.messages,
+              request.input.context,
+              ever,
+            ),
+            ...toolsAsked(events),
+          ]),
+        );
       const otherRounds = async (done?: string | null) => {
         if (rounds.length === 0) return;
-        // As `passwords/resume.ts` tells it in the conversation: of this work, and of all before it.
-        const got = (ever: boolean) =>
-          runAsTenant(tenant, () =>
-            gotTo(this.database, [
-              ...askedBeforeWait(
-                request.input.messages,
-                request.input.context,
-                ever,
-              ),
-              ...toolsAsked(events),
-            ]),
-          );
         const notBegun = brokeAtComputer && (await got(false)) === "not begun";
         const earlier = notBegun && (await got(true)) === "unclear";
         for (const round of rounds)
@@ -1994,6 +2002,11 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
               mayHaveActed(this.database, events),
             ).catch(() => true));
           const undone = waiting !== undefined || (nothingToShow && onlyTalked);
+          // A step that got no answer, the approved one too, may have been done all the same: 「没有动手」 is not said then.
+          const unsure =
+            answered &&
+            onlyTalked &&
+            (leftFiles(events) || (await got(false)) === "unclear");
           // Before the card: whoever hears that it closed finds the step saying so. The card closes either way.
           if (crewRunId && note && !failed)
             await runAsTenant(tenant, () =>
@@ -2014,7 +2027,9 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
             ...(atComputer && carried?.firing ? { failed: true } : end),
             // Its person decides whether a few words were all they wanted: the card says that is all there is.
             deliverableRef:
-              answered && onlyTalked ? wordsOnly(events) : deliverableRef,
+              answered && onlyTalked
+                ? wordsOnly(events, unsure)
+                : deliverableRef,
             // A card that failed stays failed until something is done.
             ...(undone ? { keepFailed: true } : {}),
             ...(crewRunId ? { crewStep: { runId: crewRunId, undone } } : {}),
@@ -2846,8 +2861,7 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
             (note) => note.tenant === currentTenant() && !note.here,
           )
         : [];
-    for (const note of stoppedOnItsWay)
-      stopAhead(note.runId, currentTenant(), threadId);
+    for (const note of stoppedOnItsWay) note.stopped = true;
     const stoppedLocally = await super.stop({
       ...request,
       ...storeScope(request.threadId),

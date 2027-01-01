@@ -79,11 +79,15 @@ import {
   ANSWER_ASKED,
   ANSWERED_IN_FULL,
   WORDS_ONLY,
+  WORDS_UNSURE,
 } from "../src/tasks/answer-only";
 import { createDelivery } from "../src/tasks/delivery";
 import { deliveryTools } from "../src/tasks/delivery-tools";
 import { NUDGE_RUN_PREFIX } from "../src/tasks/initiator";
-import { createTaskProjector } from "../src/tasks/projector";
+import {
+  createTaskProjector,
+  type DeliverableRef,
+} from "../src/tasks/projector";
 import { asPlatform, runAsTenant } from "../src/tenant/context";
 import { NeverBeganError } from "../src/threads/one-at-a-time";
 import { PostgresAgentRunner } from "../src/threads/postgres-runner";
@@ -165,6 +169,12 @@ async function followedCard({
 }
 
 const LIMITED = "429 Too Many Requests";
+
+/** 只答了一段话的卡上写的第一句。 */
+const WORDS_SAID = new Map([
+  [WORDS_ONLY, "只有一段话"],
+  [WORDS_UNSURE, "一段话，先核对"],
+]);
 
 /** 员工每问一次模型，照着做一件：调一个工具、交一张图、问本人一句、只说一句，或者一个字不说。 */
 const SAYS = {
@@ -326,6 +336,8 @@ async function start(
     over?: string;
     /** 接着做时断了没有人会再叫它：在对话里说的话（登录请求的那一路，同一个文件）。 */
     unheard?: string;
+    /** 批准以后替他做的那个动作，答的是什么。 */
+    approvedSays?: string;
   } = { moves, played: 0, toldHow: [] };
   /** 真的做了几次：员工自己或子代理发的邮件，问本人的话，批准以后替他做的动作。 */
   const did = { 发邮件: 0, 问本人: 0, 批准的动作: 0 };
@@ -719,12 +731,12 @@ async function start(
             .from(groupTaskRuns)
             .where(eq(groupTaskRuns.id, runId))
         : [];
+      const words = card?.delivered as DeliverableRef | null | undefined;
       return {
         卡: card?.status,
         交了:
-          (card?.delivered as { notes?: string[] } | null)?.notes?.[0] ===
-          WORDS_ONLY
-            ? "只有一段话"
+          words?.wordsOnly === true
+            ? WORDS_SAID.get(words.notes?.[0] ?? "")
             : card?.delivered != null,
         ...(run ? { 流程: run.status, 写着: run.steps[0]?.error } : {}),
       };
@@ -754,7 +766,7 @@ async function start(
     }),
     executeApprovedAction: async () => {
       did.批准的动作 += 1;
-      return "发出去了";
+      return script.approvedSays ?? "发出去了";
     },
     database,
     responsibilityStore: {},
@@ -1417,6 +1429,12 @@ describe("本人没来，员工用一段话作答", () => {
       ["发邮件", "交出答复"],
       { ...DONE, 交了: false },
     ],
+    [
+      "子代理发完邮件才断，答的是没做成，又写答全了：待查收，叫他先核对",
+      ASK,
+      ["派子代理", "交出答复"],
+      { ...DONE, 交了: "一段话，先核对" },
+    ],
   ] as [string, string, Move[], Record<string, unknown>][])(
     "%s",
     async (_, ask, moves, then) => {
@@ -1441,6 +1459,18 @@ describe("本人没来，员工用一段话作答", () => {
     // 什么都没做过，自己再试，这回答全了。
     await s.carriesOn(s.answers("cancelled"));
     expect(await s.look()).toEqual(ANSWERED);
+  }, 30_000);
+
+  test("他批准的那一步没有收到结果，员工又写答全了：不说没有动手，叫他先核对", async () => {
+    const s = await start("自动任务", ["看一眼", "交出答复"], true, ASK);
+    s.script.approvedSays = JSON.stringify({
+      ok: false,
+      error: "这项操作可能已经执行，但没有收到结果。",
+      outcomeUnknown: true,
+    });
+    await s.carriesOn(s.approve);
+    expect(s.did.批准的动作).toBe(1);
+    expect(await s.look()).toEqual({ ...DONE, 交了: "一段话，先核对" });
   }, 30_000);
 
   test("他不批准，员工换个办法查到了、答全了：待查收", async () => {

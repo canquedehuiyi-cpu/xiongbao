@@ -11,8 +11,10 @@
  */
 import { type BaseEvent, EventType, type RunAgentInput } from "@ag-ui/client";
 import { FOLLOW_UP_OPENS, readFiring } from "@xiongbao/shared/routine-firing";
+import { TURN_ARTIFACTS_EVENT } from "../../../shared/turn-artifacts";
 import { textOf } from "../agents/message-text";
 import { groupAround, groupWords } from "../channels/group-transcript";
+import { cutAtCodeUnits } from "../channels/text";
 import { COMPACTION_SUMMARY_CONTEXT } from "../threads/context-usage";
 import { namesAct, namesThing, onlyAsks } from "./only-asks";
 import type { DeliverableRef } from "./projector";
@@ -53,18 +55,46 @@ export const WORDS_ONLY =
   "员工接着做的这一轮只答了一段话，没有动手，也没有交文件。要的不只是一句答复的话，这件活还没有做完。";
 const SHOWN = 1_000;
 
-/** 这段话当成果时，卡上写的：{@link WORDS_ONLY}，再是它说的话。 */
-export function wordsOnly(events: readonly BaseEvent[]): DeliverableRef {
+/**
+ * 说不准有没有动过手时写的：批准过的一步、这一轮里的一步没有等到答复，或者电脑上多了文件。这时不能说「没有动手」，他照着再
+ * 交代一遍就做了两次。
+ */
+export const WORDS_UNSURE =
+  "员工接着做的这一轮只答了一段话。这件活里有的步骤可能已经做了，或者留下了文件，这里没有写全：要重新交代以前，请先到对话里核对。";
+
+/** 这一轮结束时，电脑上有新的或改过的文件（服务器自己查的）。 */
+export const leftFiles = (events: readonly BaseEvent[]): boolean =>
+  events.some((event) => {
+    const { type, name, value } = event as BaseEvent & {
+      name?: unknown;
+      value?: { files?: unknown };
+    };
+    return (
+      type === EventType.CUSTOM &&
+      name === TURN_ARTIFACTS_EVENT &&
+      Array.isArray(value?.files) &&
+      value.files.length > 0
+    );
+  });
+
+/** 这段话当成果时，卡上写的：{@link WORDS_ONLY}，说不准的写 {@link WORDS_UNSURE}，再是它说的话。 */
+export function wordsOnly(
+  events: readonly BaseEvent[],
+  unsure = false,
+): DeliverableRef {
   const said = linesOf(lastWordsOf(events))
     .filter((line) => !isHandIn(line))
     .join("\n");
   return {
     kind: "deliverable",
+    wordsOnly: true,
     components: [],
     attachments: [],
     notes: [
-      WORDS_ONLY,
-      said.length > SHOWN ? `${said.slice(0, SHOWN)}……全文在对话里` : said,
+      unsure ? WORDS_UNSURE : WORDS_ONLY,
+      said.length > SHOWN
+        ? `${cutAtCodeUnits(said, SHOWN)}……全文在对话里`
+        : said,
     ],
   };
 }

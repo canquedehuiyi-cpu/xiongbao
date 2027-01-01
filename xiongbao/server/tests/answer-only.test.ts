@@ -5,6 +5,7 @@
 import { describe, expect, test } from "bun:test";
 import { type BaseEvent, EventType, type Message } from "@ag-ui/client";
 import { frameFiring } from "@xiongbao/shared/routine-firing";
+import { TURN_ARTIFACTS_EVENT } from "../../shared/turn-artifacts";
 import { wakeUpInstruction } from "../src/agents/wake-up";
 import { groupFraming, groupTurnMessage } from "../src/channels/group";
 import { handedOn } from "../src/channels/group-transcript";
@@ -12,7 +13,9 @@ import {
   ANSWER_ASKED,
   ANSWERED_IN_FULL,
   answerHandedIn,
+  leftFiles,
   WORDS_ONLY,
+  WORDS_UNSURE,
   withAnswerAsked,
   wordsOnly,
 } from "../src/tasks/answer-only";
@@ -286,6 +289,36 @@ How much does it cost to ship to Shanghai?
 How do I add a product?`;
 /** 要一样东西、要动手的；答应一声、没说清是什么的也在内。 */
 const WANTING = `
+看看哪款卖不动打个八折
+看看有没有骂人的评论隐藏掉
+查一下哪几个账号离职了冻结一下
+看看哪条广告最烧钱掐了
+看看服务器是不是卡住了重启一下
+查一下王总下周什么时候有空约个饭
+查一下三号会议室有没有人占一下
+看看直播间谁在捣乱踢出去
+看看那几张优惠券哪天到期延长一周
+看看明天的会能不能推迟半小时
+看看广告预算还剩多少砍一半
+查一下今天谁没打卡扣他半天工资
+查一下哪几个群没人说话了解散掉
+看看购物车里哪件降价了结账
+查一下昨天谁没来上班跟他聊聊
+Check which ads are losing money and kill them
+Check whether the AC is on and switch it off
+Check who hasn't signed yet and chase them
+Check my phone balance and top it up with 50
+See who is in the waiting room and admit them
+Look up the cheapest flight to Shanghai and grab it
+Tell me how many leads came in and assign them to Tom
+看看哪些商品过季了隐藏
+查一下谁欠费了锁掉账号
+看看群里谁没确认艾特一下
+看看这笔账平不平冲一下
+Check which listings are sold out and hide them
+Look at the queue and prioritize the VIPs
+Find out who hasn't paid and charge them
+See which coupons are unused and extend them
 登录京东，把上个月的发票发我
 登录后台，截个屏发我
 登录后台录个屏发我
@@ -920,8 +953,10 @@ describe("要的不只是一句答复，写了也不算", () => {
 });
 
 test("算交了的，卡上写明只有一段话，再是它说的：要的是不是只有这些，由本人看", () => {
-  expect(wordsOnly([...says("我先看看。"), ...says(HANDED_IN)])).toEqual({
+  const spoken = [...says("我先看看。"), ...says(HANDED_IN)];
+  expect(wordsOnly(spoken)).toEqual({
     kind: "deliverable",
+    wordsOnly: true,
     components: [],
     attachments: [],
     notes: [WORDS_ONLY, `${ANSWER}\n${CHECKED}`],
@@ -929,6 +964,34 @@ test("算交了的，卡上写明只有一段话，再是它说的：要的是�
   const long = wordsOnly(says("长".repeat(5_000))).notes?.[1] ?? "";
   expect(long.length).toBeLessThan(1_100);
   expect(long).toEndWith("全文在对话里");
+  // 正好断在一个表情中间：半个字存不进数据库，卡就停在原来的样子。
+  for (const lead of [998, 999, 1_000])
+    expect(
+      wordsOnly(
+        says(`${"长".repeat(lead)}😀后面还有`),
+      ).notes?.[1]?.isWellFormed(),
+    ).toBe(true);
+  // 说不准有没有动过手：不说「没有动手」，叫他先核对。
+  const [unsure, same] = wordsOnly(spoken, true).notes ?? [];
+  expect(unsure).toBe(WORDS_UNSURE);
+  expect(unsure).not.toContain("没有动手");
+  expect(unsure).toContain("核对");
+  expect(same).toBe(`${ANSWER}\n${CHECKED}`);
+});
+
+test("这一轮结束时电脑上多了文件：看得出来", () => {
+  const files = (...paths: string[]) =>
+    [
+      ...says(HANDED_IN),
+      {
+        type: EventType.CUSTOM,
+        name: TURN_ARTIFACTS_EVENT,
+        value: { files: paths.map((path) => ({ path })) },
+      },
+    ] as BaseEvent[];
+  expect(leftFiles(files("reports/订单.xlsx"))).toBe(true);
+  expect(leftFiles(files())).toBe(false);
+  expect(leftFiles(says(HANDED_IN))).toBe(false);
 });
 
 test("告诉员工的话加在说明里，原来的说明和对话都不动；用不上了就拿掉", () => {

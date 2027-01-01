@@ -5,6 +5,7 @@ import { cleanup, render } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { agentKeys } from "@/lib/agents/queries";
 import { evidenceOf } from "@/lib/tasks/delivery";
+import { wordsOnlyOf } from "@/lib/tasks/words-only";
 import {
   AttentionRegion,
   deliverableSummary,
@@ -250,4 +251,18 @@ test("board deliverable label renders for a ref with only links", () => {
     deliverableSummary({ kind: "deliverable", attachments: ["a", "b"] }),
   ).toBe("产出：2 个附件");
   expect(deliverableSummary({ kind: "deliverable" })).toBeNull();
+});
+
+test("只答了一段话的：照写只有这些、要先核对什么，不数成几条结论", () => {
+  const only = "员工接着做的这一轮只答了一段话，没有动手，也没有交文件。";
+  const ref = {
+    kind: "deliverable",
+    wordsOnly: true,
+    components: [],
+    attachments: [],
+    notes: [only, "明天晴。"],
+  };
+  expect(deliverableSummary(ref)).toBe(only);
+  expect(wordsOnlyOf({ ...ref, wordsOnly: undefined })).toBeNull();
+  expect(wordsOnlyOf(null)).toBeNull();
 });

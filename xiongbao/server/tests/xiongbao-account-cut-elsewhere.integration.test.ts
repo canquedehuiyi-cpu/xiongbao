@@ -58,6 +58,7 @@ async function away(asker: Person, owner: Person) {
     afterFlush: (which) => results.announce(which),
   });
   const ran: string[] = [];
+  let connection = "";
   return {
     target,
     ran,
@@ -67,17 +68,18 @@ async function away(asker: Person, owner: Person) {
       via: SignedInWith,
       actorId = asker.id,
       until?: Promise<void>,
+      key?: string,
     ) =>
       withWorkSignIn(actorId, via, async () => {
         await until;
         return computerActionOrigin.run(
           { botId: owner.bot, actorId, threadId },
-          () => channel.dispatch(target, "exec", { command }),
+          () => channel.dispatch(target, "exec", { command }, undefined, key),
         );
       }),
     /** 电脑开了：排着的都发给它，做完、说完才答。 */
     open: async () => {
-      channel.attach(target, {
+      connection = channel.attach(target, {
         send(raw) {
           const { id, type, payload } = JSON.parse(raw);
           if (type !== "action") return;
@@ -96,6 +98,8 @@ async function away(asker: Person, owner: Person) {
         await Bun.sleep(20);
       await results.announce(target);
     },
+    /** 电脑又关了。 */
+    close: () => channel.detach(connection),
     /** 他自己的对话里说作废了的几句；等到有这么多句为止。 */
     dropped: async (enough: number) => {
       for (let tries = 0; ; tries += 1) {
@@ -194,6 +198,48 @@ test.each([
     }
   },
 );
+
+test.each([
+  ["只有熊宝账号的人，看不出凭什么登录的", false, false, "unknown"],
+  ["只有熊宝账号的人，写明凭熊宝账号的", false, false, "xiongbao"],
+  ["只留熊宝账号登录，绑着的人，看不出凭什么登录的", true, true, "unknown"],
+] as const)(
+  "整个人停着时才要排到同事电脑上的一步，%s：不收",
+  async (_who, accountOnly, bound, via) => {
+    setUp(accountOnly);
+    try {
+      const [asker, owner] = [
+        await person({ bound }),
+        await person({ bound: true }),
+      ];
+      const at = await away(asker, owner);
+      await asker.cut();
+      // 断开以后才领到的也一样：他一处都进不来，不会是他用原来的登录交代的。
+      await expect(at.ask("echo cut", via)).rejects.toThrow(ASKED_ACTION_CUT);
+      await at.open();
+      expect(at.ran).toEqual([]);
+    } finally {
+      setUp();
+    }
+  },
+);
+
+test("断开以前已经做过的一步，断开以后同一个编号又来一次：照它的结果答，不说没有执行", async () => {
+  const [asker, owner] = [
+    await person({ bound: true }),
+    await person({ bound: true }),
+  ];
+  const at = await away(asker, owner);
+  const again = (key: string) =>
+    at.ask(`echo ${key}`, "xiongbao", asker.id, undefined, key);
+  await again("done");
+  await at.open();
+  expect(at.ran).toEqual(["echo done"]);
+  at.close();
+  await asker.cut();
+  expect(await again("done")).toEqual({ exitCode: 0, stdout: "做了" });
+  await expect(again("new")).rejects.toThrow(ASKED_ACTION_CUT);
+});
 
 test("同事自己断开：别人请他的员工做的，凭什么登录请的不算数，照旧按看不出的作废", async () => {
   const [asker, owner] = [
