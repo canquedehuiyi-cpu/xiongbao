@@ -4,6 +4,8 @@
  */
 import { describe, expect, test } from "bun:test";
 import { type BaseEvent, EventType, type Message } from "@ag-ui/client";
+import { PUT_TO } from "@xiongbao/shared/handoff-markers";
+import { answerToQuestion } from "@xiongbao/shared/question-answer";
 import { frameFiring } from "@xiongbao/shared/routine-firing";
 import { TURN_ARTIFACTS_EVENT } from "../../shared/turn-artifacts";
 import { wakeUpInstruction } from "../src/agents/wake-up";
@@ -942,6 +944,44 @@ describe("要的不只是一句答复，写了也不算", () => {
       handedOver("@小王 你看看剩下几单", "没付款的订单要取消，我取消了一半。"),
     ).toBe(false);
   });
+
+  test.each([
+    "发给谁？",
+    "发给谁？\n1. 张三\n2. 李四",
+    "邮件里写着：\n\n「请付款」\n\n要付吗？",
+  ])(
+    "群组里隔了一句别的才答员工的提问，接着的还是问的那件活：%j",
+    (question) => {
+      const inGroup = (id: string, said: string) =>
+        groupTurnMessage(
+          `group-user:${id}`,
+          `${groupFraming("小王", ["小李"])}\n\n${said}`,
+          [],
+        );
+      const messages = [
+        inGroup("1", "把订单登记到台账，再把合同发出去"),
+        {
+          id: "a",
+          role: "assistant",
+          toolCalls: [
+            {
+              id: "c",
+              type: "function",
+              function: {
+                name: "ask_person",
+                arguments: JSON.stringify({ question }),
+              },
+            },
+          ],
+        },
+        { id: "t", role: "tool", toolCallId: "c", content: PUT_TO },
+        inGroup("2", "今天几号？"),
+        { id: "a2", role: "assistant", content: "1 月 1 日。" },
+        inGroup("3", answerToQuestion(question, "张三")),
+      ] as Message[];
+      expect(whereWorkBegan(messages)).toBe(0);
+    },
+  );
 
   test("几段内容里的字也看，附了东西的也当要", () => {
     const image = { type: "image", source: {} };

@@ -8,15 +8,13 @@
  * 的地方不能靠它说死：以前动过手的，只说「这次交代的还没开始」，不说「什么都没有改动」（`passwords/resume.ts` 的 `notBegun`）。
  */
 import type { Message } from "@ag-ui/client";
+import { splitAnswer } from "@xiongbao/shared/question-answer";
 import { FOLLOW_UP_OPENS, readFiring } from "@xiongbao/shared/routine-firing";
 import { REPLY_TO_GO_ON } from "@xiongbao/shared/turn-notices";
 import { askedPerson } from "../agents/ask-end";
 import { textOf } from "../agents/message-text";
 import { groupWords } from "../channels/group-transcript";
 import { acceptedDelivery } from "./delivery-end";
-
-/** 员工的提问和本人的回答拼在一条里：`approvals/questions.ts` 的 `questionResponseMessage`，群组里也这样拼。 */
-const ANSWERING = /^In response to your question: [^\n]*\n\n/;
 
 export const resultOf = (content: unknown): string =>
   typeof content === "string" ? content : JSON.stringify(content);
@@ -90,15 +88,16 @@ export function whereWorkBegan(messages: readonly Message[]): number {
   messages.forEach((message, at) => {
     if (message.role === "user") {
       const whole = groupWords(textOf(message.content)).trim();
-      const asked = ANSWERING.exec(whole)?.[0] ?? "";
-      const words = whole.slice(asked.length).trim();
+      // 答员工提问的那一条，前面抄着问题，群组里也这样拼。
+      const answered = splitAnswer(whole);
+      const words = (answered?.answer ?? whole).trim();
       const firing = readFiring(words);
       const fired =
         firing !== null || /^(?:heartbeat|check-in):/.test(message.id);
       const same =
         open ||
         questioned ||
-        asked !== "" ||
+        answered !== null ||
         ANSWER.test(message.id) ||
         // 到点交代的每次的话都一样，每次都是新的一件，上一次没说完的除外。
         (!fired &&
