@@ -459,6 +459,7 @@ export function createWechatInbound(deps: WechatInboundDeps) {
       await deps.wechat.setLastAgent(account.id, agent.id);
       // 关停已经开始、这一轮还没开：抛出去，去重记录拿掉、游标不存，重启后这条完整重来。
       signal.throwIfAborted();
+      const signed = (line: string) => `【${agent.name}】${line}`;
       // 前一件还没做完、这条排着等：轮询器这就去收下一条。选人提示先关好，免得做完时把后来新开的关掉。
       let waited: Promise<void> | undefined;
       const result = await deps.router
@@ -474,6 +475,7 @@ export function createWechatInbound(deps: WechatInboundDeps) {
               .catch((error) => logFailure("wechat-picks-left-open", error))
               .then(onWaiting);
           },
+          acknowledge: (line) => reply(signed(line)),
         })
         .catch((error) => {
           // 轮询器已经走了，没有谁会重来：告诉本人。
@@ -484,7 +486,6 @@ export function createWechatInbound(deps: WechatInboundDeps) {
       // `converse` 返回了（不论结果）才关选人提示：它在记收件箱前抛错时提示还开着，重试这条「数字」
       // 照样按搁置的原文开一轮。之后再重试，「数字」交给刚记下的员工，`delivery_inbox` 按这条消息的 ID 挡住。
       await (waited ?? closePicks());
-      const signed = (line: string) => `【${agent.name}】${line}`;
       switch (result.kind) {
         case "duplicate":
         // 微信不做连发合并；这里是还等着前一件的时候，服务停了（由队列接着做、另外回），或者本人叫停了（叫停的那句答他）。

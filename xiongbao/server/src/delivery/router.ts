@@ -167,6 +167,16 @@ function stoppedLine(
   return lines.join("\n");
 }
 
+/** 前一件还没做完，这一句排上了：先回他一句，不叫他以为没人听见。 */
+const QUEUED = "收到，做完手上这件就做。";
+/** 他要的要是「先别做了」，等着就晚了：聊天软件里没有停止键，说给他听。群里的「停下」不算叫停，不说。 */
+const QUEUED_OR_STOP = `${QUEUED}要都停下，就回「停下」。`;
+/** 回过他「做完就做」，轮到时却进不去这段对话了。 */
+const NOT_BEGUN = "现在进不去这段对话，这句没有开始。";
+
+/** 先回的那一句卡在路上：答复最多为它等这么久。 */
+const QUEUED_WITHIN_MS = 15_000;
+
 /** 等着开工的一批，隔多久看一次对话空出来没有。 */
 const LOOK_AGAIN_MS = 1_000;
 
@@ -342,16 +352,16 @@ export function createDeliveryRouter(deps: {
         error: error instanceof Error ? error.name : "UnknownError",
       }),
     );
-  /** 本人在 `id` 以前说的，还有没做完的吗。问不到就当还有，过会儿再问。 */
+  /** 本人在 `id` 以前说的，还有没做完的吗。答 `unknown` 是问不到：就当还有，过会儿再问。 */
   async function stillAtWork(
     scope: DeliveryScope,
     id: string,
-  ): Promise<boolean> {
+  ): Promise<boolean | "unknown"> {
     try {
       return (await deps.waiting?.goingOn(scope, id)) ?? false;
     } catch (error) {
       failedStep("delivery-own-work-unread", id)(error);
-      return true;
+      return "unknown";
     }
   }
   /** 这句话不能开工了，为什么：本人进不去这段对话了，或者它来的那个聊天软件断开了、换了人。 */
@@ -360,15 +370,22 @@ export function createDeliveryRouter(deps: {
   ): Promise<string | undefined> {
     if (!(await deps.authoriseScope(from)))
       return "Conversation access has been revoked.";
-    if (!from.bindingId) return undefined;
-    const binding = await deps.store.binding(from.bindingId);
-    return !binding?.enabled ||
-      binding.ownerUserId !== from.ownerUserId ||
-      binding.channelId !== from.channelId ||
-      binding.agentId !== from.agentId ||
-      binding.threadId !== from.threadId
-      ? "The source connection changed or was disconnected."
-      : undefined;
+    return !from.bindingId || (await connected({ ...from, id: from.bindingId }))
+      ? undefined
+      : "The source connection changed or was disconnected.";
+  }
+  /** 它来的那个聊天软件还连着，连的也还是他这段对话。 */
+  async function connected(
+    from: DeliveryScope & { id: string },
+  ): Promise<boolean> {
+    const binding = await deps.store.binding(from.id);
+    return (
+      binding?.enabled === true &&
+      binding.ownerUserId === from.ownerUserId &&
+      binding.channelId === from.channelId &&
+      binding.agentId === from.agentId &&
+      binding.threadId === from.threadId
+    );
   }
   /** `id` 那一轮真的开始了：不再算等着的，`over`：出队。正要开始的那一会儿里本人叫了停的，马上停下。 */
   async function began(
@@ -404,6 +421,8 @@ export function createDeliveryRouter(deps: {
       signal: AbortSignal;
       /** 确定要等的时候叫一次：它在队里留着，收它来的那一头可以接着收下一条。 */
       onWaiting?: () => void;
+      /** 前面确实还有没做完的（不是没问到）。每看见一次叫一次。 */
+      onBusy(): void;
     },
     start: (pieces: Said[], onStarted: () => void) => Promise<ConverseResult>,
   ): Promise<ConverseResult | undefined> {
@@ -431,8 +450,11 @@ export function createDeliveryRouter(deps: {
     try {
       for (;;) {
         let neverFree = false;
-        while (await stillAtWork(binding, id)) {
+        for (;;) {
+          const atWork = await stillAtWork(binding, id);
+          if (!atWork) break;
           wait();
+          if (atWork === true) batch.onBusy();
           neverFree = Date.now() - since >= WAIT_AT_MOST_MS;
           if (signal.aborted || neverFree) break;
           await Bun.sleep(LOOK_AGAIN_MS);
@@ -494,6 +516,7 @@ export function createDeliveryRouter(deps: {
             throw error;
           }
           wait();
+          batch.onBusy();
           if (
             !(await surelyWritten(() =>
               line.putBack(id, waiter, STOPPED_UNBEGUN),
@@ -1141,6 +1164,11 @@ export function createDeliveryRouter(deps: {
     sentAt?: number | null;
     /** 前一件还没做完、这条要等的时候叫一次（{@link inTurn}）。 */
     onWaiting?: () => void;
+    /**
+     * 前一件还没做完、这条排上了：把这一句（`text`）先回给本人。一条最多一次，连发并成一批的也只一次。活不等它；它回完
+     * （没回成、卡住了的不算）这次对话才答，所以不会落在做完的那句后面。
+     */
+    acknowledge?: (text: string) => Promise<unknown>;
   }): Promise<ConverseResult> {
     // Looked up as the platform, then run as the binding's own tenant, as `receive` is.
     const binding = await runAsTenant("platform", () =>
@@ -1162,6 +1190,7 @@ export function createDeliveryRouter(deps: {
       audience?: "im_group";
       sentAt?: number | null;
       onWaiting?: () => void;
+      acknowledge?: (text: string) => Promise<unknown>;
     },
   ): Promise<ConverseResult> {
     if (!(await deps.authoriseScope(binding))) return { kind: "unbound" };
@@ -1237,16 +1266,36 @@ export function createDeliveryRouter(deps: {
       pieces = await joined.batch;
     }
     if (!waiting) return answer(binding, scope, row.id, input, pieces);
+    let told: Promise<unknown> | undefined;
+    const onBusy = () => {
+      if (told || !input.acknowledge || input.signal.aborted) return;
+      told = Promise.race([
+        input
+          .acknowledge(input.audience ? QUEUED : QUEUED_OR_STOP)
+          .catch(failedStep("delivery-line-unacknowledged", row.id)),
+        Bun.sleep(QUEUED_WITHIN_MS),
+      ]);
+    };
     // 没收成一批的，几句都还在队里，过一会儿由那边一句一句做：不能请他再发一遍。
-    const lead = merges
+    const gathered = merges
       ? await surelyWritten(() =>
           waiting.line.gather(
             { threadId: scope.threadId, bindingId: binding.id },
             pieces.map(({ id }) => id),
           ),
         ).catch(failedStep("delivery-line-ungathered", row.id))
-      : row.id;
-    if (!lead) return merged;
+      : { lead: row.id };
+    const lead = gathered?.lead;
+    if (!lead) {
+      // 并进了还等着的那一批：那一批一起回答，这里只说排上了。
+      if (
+        gathered?.into &&
+        (await stillAtWork(binding, gathered.into)) === true
+      )
+        onBusy();
+      await told;
+      return merged;
+    }
     const done = await inTurn(
       waiting,
       {
@@ -1254,9 +1303,13 @@ export function createDeliveryRouter(deps: {
         binding,
         signal: input.signal,
         ...(input.onWaiting ? { onWaiting: input.onWaiting } : {}),
+        onBusy,
       },
       (said, onStarted) => answer(binding, scope, lead, input, said, onStarted),
-    );
+    ).finally(() => told);
+    // 说过做完就做的，没有开始也要说一声。聊天软件断开了、换了人的，不往那边发。
+    if (told && done?.kind === "unbound" && (await connected(binding)))
+      return { kind: "failed", binding, inboxId: lead, message: NOT_BEGUN };
     if (done) return done;
     // Slack、Teams 里每条都在等自己的回答：等着的时候叫停了的，说它没有开始。
     if (!isPersonImTransport(input.transport)) {

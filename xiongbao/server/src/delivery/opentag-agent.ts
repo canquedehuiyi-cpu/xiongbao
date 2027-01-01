@@ -274,7 +274,7 @@ export async function handleOpenTagRun(
       for (const event of textEvents(randomUUID(), text)) emit(event);
     };
     try {
-      const outcome = await answer(deps, input, signal);
+      const outcome = await answer(deps, input, signal, say);
       say(outcome.text);
       // The Bot's charts, drawn natively by the Channel when it offers its chart component.
       if (input.tools.some((tool) => tool.name === OPENTAG_CHART_TOOL))
@@ -325,6 +325,8 @@ async function answer(
   deps: OpenTagAgentDeps,
   input: OpenTagRunInput,
   signal: AbortSignal,
+  /** Says a line of its own, ahead of the answer. */
+  say: (text: string) => void,
 ): Promise<{
   text: string;
   interrupt?: unknown;
@@ -372,6 +374,7 @@ async function answer(
       { id: message.id, text: message.text },
       owned.binding,
       signal,
+      say,
     ),
   );
 }
@@ -384,6 +387,7 @@ async function answerAsBinding(
   message: { id?: string | undefined; text: string },
   bound: DeliveryBinding,
   signal: AbortSignal,
+  say: (text: string) => void,
 ): Promise<{
   text: string;
   interrupt?: unknown;
@@ -407,6 +411,7 @@ async function answerAsBinding(
       : `${input.threadId}:${message.id ?? input.runId}`,
     text: message.text,
     signal,
+    acknowledge: async (text) => say(text),
   });
   if (result.kind === "unbound")
     return { text: linkInstructions(sender.transport) };

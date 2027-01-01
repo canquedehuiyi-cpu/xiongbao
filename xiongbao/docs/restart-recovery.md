@@ -80,6 +80,9 @@ lease: what came before it must still be handed out. So a message whose process 
 another process does it once, with what was sent after it in the same chat, and answers where it was written.
 A row nobody has touched for two hours holds nobody back.
 
+A chat app's message that has to wait is answered at once, 「收到，做完手上这件就做」: once for what was sent in
+one go, and never by the process that finds it on the queue later. A text or the phone app gets no such line.
+
 A chat app has no stop button, so a message there that says no more than 「停下」 (or 「停止」, 「别做了」) is
 not kept waiting: it stops the work that is going on, calls off everything said before it that has not begun,
 and is answered with what was stopped and what was not started.

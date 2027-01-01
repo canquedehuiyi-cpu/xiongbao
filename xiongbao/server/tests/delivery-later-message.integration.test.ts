@@ -106,6 +106,9 @@ function server(
     work?: typeof atWork;
     leaseMs?: number;
     quietMs?: number;
+    goingOn?: NonNullable<
+      Parameters<typeof createDeliveryRouter>[0]["waiting"]
+    >["goingOn"];
   } = {},
 ) {
   const stop = new AbortController();
@@ -124,8 +127,10 @@ function server(
     scopeFor: async () => null,
     waiting: {
       line: { ...line, ...with_.line },
-      goingOn: async ({ threadId }, id) =>
-        (await runner.waitsBehind(threadId, id)) !== undefined,
+      goingOn:
+        with_.goingOn ??
+        (async ({ threadId }, id) =>
+          (await runner.waitsBehind(threadId, id)) !== undefined),
       stop: async ({ threadId }, runId) => {
         const asked = runner.atWorkOn(threadId)?.content;
         return (await runner.stop({ threadId, runId }))
@@ -204,6 +209,8 @@ const say = (
     from?: Transport;
     audience?: "im_group";
     onWaiting?: () => void;
+    acknowledge?: (text: string) => Promise<unknown>;
+    externalId?: string;
   } = {},
 ) =>
   router.converse({
@@ -474,6 +481,7 @@ test("没有在做的事：马上开工，一开工队里就没有它了", async
   const told: string[] = [];
   const first = say(here, where, "在吗", {
     onWaiting: () => told.push("waiting"),
+    acknowledge: async (text) => told.push(text),
   });
   const answering = await begun(where, 1);
   await kept(where);
@@ -509,7 +517,13 @@ describe("先说的先做，不分从哪里说的、哪台服务器收的", () =
     const where = await conversation();
     const left = await leftByCrash(where, "顺便发给老王");
     const fresh = server();
-    expect((await say(fresh, where, "抄送我")).kind).toBe("merged");
+    const told: string[] = [];
+    const acknowledge = async (text: string) => told.push(text);
+    expect((await say(fresh, where, "抄送我", { acknowledge })).kind).toBe(
+      "merged",
+    );
+    // 手上没有在做的，不说「做完手上这件」。
+    expect(told).toEqual([]);
     const later = say(fresh, where, "再查下库存", { from: "feishu" });
     expect(await inPage(where, "打印出来")).toBe("busy");
     await sweep(fresh);
@@ -1077,13 +1091,221 @@ describe("本人说了「停下」", () => {
   }, 20_000);
 });
 
-describe("等着的时候情况变了，轮到时重新看", () => {
-  const waited = async (change: (where: Conversation) => Promise<unknown>) => {
-    const here = server();
+describe("前一件还没做完，先回他一句", () => {
+  const QUEUED = "收到，做完手上这件就做。";
+  const QUEUED_OR_STOP = `${QUEUED}要都停下，就回「停下」。`;
+  /** 聊天软件那一头先后收到的。 */
+  const chat = () => {
+    const told: string[] = [];
+    const acknowledge = async (text: string) => told.push(text);
+    return { told, acknowledge };
+  };
+
+  test("一句回一次；连发的几句只回一次；并进还在等的那一批的，也回一次", async () => {
+    const here = server({ quietMs: 200 });
+    const where = await conversation();
+    const first = say(here, where, "核对昨天的账单");
+    const checking = await begun(where, 1);
+
+    const { told, acknowledge } = chat();
+    const second = say(here, where, "顺便发给老王", { acknowledge });
+    await kept(where, "顺便发给老王");
+    const beside = say(here, where, "抄送我", { acknowledge });
+    await until(() => told.length > 0);
+    // 又看过一次，还是忙着。
+    await Bun.sleep(1_300);
+    expect(told).toEqual([QUEUED_OR_STOP]);
+    expect((await beside).kind).toBe("merged");
+
+    const third = await say(here, where, "再抄送小李", { acknowledge });
+    expect(third.kind).toBe("merged");
+    expect(told).toEqual([QUEUED_OR_STOP, QUEUED_OR_STOP]);
+    expect(turnsOf(where)).toHaveLength(1);
+
+    checking.finish();
+    await first;
+    const sending = await begun(where, 2);
+    expect(sending.text).toBe("顺便发给老王\n抄送我\n再抄送小李");
+    sending.finish();
+    expect((await second).kind).toBe("replied");
+    expect(told).toHaveLength(2);
+  }, 20_000);
+
+  test("并进去了，可是没听到回音：再问一次，照样回他一次", async () => {
+    let lost = false;
+    const here = server({
+      line: {
+        gather: async (where, ids) => {
+          const gathered = await line.gather(where, ids);
+          if (gathered.into && !lost) {
+            lost = true;
+            throw new Error("the connection was lost");
+          }
+          return gathered;
+        },
+      },
+    });
     const where = await conversation();
     const first = say(here, where, "核对昨天的账单");
     const checking = await begun(where, 1);
     const second = await waitsIn(here, where, "顺便发给老王");
+    const { told, acknowledge } = chat();
+    await say(here, where, "抄送我", { acknowledge });
+    expect(lost).toBe(true);
+    expect(told).toEqual([QUEUED_OR_STOP]);
+    checking.finish();
+    await first;
+    (await begun(where, 2)).finish();
+    await second.over;
+  }, 20_000);
+
+  test("活不等它；答复等它，不会落在答复后面", async () => {
+    const here = server();
+    const where = await conversation();
+    const first = say(here, where, "核对昨天的账单");
+    const checking = await begun(where, 1);
+    const onItsWay = Promise.withResolvers<void>();
+    let answered = false;
+    const { over } = await waitsIn(here, where, "顺便发给老王", {
+      acknowledge: () => onItsWay.promise,
+    });
+    const answer = over.finally(() => {
+      answered = true;
+    });
+    checking.finish();
+    await first;
+    (await begun(where, 2)).finish();
+    await until(async () =>
+      (await states(where)).includes("顺便发给老王：sent"),
+    );
+    await Bun.sleep(100);
+    expect(answered).toBe(false);
+    onItsWay.resolve();
+    expect((await answer).kind).toBe("replied");
+  }, 20_000);
+
+  test("这一句没发出去：照样等、照样做、照样答", async () => {
+    const here = server();
+    const where = await conversation();
+    const first = say(here, where, "核对昨天的账单");
+    const checking = await begun(where, 1);
+    let tried = 0;
+    const { over } = await waitsIn(here, where, "顺便发给老王", {
+      acknowledge: async () => {
+        tried += 1;
+        throw new Error("the chat app is away");
+      },
+    });
+    await Bun.sleep(1_300);
+    checking.finish();
+    await first;
+    (await begun(where, 2)).finish();
+    expect((await over).kind).toBe("replied");
+    expect(tried).toBe(1);
+  }, 20_000);
+
+  test("同一条又投递一次：不再回", async () => {
+    const here = server();
+    const where = await conversation();
+    const first = say(here, where, "核对昨天的账单");
+    const checking = await begun(where, 1);
+    const { told, acknowledge } = chat();
+    const externalId = randomUUID();
+    const { over } = await waitsIn(here, where, "顺便发给老王", {
+      acknowledge,
+      externalId,
+    });
+    await until(() => told.length > 0);
+    await say(here, where, "顺便发给老王", { acknowledge, externalId });
+    expect(told).toEqual([QUEUED_OR_STOP]);
+    checking.finish();
+    await first;
+    (await begun(where, 2)).finish();
+    await over;
+  }, 20_000);
+
+  test("一时问不到前面有没有：不说还在忙", async () => {
+    let asked = 0;
+    const here = server({
+      goingOn: async () => {
+        asked += 1;
+        if (asked === 1) throw new Error("the database is away");
+        return false;
+      },
+    });
+    const where = await conversation();
+    const { told, acknowledge } = chat();
+    const { over } = await waitsIn(here, where, "在吗", { acknowledge });
+    (await begun(where, 1)).finish();
+    expect((await over).kind).toBe("replied");
+    expect(told).toEqual([]);
+  }, 20_000);
+
+  test("到了运行器那里才发现还忙着：也回一次", async () => {
+    // 队里看不见前一件，运行器那里看得见。
+    const here = server({ goingOn: async () => false });
+    const where = await conversation();
+    const first = say(here, where, "核对昨天的账单");
+    const checking = await begun(where, 1);
+    const { told, acknowledge } = chat();
+    const second = say(here, where, "顺便发给老王", { acknowledge });
+    await until(() => told.length > 0);
+    await Bun.sleep(1_300);
+    checking.finish();
+    await first;
+    (await begun(where, 2)).finish();
+    expect((await second).kind).toBe("replied");
+    expect(told).toEqual([QUEUED_OR_STOP]);
+  }, 20_000);
+
+  test("群里说「停下」不算叫停，就不这么教", async () => {
+    const here = server();
+    const where = await conversation();
+    const first = say(here, where, "统计报名人数", { audience: "im_group" });
+    const counting = await begun(where, 1);
+    const { told, acknowledge } = chat();
+    const { over } = await waitsIn(here, where, "订一间会议室", {
+      audience: "im_group",
+      acknowledge,
+    });
+    counting.finish();
+    await first;
+    (await begun(where, 2)).finish();
+    await over;
+    expect(told).toEqual([QUEUED]);
+  }, 20_000);
+
+  test("照着回「停下」：都停，不再说排上了", async () => {
+    const here = server();
+    const where = await conversation();
+    const first = say(here, where, "核对昨天的账单");
+    await begun(where, 1);
+    const { told, acknowledge } = chat();
+    const { over } = await waitsIn(here, where, "顺便发给老王", {
+      acknowledge,
+    });
+    await until(() => told.length > 0);
+    const stopped = await say(here, where, "停下", { acknowledge });
+    expect(stopped.kind).toBe("replied");
+    await first;
+    expect((await over).kind).toBe("merged");
+    expect(turnsOf(where)).toHaveLength(1);
+    expect(told).toEqual([QUEUED_OR_STOP]);
+  }, 20_000);
+});
+
+describe("等着的时候情况变了，轮到时重新看", () => {
+  const waited = async (
+    change: (where: Conversation) => Promise<unknown>,
+    acknowledge?: (text: string) => Promise<unknown>,
+  ) => {
+    const here = server();
+    const where = await conversation();
+    const first = say(here, where, "核对昨天的账单");
+    const checking = await begun(where, 1);
+    const second = await waitsIn(here, where, "顺便发给老王", {
+      ...(acknowledge ? { acknowledge } : {}),
+    });
     await change(where);
     checking.finish();
     await first;
@@ -1117,6 +1339,35 @@ describe("等着的时候情况变了，轮到时重新看", () => {
       state: "failed",
       error: "Conversation access has been revoked.",
     });
+  }, 20_000);
+
+  test("回过他「做完就做」的：进不去了也告诉他没有开始；聊天软件断开了的仍然不往那边发", async () => {
+    const told = async () => {};
+    const answers = [
+      (
+        await waited(async () => {
+          allowed = false;
+        }, told)
+      ).answer,
+    ];
+    allowed = true;
+    place.told = [];
+    answers.push(
+      (
+        await waited(
+          (where) =>
+            as(() => store.removeBinding(alice, where.bindingIds.wecom)),
+          told,
+        )
+      ).answer,
+    );
+    expect(answers).toEqual([
+      expect.objectContaining({
+        kind: "failed",
+        message: "现在进不去这段对话，这句没有开始。",
+      }),
+      { kind: "unbound" },
+    ]);
   }, 20_000);
 
   test("熊宝账号断开了：不开工，说清楚停在这里", async () => {

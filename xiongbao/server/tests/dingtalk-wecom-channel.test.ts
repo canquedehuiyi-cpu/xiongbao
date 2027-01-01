@@ -854,16 +854,19 @@ describe("钉钉与企业微信端到端入站闭环、传输层与审批底线�
         bind: async () => ({}) as never,
       },
       router: {
-        converse: async () => ({
-          kind: "replied",
-          binding: {} as never,
-          inboxId: "inb_dt_1",
-          replyText: "已查完日志",
-          extras: {
-            approvals: ["apr_dt_1"],
-            questions: [{ id: "q1", text: "要继续修复吗？" }],
-          },
-        }),
+        converse: async ({ acknowledge }) => {
+          await acknowledge?.("收到，做完手上这件就做。");
+          return {
+            kind: "replied",
+            binding: {} as never,
+            inboxId: "inb_dt_1",
+            replyText: "已查完日志",
+            extras: {
+              approvals: ["apr_dt_1"],
+              questions: [{ id: "q1", text: "要继续修复吗？" }],
+            },
+          };
+        },
       },
       channels: {
         direct: async () => ({ id: "ch_direct" }) as never,
@@ -933,6 +936,11 @@ describe("钉钉与企业微信端到端入站闭环、传输层与审批底线�
       text: { content: "@代码熊 帮我排查构建" },
     });
     expect(first).toEqual({ handled: true });
+    // 员工手上还有一件：先回的那一句在答复前面。
+    expect(sentTexts.at(-2)).toEqual({
+      userId: "staff_alice",
+      text: "【代码熊】收到，做完手上这件就做。",
+    });
     expect(sentTexts.at(-1)?.text).toContain("已查完日志");
     expect(sentTexts.at(-1)?.text).toContain("要继续修复吗？");
     expect(sentCards.at(-1)?.kind).toBe("approval");

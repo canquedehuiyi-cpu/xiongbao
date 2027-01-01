@@ -507,6 +507,12 @@ export function createChatAppEngine<TCreds>(deps: ChatAppEngineDeps<TCreds>) {
       text: input.text,
       signal: input.signal,
       sentAt: input.sentAt,
+      acknowledge: (text) =>
+        deps.sendText(
+          input.creds,
+          input.identity.platformUserId,
+          `【${agent.name}】${text}`,
+        ),
     });
     // 并进了前一条的那一轮（连发合并）：那一轮一起回答，这条不再回。
     if (

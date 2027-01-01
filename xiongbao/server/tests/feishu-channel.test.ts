@@ -888,6 +888,7 @@ describe("飞书入站派活、幂等去重、跨租户隔离、卡片审批与�
       router: {
         converse: async (input) => {
           observedTenants.push(currentTenant());
+          await input.acknowledge?.("收到，做完手上这件就做。");
           if (input.text.includes("提问")) {
             return {
               kind: "waiting",
@@ -1019,7 +1020,11 @@ describe("飞书入站派活、幂等去重、跨租户隔离、卡片审批与�
     const firstDm = await inbound.handleMessageEvent(dmEvent);
     expect(firstDm).toEqual({ handled: true });
     expect(observedTenants).toEqual(["user-alice"]);
-    expect(sentTexts[1]?.text).toContain("【代码熊】正在检查");
+    expect(sentTexts[1]).toEqual({
+      openId: "ou_alice",
+      text: "【代码熊】收到，做完手上这件就做。",
+    });
+    expect(sentTexts[2]?.text).toContain("【代码熊】正在检查");
     expect(sentCards).toHaveLength(1);
 
     // 3. 同一条 message_id 重复投递 → 幂等去重，不再重复调用员工

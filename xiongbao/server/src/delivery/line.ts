@@ -187,14 +187,14 @@ export function createInboundLine(database: Database) {
       });
     },
     /**
-     * 连发的几句（`coalesce.ts`）收齐了，成为一批，答领头那句的编号。排在它们前面的正好是同一个会话里还没开工的，就并进
-     * 那一批，不管是哪个进程在等；答 undefined 是不用自己做了：并进去了，或者等的这一小会儿里都被叫停了。没听到回音的
-     * 再收一次，结果一样。
+     * 连发的几句（`coalesce.ts`）收齐了，成为一批，答领头那句的编号（`lead`）。排在它们前面的正好是同一个会话里还没开工
+     * 的，就并进那一批，不管是哪个进程在等：答 `into`，由那一批去做。两样都没有的，是等的这一小会儿里都被叫停了。没听到
+     * 回音的再收一次，结果一样。
      */
     async gather(
       { threadId, bindingId }: { threadId: string; bindingId: string },
       ids: string[],
-    ): Promise<string | undefined> {
+    ): Promise<{ lead?: string; into?: string }> {
       return database.transaction(async (tx) => {
         const line = await locked(tx, threadId, waiting);
         const mine = ids.filter((id) =>
@@ -202,7 +202,14 @@ export function createInboundLine(database: Database) {
         );
         const first = line.findIndex(({ key }) => mine.includes(key));
         const lead = line[first];
-        if (!lead) return undefined;
+        if (!lead) {
+          const into = line.find(
+            (item) =>
+              item.state === "queued" &&
+              batchOf(item).some((id) => ids.includes(id)),
+          );
+          return into ? { into: into.key } : {};
+        }
         const before = line[first - 1];
         const into =
           before?.state === "queued" &&
@@ -215,7 +222,7 @@ export function createInboundLine(database: Database) {
         await add(tx, into.key, { batch: [...new Set([...already, ...mine])] });
         const others = mine.filter((id) => id !== into.key);
         if (others.length) await finish(tx, others);
-        return into === lead ? lead.key : undefined;
+        return into === lead ? { lead: lead.key } : { into: into.key };
       });
     },
     /** 还在等：接着占住。答 false 是它已经不归 `owner` 了。 */
