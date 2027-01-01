@@ -158,7 +158,10 @@ test("a hop is from when the turn that asked was told to go on, however late it 
           ...(answerIn ? { answerIn } : {}),
           ...(allowedAt ? { allowedAt } : {}),
           runId: `${WORK.runId}-late`,
-          initiator: carriedOnBy(PERSON_INITIATOR, { at }),
+          // To the microsecond, as the database writes it. When they allowed something is read to the millisecond.
+          initiator: carriedOnBy(PERSON_INITIATOR, {
+            at: at.replace("Z", "400Z"),
+          }),
         },
         message: "worker was asked to find the outage window",
         shown: "Ask worker: find the outage window",
