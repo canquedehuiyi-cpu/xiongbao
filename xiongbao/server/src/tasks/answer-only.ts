@@ -7,13 +7,15 @@
  * 由员工明说，服务器不猜。靠认字去猜「这句话答上了没有」试过几遍，每一遍都把没答上的、答的是别的事的算成做完了。所以
  * 接着做以前告诉它（{@link ANSWER_ASKED}）：要的只是一句答复、也答全了，最后一行才写 {@link ANSWERED_IN_FULL}。这一句得
  * 一字不差，写在最后：「结论：还没查到」也是结论，写了「结论」不等于答全了。没写的照旧按实际结果记没做完，话仍然在对话里；
- * 写了的也只是待查收，由本人看过才算完。
+ * 写了的也只是待查收，由本人看过才算完，卡上照实写着只有一段话（{@link WORDS_ONLY}）。
  */
 import { type BaseEvent, EventType, type RunAgentInput } from "@ag-ui/client";
 import { FOLLOW_UP_OPENS, readFiring } from "@xiongbao/shared/routine-firing";
 import { textOf } from "../agents/message-text";
-import { groupSaid, groupWords } from "../channels/group-transcript";
+import { groupAround, groupWords } from "../channels/group-transcript";
 import { COMPACTION_SUMMARY_CONTEXT } from "../threads/context-usage";
+import { namesAct, namesThing, onlyAsks } from "./only-asks";
+import type { DeliverableRef } from "./projector";
 
 type Conversation = Pick<RunAgentInput, "messages"> &
   Partial<Pick<RunAgentInput, "context">>;
@@ -46,55 +48,32 @@ export function withAnswerAsked(
   };
 }
 
-/** 在问、在叫它去看：「有几单」「查一下」「告诉我」。 */
-const ASKS =
-  /[？?几幾谁誰哪吗嗎呢查瞧问問]|看(?!板)|多[少久大]|什么|什麼|怎么|怎麼|为何|为什么|為什麼|是否|有没有|有沒有|是不是|还是|還是|告[诉訴知]我|说说|讲讲|介绍|解释|推荐|对比|比较|核对|汇报|\b(?:what|how|who|when|where|which|why|whether|is|are|was|were|do|does|did|check|look|see|find out|tell me|compare)\b/i;
-/** 去哪里看，后面没有再叫它做什么。 */
-const GOES =
-  /登[录錄陆陸入]|打[开開]|[进進][入到]|\b(?:log ?in|sign ?in|open|go to)\b/i;
-const ALSO_DOES =
-  /[买買付退改填删刪设設关關签簽批约約领領交提加补補抢搶]|[续續][费費]|[订訂](?![单單])/;
-/** 客气话、什么时候做、流程里说整件活的那一行的开头，旁边有别的话才不用管。 */
-const ASIDE =
-  /^(?:任务|请|請|麻烦[你您]?了?|辛苦[你您]?了?|多?[谢謝]{1,2}[你您了啦]?|please|thanks?(?: you)?|[每天日周月早晚上中下午点點半分时時星期一二三四五六七八九十今明昨\d\s:：]+)$/i;
-const GREETS = /^(?:[你您]好|在吗|早|hi|hello|hey)$/i;
-/** 要它动手、要它交出来：交东西、发给谁、点一下。「几点」「发货」不算。 */
-const HANDS =
-  /把|[并並](?!且|不|[告向说說])|[顺順][手便](?![查看问問告说說])|[导導匯]|(?<![出开批沙])[发發](?![货貨生现現展薪])|[传傳寄]|[给給](?!我?[查看说說讲講算])|[做写寫建出拟擬弄搞列拉画畫](?:[个個一成份好到进進]|$)|截(?![止至])|拍|[录錄][屏音像个個一]|整理|[汇彙][总總]|下[载載]|保存|存[到成进進]|生成|制作|製作|设计|設計|归档|打包|起草|打印|[扫掃]描|回[复覆復](?!我)|提醒|通知(?!我)|补货|補貨|(?<![几幾0-9一二三四五六七八九十两兩零半早晚整重地差网網])[点點](?![钟鐘半0-9一二三四五六七八九十左前以之])|一[份版张張套]|\b(?:send|e-?mail|give|get me|forward|share|attach|put|make|create|build|write|draft|export|download|upload|fill|add|change|update|delete|remove|reply|post|publish|buy|pay|book|renew|cancel|click|press|submit|save|print|scan|record|take|draw|design|prepare|generate|compile|organi[sz]e|convert|turn|need|want)\b|\band (?!tell|let|check|look|see|find|what|how|when|where|who|which|why|whether)/i;
-/** 说到一样东西：表、文件、单据、图。 */
-const THING =
-  /文件|檔案|文[档檔稿]|稿|[表錶]|[报報](?:告|表)|[周日月季年简]报|簡報|幻灯|投影片|课件|演示|海报|海報|(?<![企试意])[图圖](?!书)|照片|相片|截[屏圖]|录屏|视频|影片|音频|录[音像]|附件|压缩包|(?<![订訂下])[单單](?:子|据)|[清名账帳价價资資购購货貨][单單]|[发發]票|合同|协议|明细|明細|扫描件|电子版|执照|证书|模板|方案|标书|二维码|[\u4e00-\u9fff]版(?![本块])|\b(?:files?|documents?|docx?s?|reports?|tables?|(?:spread)?sheets?|workbooks?|excel|xlsx?|csvs?|pdfs?|word|pptx?|slides?|decks?|presentations?|charts?|graphs?|images?|pictures?|photos?|png|jpe?g|logo|screenshots?|posters?|videos?|audio|recordings?|attachments?|invoices?|contracts?|receipts?|statements?|proposals?|templates?)\b/i;
-const LINK = /https?:\/\/[^\s，。；、\u4e00-\u9fff]+/gi;
+/** 卡上先写的一句：服务器确定知道的只有这些（再早动过手的不在内），要的是不是只有一句答复，由本人看。 */
+export const WORDS_ONLY =
+  "员工接着做的这一轮只答了一段话，没有动手，也没有交文件。要的不只是一句答复的话，这件活还没有做完。";
+const SHOWN = 1_000;
 
-/** 这一句从头到尾都只是在问：每一小段要么在问、叫它去看，要么说去哪里看。别的都不是。 */
-function onlyAsks(said: string): boolean {
-  // 写了这么长，不会只是在问；也不在长话里逐字找。
-  if (said.length > 1_000) return false;
-  const parts = said
-    .replace(LINK, " ")
-    .split(/[，。！!；;：\n]|,(?!\d)|[.:](?=\s|$)|(?<=[？?])/)
-    .map((part) => part.replace(/[\s~～呀啊哦吧]+$/u, "").trim())
-    .filter((part) => part !== "");
-  if (parts.length > 0 && parts.every((part) => GREETS.test(part))) return true;
-  const asks = (part: string) => ASKS.test(part) && !HANDS.test(part);
-  return (
-    !THING.test(said) &&
-    parts.some(asks) &&
-    parts.every(
-      (part) =>
-        asks(part) ||
-        GREETS.test(part) ||
-        ASIDE.test(part) ||
-        (GOES.test(part) && !HANDS.test(part) && !ALSO_DOES.test(part)),
-    )
-  );
+/** 这段话当成果时，卡上写的：{@link WORDS_ONLY}，再是它说的话。 */
+export function wordsOnly(events: readonly BaseEvent[]): DeliverableRef {
+  const said = linesOf(lastWordsOf(events))
+    .filter((line) => !isHandIn(line))
+    .join("\n");
+  return {
+    kind: "deliverable",
+    components: [],
+    attachments: [],
+    notes: [
+      WORDS_ONLY,
+      said.length > SHOWN ? `${said.slice(0, SHOWN)}……全文在对话里` : said,
+    ],
+  };
 }
 
-/** 员工问过要不要做一样东西，他可能答应了。 */
+/** 员工问过要不要做一样东西、一件事，他可能答应了。 */
 const OFFERS =
   /[？?吗]|要不要|需要|可以|我能|的话|打算|准备|\b(?:want me|shall i|should i|i can|i could|would you like|let me know)\b/i;
-const offersThing = (said: string): boolean =>
-  THING.test(said) || (OFFERS.test(said) && HANDS.test(said));
+const offersMore = (said: string): boolean =>
+  namesThing(said) || (OFFERS.test(said) && namesAct(said));
 
 /** 到点的交代里带着这些，说的就不只是它自己：「照上次的样子」「把刚才那件做完」。 */
 const LOOKS_BACK =
@@ -104,13 +83,12 @@ const WRAPPED =
   /^(?:自动任务「[^」\n]*」已触发，请按以下要求执行：|这是组里一次流程派给你的一个步骤[^\n]*)\n\n/;
 
 /**
- * 要的从头到尾只是一句答复：这段对话里他说的每一句都只是在问、叫它去看。
+ * 要的从头到尾只是一句答复：这段对话里他说的每一句都只是在问、叫它去看（{@link onlyAsks}）。
  *
- * 反过来认过几遍，列要表格、要文件的说法，每一遍都有漏的：「截个屏发我」「我登录好了，你再看看」「为什么少了两单？补上」。
- * 所以只认看得明白的问话，别的一律当还要别的：答应了一声、答了员工问的、附了东西来、前面压缩成摘要看不见了的，也都算。
- * 也不去分辨哪一句说的是手上这件活，整段对话一起看。只有到点由服务器交代的那一轮每次都把话说全，只看它自己。
+ * 不去分辨哪一句说的是手上这件活，整段对话一起看：答应了一声、答了员工问的、附了东西来、前面压缩成摘要看不见了的，都当还
+ * 要别的。只有到点由服务器交代的那一轮每次都把话说全，只看它自己。
  *
- * 看严了，最多是答全了的也记没做完，话还在对话里；看漏了，没交的就成了待查收。
+ * 看严了，最多是答全了的也记没做完，话还在对话里；看漏了，卡进待查收，上面照实写着员工只答了一段话（{@link wordsOnly}）。
  */
 function wordsWereAll({ messages, context }: Conversation): boolean {
   const asked = messages.findLastIndex(({ role }) => role === "user");
@@ -134,10 +112,12 @@ function wordsWereAll({ messages, context }: Conversation): boolean {
   return messages.slice(alone ? asked : 0).every((message, at) => {
     if (message.role === "user") {
       const { content } = message;
+      // 群聊里说过的、别的员工转来时带着的：说不准是不是还要他接着做。
+      const around = groupAround(textOf(content));
       return (
-        onlyAsks(wordsOf(content)) &&
-        // 群聊里别人说过的、别的员工转来时带着的。
-        !THING.test(groupSaid(textOf(content))) &&
+        onlyAsks(wordsOf(content), alone) &&
+        !namesThing(around) &&
+        !namesAct(around) &&
         // 附了东西来，多半是要照着做、改好。
         (!Array.isArray(content) ||
           content.every(({ type }) => type === "text"))
@@ -146,11 +126,12 @@ function wordsWereAll({ messages, context }: Conversation): boolean {
     if (message.role !== "assistant") return true;
     return (
       // 这一轮里说的，他还没有看到，不会是答应了。
-      (alone || at > asked || !offersThing(textOf(message.content))) &&
+      (alone || at > asked || !offersMore(textOf(message.content))) &&
       // 接活、提问时写的。看电脑的那些，写的是去看哪里。
       (message.toolCalls ?? []).every(
         ({ function: call }) =>
-          call.name.startsWith("computer_") || !THING.test(call.arguments),
+          call.name.startsWith("computer_") ||
+          !(namesThing(call.arguments) || namesAct(call.arguments)),
       )
     );
   });

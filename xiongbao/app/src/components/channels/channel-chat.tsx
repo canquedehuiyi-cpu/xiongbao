@@ -614,11 +614,11 @@ const LEFT_ON_A_STEP =
   "断线的时候员工停在这一步上，没有接着做。先看看做到哪了，要它接着做就说一句「继续」。";
 
 /**
- * On a step that waits for the person themselves. Where the request had got here, or to the server, the step
- * has its buttons, and the work goes on once they are done; where the line went first, nothing was asked.
+ * On a step that waits for the person themselves. Where the request had got to the server the work goes on
+ * once they are done; where the line went first nothing was asked, though some steps show a button all the same.
  */
 const LEFT_TO_PERSON =
-  "断线的时候员工停在等你处理的这一步上。这一步上有按钮的，照着处理就行；没有按钮，就说一句「继续」。";
+  "断线的时候员工停在等你处理的这一步上。没法处理，或者处理完它没有接着做，就说一句「继续」。";
 const WAITS_FOR_PERSON = new Set([
   "computer_request_help",
   "computer_request_secret",

@@ -945,6 +945,7 @@ for (const [how, says] of [
   ["这段对话这时读不到", false],
   ["是本人按的停止", false],
   ["那一步在等本人登录网站", false],
+  ["那一步在请本人到电脑前", false],
 ] as const)
   test(`断线以后员工停在要网页做的一步上，${how}：${says ? "写明它没有接着做，接着说了一句就收掉" : "不说它没有接着做"}`, async () => {
     answerRun = (input) => cutOff(input);
@@ -968,7 +969,11 @@ for (const [how, says] of [
       readStored = () =>
         NativeResponse.json({ error: "busy" }, { status: 503 });
     stored = onAStep(
-      how.includes("登录") ? "computer_request_sign_in" : undefined,
+      how.includes("登录")
+        ? "computer_request_sign_in"
+        : how.includes("电脑前")
+          ? "computer_request_help"
+          : undefined,
     );
     running = false;
     if (readable)
@@ -982,7 +987,7 @@ for (const [how, says] of [
       await new Promise((resolve) => setTimeout(resolve, 3_000));
       expect(page.queryByText(STOPPED_THERE)).toBeNull();
       expect(page.queryAllByText(/停在等你处理的这一步上/)).toHaveLength(
-        how.includes("登录") ? 1 : 0,
+        /登录|电脑前/.test(how) ? 1 : 0,
       );
     }
     expect(runs).toHaveLength(1);

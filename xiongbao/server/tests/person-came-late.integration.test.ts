@@ -75,7 +75,11 @@ import { CALLED_OFF_REASONS, runCalledOff } from "../src/pipeline/parked";
 import { createPipelineStore } from "../src/pipeline/store";
 import { createPipelineStepRunner } from "../src/pipeline/turn-channel";
 import { createTurnRunner } from "../src/routines/run-turn";
-import { ANSWER_ASKED, ANSWERED_IN_FULL } from "../src/tasks/answer-only";
+import {
+  ANSWER_ASKED,
+  ANSWERED_IN_FULL,
+  WORDS_ONLY,
+} from "../src/tasks/answer-only";
 import { createDelivery } from "../src/tasks/delivery";
 import { deliveryTools } from "../src/tasks/delivery-tools";
 import { NUDGE_RUN_PREFIX } from "../src/tasks/initiator";
@@ -717,7 +721,11 @@ async function start(
         : [];
       return {
         卡: card?.status,
-        交了: card?.delivered != null,
+        交了:
+          (card?.delivered as { notes?: string[] } | null)?.notes?.[0] ===
+          WORDS_ONLY
+            ? "只有一段话"
+            : card?.delivered != null,
         ...(run ? { 流程: run.status, 写着: run.steps[0]?.error } : {}),
       };
     });
@@ -1364,7 +1372,8 @@ describe("活早就接下了、卡还在跟，他来了以后员工还没动手�
 
 describe("本人没来，员工用一段话作答", () => {
   const ASK = "登录后台，查一下明天北京的天气";
-  const ANSWERED = { ...DONE, 交了: false };
+  /** 卡上照实写着只有一段话。 */
+  const ANSWERED = { ...DONE, 交了: "只有一段话" };
   test.each([
     [
       "要的就是答复，写死答全了、怎么查的：待查收",
@@ -1400,7 +1409,13 @@ describe("本人没来，员工用一段话作答", () => {
       "还要动手，真发了：待查收",
       `${ASK}，发给客户`,
       ["发邮件", "说出答案"],
-      ANSWERED,
+      { ...DONE, 交了: false },
+    ],
+    [
+      "发过邮件，又写答全了：待查收，不说没有动手",
+      ASK,
+      ["发邮件", "交出答复"],
+      { ...DONE, 交了: false },
     ],
   ] as [string, string, Move[], Record<string, unknown>][])(
     "%s",

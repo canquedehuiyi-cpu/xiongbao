@@ -60,7 +60,11 @@ import { isProjectWikiThread } from "../project-wiki/turn-scope";
 import type { QuotaService } from "../quota/limits";
 import { HELD_EVENT_COUNT, RUN_STALE_MS } from "../recovery/interrupted-runs";
 import { gotTo, mayHaveActed } from "../tasks/acted";
-import { answerHandedIn, withAnswerAsked } from "../tasks/answer-only";
+import {
+  answerHandedIn,
+  withAnswerAsked,
+  wordsOnly,
+} from "../tasks/answer-only";
 import {
   createDelivery,
   type Delivery,
@@ -1984,12 +1988,12 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
       void card
         .then(async () => {
           // Another way may have been found: what was done, however it is told, is its person's to look at.
-          const undone =
-            waiting !== undefined ||
-            (nothingToShow &&
-              !(await runAsTenant(tenant, () =>
-                mayHaveActed(this.database, events),
-              ).catch(() => true)));
+          const onlyTalked =
+            (nothingToShow || answered) &&
+            !(await runAsTenant(tenant, () =>
+              mayHaveActed(this.database, events),
+            ).catch(() => true));
+          const undone = waiting !== undefined || (nothingToShow && onlyTalked);
           // Before the card: whoever hears that it closed finds the step saying so. The card closes either way.
           if (crewRunId && note && !failed)
             await runAsTenant(tenant, () =>
@@ -2008,7 +2012,9 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
             runRef: cardRef,
             // An automation's firing that waits at the computer has failed, as when its turn first stops there.
             ...(atComputer && carried?.firing ? { failed: true } : end),
-            deliverableRef,
+            // Its person decides whether a few words were all they wanted: the card says that is all there is.
+            deliverableRef:
+              answered && onlyTalked ? wordsOnly(events) : deliverableRef,
             // A card that failed stays failed until something is done.
             ...(undone ? { keepFailed: true } : {}),
             ...(crewRunId ? { crewStep: { runId: crewRunId, undone } } : {}),

@@ -12,7 +12,9 @@ import {
   ANSWER_ASKED,
   ANSWERED_IN_FULL,
   answerHandedIn,
+  WORDS_ONLY,
   withAnswerAsked,
+  wordsOnly,
 } from "../src/tasks/answer-only";
 import { whereWorkBegan } from "../src/tasks/work-began";
 import { COMPACTION_SUMMARY_CONTEXT } from "../src/threads/context-usage";
@@ -180,7 +182,6 @@ What is the exchange rate today?
 查一下今天的金价，告诉我多少钱一克
 看看这个商品有没有货，多少钱
 登录店铺后台，查询昨日订单数量和销售额，并向用户汇报。
-每天早上9点登录后台，看一下昨天有几单退款
 你好，麻烦你登录淘宝看看我的快递到哪了，谢谢
 打开 https://shop.example.test/login ，看看今天有多少订单
 登录后台看看发货了没有
@@ -208,7 +209,81 @@ Check how many unread emails I have
 登录后台，告诉我昨天的转化率
 昨天的销售额是多少？和前天比怎么样？
 查一下 iPhone 现在的价格
-登录后台，看看广告还有多少预算，够用几天`;
+登录后台，看看广告还有多少预算，够用几天
+今天有几单
+昨天卖了多少钱
+昨天营业额多少？
+明天天气怎么样
+快递到哪了
+这个月房租什么时候交
+我的会员什么时候到期
+会员几号到期？
+今天汇率多少
+现在几点了
+店里今天几点关门
+最近有什么活动吗
+有没有人退款
+昨天退了几单
+退款到账了吗
+这个商品多少钱
+哪款卖得最好
+上个月哪款卖得最好？
+库存还有多少
+还剩几件蓝色的
+今天谁上班
+客户回复了吗
+买家回复我了没有
+今天有新评价吗
+差评写了什么
+昨天的订单是谁下的
+这个活动报名截止到哪天
+供应商电话多少
+供应商发货了吗
+货发了没有
+我的包裹发出来了吗
+包裹什么时候能到
+广告花了多少钱
+今天广告花了多少
+推广费还剩多少
+粉丝涨了多少
+抖音粉丝有多少
+上周访客多少
+转化率多少
+客单价多少
+为什么昨天单量掉了
+为什么这单没发
+平台扣点多少
+淘宝扣点是多少
+这个月扣了多少佣金
+物流公司电话多少
+附近哪里有打印店
+高铁票还有吗
+明天的票还有没有
+今天的报价是多少
+报价单过期了没有
+工资什么时候发
+淘宝开店要交多少保证金
+微信怎么收款
+地图上我家店评分多少
+我家店在美团上评分多少
+想知道昨天卖了多少
+我想问一下昨天卖了多少
+请问昨天卖了多少
+今天拍了几单
+今天直播间有多少人
+What's the weather tomorrow?
+How much did we make yesterday?
+How many orders need shipping?
+Did the customer reply?
+Has the payment arrived?
+Has my package shipped?
+Did my payment go through?
+When does my subscription renew?
+What is the delivery address?
+Who posted the last review?
+What's our return rate?
+How much does it cost to ship to Shanghai?
+How do I add a product?`;
 /** 要一样东西、要动手的；答应一声、没说清是什么的也在内。 */
 const WANTING = `
 登录京东，把上个月的发票发我
@@ -313,7 +388,256 @@ check stock, restock if low
 看看合同文件里写的是几号到期，只读，不要改
 给新品做一个网页
 上周的订单，给我来份明细
-Log in and export last week's orders to a spreadsheet`;
+Log in and export last week's orders to a spreadsheet
+查一下库存没货的下架
+查一下库存 没货的下架
+看看有没有退款申请都同意了
+看看谁还没付款催一下
+看看哪些订单超时了取消掉
+登录后台看看有没有退款申请有就通过
+帮我看看哪家便宜就在哪家下单
+哪个便宜买哪个
+哪家近就订哪家
+哪个卖得好就多进哪个
+帮我买几箱纸巾
+帮我进几箱可乐
+幫我買幾箱紙巾
+帮我订几张明天去上海的高铁票
+帮我约几个客户明天见面
+帮我加几个好友
+帮我充几百块话费
+今天的订单能帮我发货吗
+能帮我发货吗？
+能帮我把货发了吗？
+今天有几单没发货都发货
+能不能帮我退款？
+能帮我退款吗
+这单能帮我取消吗？
+能帮我取消这个订单吗
+可以帮我改一下价格吗
+能帮我改下地址吗
+能幫我取消訂單嗎
+能帮我下单吗？
+帮我下单好吗
+能帮我续费吗？
+能帮我付一下水电费吗？
+帮我交一下电费行吗？
+能帮我订个酒店吗？
+能帮我预约明天的理发吗
+能不能帮我抢张票？
+能帮我报个名吗？
+能帮我请个假吗？
+能帮我打个电话给供应商吗？
+能帮我联系一下供应商吗
+能帮我投诉这个商家吗？
+能帮我申请退货吗
+能帮我拉黑这个买家吗？
+帮我点3杯奶茶行吗
+帮我点两份外卖好吗
+明天7点叫我起床好吗
+明早8点喊我一声好吗？
+能帮我定个闹钟吗
+能帮我做菜单吗？
+能帮我做网页吗？
+能帮我做名片吗
+能帮我写封感谢信吗？
+能帮我写代码吗？
+你能帮我建群吗？
+能帮我翻译一下这封邮件吗
+能帮我上架新品吗？
+能帮我上个新品吗
+能帮我开个店吗？
+能把这个下架吗
+这款能下架吗？
+没问题就下单
+没问题就付款
+没问题的话就提交
+没什么问题就付了吧
+有问题的订单都取消
+有问题的退掉
+还是取消吧
+还是改成199吧
+还是换顺丰
+还是下架吧
+還是取消吧
+你看着处理吧
+看着点后台有新单就接
+看到有新订单就接单
+看到差评就申诉
+看见退款就同意
+有人问就说没货
+有人问价就报199
+问一下供应商这批货几号到
+帮我问问客户地址对不对
+问问小李明天来不来
+帮我问下房东能不能便宜点
+帮我问一下买家要什么颜色
+告诉小李今天有几单
+告诉客户什么时候到货
+告诉买家快递到哪了
+告诉大家明天几点开门
+跟客户说一下几点能到
+跟客户解释一下为什么迟了
+跟老板汇报一下今天卖了多少
+向王总汇报今天的销售额
+跟买家说说什么时候能发货
+群里说一声明天几点开门
+群里问一下谁明天上班
+给客户打电话问问收到货没有
+检查一下没问题就提交
+检查一下库存不够的补上
+核对一下不对的改过来
+核对一下账不平的调平
+价格看着不对改一下
+标题换个好看的
+店铺名字改好看些
+首页背景换个好看的
+没人看的商品都下架
+谁没付款就取消谁的订单
+有几单退几单
+要多少就下多少
+比较急先下单
+登录后台处理差评，看看还有几条
+登录后台处理一下售后，看看还剩几单
+打开美团接单，看看有几单
+登录后台上架新品，看看有没有问题
+登录后台下架这款，看看成功没有
+登录后台取消那个订单，看看成功没有
+登录后台确认收货，看看还有几单没到
+登录后台核销这张券，看看还剩几张
+登录后台报名活动，看看几号截止
+打开满减活动，看看有没有生效
+打开拼单功能，看看有没有生效
+打开店铺的营业开关，看看客人能不能下单
+进入后台清空购物车，看看还有没有
+登录后台重置密码，看看能不能用
+登录后台撤回昨天的活动，看看成功没有
+登录后台屏蔽这个买家，看看生效没有
+登录后台同意退款，看看到账没有
+登录后台通过这个申请，看看还有几个
+登录后台接受订单，看看有几单
+登录后台换个头像，看看好不好看
+登录后台调一下库存，看看对不对
+登录后台调价，看看生效没有
+登录后台充值，看看到账没有
+登录后台转账，看看到账没有
+打开微信联系客户，问问他要不要货
+打开抖音点赞这条视频，看看有多少赞
+打开抖音关注这个号，看看有多少粉丝
+查一下快递到哪了催一下
+查一下昨天有几单记到账本里
+查一下今天有几单更新到看板
+查一下库存同步到飞书
+查一下昨天的销售额登记一下
+查一下明天天气告诉小李
+查一下哪款快没货了多进点
+查一下那个差评申诉一下
+查一下怎么注册然后注册一个
+查一下怎么退款然后退了
+看看明天的票买最早的
+看看明天的会改到后天
+看看附近哪家评分高订个位
+看看这个商品多少钱合适就买
+看看这个价格行不行，不行就问问别家
+看看哪些过期了都删了
+看看哪些过期了删掉
+看看哪几个差评能删就删
+看看购物车里有什么都买了
+看看有没有优惠券领一下
+看看有没有优惠券有就领
+看看哪个客服在忙转给别人
+看看邮箱有没有新邮件都标成已读
+看看店铺活动怎么报名帮我报上
+看一下那个退货申请批一下
+看一下这个申请没问题就批了
+看下后台有没有待审核的都过了
+帮我看下有没有新单有就接
+帮我查查哪个供应商便宜跟他订十箱
+查一下地址错的改过来
+查一下地址 错的改过来
+查一下订单（没付款的取消）
+查一下订单、取消没付款的
+查一下订单然后取消没付款的
+查一下订单再取消没付款的
+查下库存，看看哪几款没货，查完下架没货的
+为什么还没下架？赶紧查一下下架
+怎么还不退款啊？快点看看退了
+怎么还没发货？你看看今天能不能发货
+价格怎么是99？看着改成199
+這個訂單怎麼還沒取消？幫我看看取消掉
+這幾單能幫我退款嗎
+查一下庫存沒貨的下架
+看看誰沒付款催一下
+看看有没有退宽申请都同义了
+帮我看着点快递到了告诉我
+帮我算算这个月该发多少工资发了
+能录入一下今天的订单吗？
+能帮我录一下今天的账吗
+能帮我排一下下周的班吗？
+能帮我排个班吗？
+帮我排下周谁上班
+能更新一下库存吗
+能帮我安装一下软件吗？
+能帮我重启一下电脑吗？
+能帮我备份一下吗？
+能帮我清理一下电脑吗
+能帮我关店吗？
+能不能先停掉这个广告？
+广告能停掉吗？
+能帮我开个直播吗？
+能帮我置顶这条吗？
+do it please
+Do the refund for order 1023
+Please do the refund
+Can you refund order 1023?
+Could you refund this customer?
+Can you approve the pending refunds?
+Can you approve it?
+Can you restock the blue ones?
+Can you order two more boxes?
+Could you order lunch for us?
+Can you reorder whatever is running low?
+Can you call the supplier?
+Can you message the buyer?
+Can you text Tom?
+Can you let Tom know when we open?
+Tell the customer when it ships
+Tell Tom how many orders we had
+Ask the supplier when it arrives
+Ask Tom which size he wants
+Remind me when the order ships
+Remind me when it is 3pm
+Wake me when it is done
+Check stock then restock the low ones
+Check the orders then refund the late ones
+Check which one is cheaper then order it
+Check me in for tomorrow's flight
+Check in guest Wang
+Check out my cart
+Approve the refunds that are pending
+Restock the items that are low
+Refund the order that was late
+Hide the products that are out of stock
+The price is wrong please fix it
+There are 3 refund requests please approve them
+Look up flights to Shanghai then reserve the earliest
+Look after the inbox today
+See to the refunds
+Can you translate this page?
+Can you schedule a meeting with Tom?
+Can you set the price to 199?
+Can you block this buyer?
+Could you move the meeting to Friday?
+Would you mind closing the store early today?
+Can you close the store?
+Log in to the store, restock what is low
+Go to the store page, is it live? Unlist it if it is
+Log in, approve whatever is pending
+Open the promo, see if it works
+Fix whatever is broken
+Is it possible to refund this?
+Why is this still listed? Do unlist it
+Check my calendar, move whatever is on Friday`;
 const linesOf = (text: string) => text.trim().split("\n");
 
 describe("要的不只是一句答复，写了也不算", () => {
@@ -323,10 +647,52 @@ describe("要的不只是一句答复，写了也不算", () => {
         expect([content, after(["user", content])]).toEqual([content, true]);
   });
 
-  test("别的一律不算", () => {
+  test("别的一律不算，逗号写没写、是不是用问的口气说都一样", () => {
     for (const ask of linesOf(WANTING))
-      for (const content of [ask, frameFiring(ask)])
-        expect([content, after(["user", content])]).toEqual([content, false]);
+      for (const how of [
+        ask,
+        ask.replaceAll("，", ""),
+        ask.replaceAll("，", " "),
+        ask.replaceAll("，", "、"),
+        `能帮我${ask}吗？`,
+      ])
+        for (const content of [how, frameFiring(how)])
+          expect([content, after(["user", content])]).toEqual([content, false]);
+  });
+
+  test("要它以后一直做、等着做的，答这一次不算；到点由服务器交代的，说的就是这一次", () => {
+    for (const ask of [
+      "每天早上9点登录后台，看一下昨天有几单退款",
+      "以后每天查一下昨天有几单告诉我",
+      "每小时看一下有没有新订单，告诉我",
+    ]) {
+      expect([ask, after(["user", ask])]).toEqual([ask, false]);
+      expect([ask, after(["user", frameFiring(ask)])]).toEqual([ask, true]);
+    }
+    for (const ask of [
+      "有新订单就告诉我几单",
+      "库存低于10件告诉我",
+      "降价了告诉我",
+    ])
+      expect([ask, after(["user", ask])]).toEqual([ask, false]);
+  });
+
+  test("员工问他要不要做，他答应了：不算", () => {
+    for (const [ask, offer, ...answers] of [
+      [
+        "昨天有几单退款？",
+        "有一单申请退款，金额 58 元。要不要同意？",
+        ...["没问题", "还是退了吧", "你看着办吧", "现在呢？"],
+      ],
+      ["有没有超时没付款的订单？", "有三单超时。需要我取消吗？", "没问题"],
+      ["明天去上海的高铁最早几点？", "6:12 的 G102。要不要订？", "没问题"],
+      ["Are there any refund requests?", "Two. Shall I refund them?", "Do it"],
+    ] as [string, string, ...string[]][])
+      for (const answer of answers)
+        expect([
+          answer,
+          after(["user", ask], ["assistant", offer], ["user", answer]),
+        ]).toEqual([answer, false]);
   });
 
   test("流程的一步带着整件活的那一行、前面步骤的产出：都只是在问才算", () => {
@@ -447,6 +813,7 @@ describe("要的不只是一句答复，写了也不算", () => {
         [...says(HANDED_IN), ends("stop")],
       );
     expect(used("ask_person", { question: "要不要做成表格？" })).toBe(false);
+    expect(used("ask_person", { question: "要不要取消？" })).toBe(false);
     expect(used("ask_person", { question: "看哪一天的？" })).toBe(true);
     expect(used("computer_navigate", { url: "https://a.test/report" })).toBe(
       true,
@@ -488,6 +855,10 @@ describe("要的不只是一句答复，写了也不算", () => {
     const started = performance.now();
     for (const words of long) {
       after(["user", words], ["assistant", words], ["user", "上周有几单？"]);
+      after([
+        "user",
+        `${groupFraming("小王", ["小李"])}\n\n${handedOn(words, words, words)}`,
+      ]);
       whereWorkBegan([
         { id: "u", role: "user", content: "上周有几单？" },
         { id: "a", role: "assistant", content: words },
@@ -519,6 +890,11 @@ describe("要的不只是一句答复，写了也不算", () => {
     // 原来是叫别的员工做的。
     const table = "@小李 登录后台，把上周的订单做成表格";
     expect(inGroup("@小王 你来做吧", table)).toBe(false);
+    for (const before of [
+      "@小李 登录后台，把没付款的订单都取消",
+      "@小李 登录后台，同意那笔退款",
+    ])
+      expect(inGroup("@小王 怎么还没好？", before)).toBe(false);
     // 别的员工转过来的，前后几段都看。
     const handedOver = (said: string, rest: string) =>
       inGroup(handedOn("小李", said, rest));
@@ -529,6 +905,9 @@ describe("要的不只是一句答复，写了也不算", () => {
         "上周的订单要做成表格，我做了一半。",
       ),
     ).toBe(false);
+    expect(
+      handedOver("@小王 你看看剩下几单", "没付款的订单要取消，我取消了一半。"),
+    ).toBe(false);
   });
 
   test("几段内容里的字也看，附了东西的也当要", () => {
@@ -538,6 +917,18 @@ describe("要的不只是一句答复，写了也不算", () => {
     expect(after(["user", [text(ASK), text("做成表格")]])).toBe(false);
     expect(after(["user", [text(ASK), image]])).toBe(false);
   });
+});
+
+test("算交了的，卡上写明只有一段话，再是它说的：要的是不是只有这些，由本人看", () => {
+  expect(wordsOnly([...says("我先看看。"), ...says(HANDED_IN)])).toEqual({
+    kind: "deliverable",
+    components: [],
+    attachments: [],
+    notes: [WORDS_ONLY, `${ANSWER}\n${CHECKED}`],
+  });
+  const long = wordsOnly(says("长".repeat(5_000))).notes?.[1] ?? "";
+  expect(long.length).toBeLessThan(1_100);
+  expect(long).toEndWith("全文在对话里");
 });
 
 test("告诉员工的话加在说明里，原来的说明和对话都不动；用不上了就拿掉", () => {

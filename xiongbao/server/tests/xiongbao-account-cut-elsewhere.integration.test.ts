@@ -14,7 +14,7 @@ import { computerActionOrigin } from "../src/computer/action-identity";
 import { groupBotThreads, threads } from "../src/db/schema";
 import { endAskedElsewhere } from "../src/devices/asked-elsewhere";
 import { createDeviceChannel } from "../src/devices/channel";
-import { ACTION_CUT, createDeviceQueue } from "../src/devices/queue";
+import { ASKED_ACTION_CUT, createDeviceQueue } from "../src/devices/queue";
 import {
   createQueuedResultNotices,
   createThreadResultPoster,
@@ -150,28 +150,50 @@ test.each([
   },
 );
 
-test("断开以后才要排到同事电脑上的一步（在别处收下的那一轮还没停）：不收；恢复以后新交代的照收", async () => {
-  const [asker, owner] = [
-    await person({ bound: true }),
-    await person({ bound: true }),
-  ];
-  const at = await away(asker, owner);
-  const late = (command: string, until?: Promise<void>) =>
-    at.ask(command, "xiongbao", asker.id, until).then(
-      () => "queued",
-      (error: Error) => error.message,
-    );
-  const { promise: working, resolve: begin } = Promise.withResolvers<void>();
-  const before = late("echo old", working);
-  await asker.cut();
-  expect(await late("echo cut")).toBe(ACTION_CUT);
-  await asker.uncut();
-  begin();
-  expect(await before).toBe(ACTION_CUT);
-  expect(await late("echo new")).toBe("queued");
-  await at.open();
-  expect(at.ran).toEqual(["echo new"]);
-});
+test.each([
+  ["只断开熊宝账号", false, "xiongbao"],
+  ["看不出凭什么登录的", false, "unknown"],
+  ["只留熊宝账号登录", true, "own"],
+] as const)(
+  "断开以后才要排到同事电脑上的一步（在别处收下的那一轮还没停），%s：不收，不说是谁的账号",
+  async (_how, accountOnly, via) => {
+    setUp(accountOnly);
+    try {
+      const [asker, owner] = [
+        await person({ bound: true }),
+        await person({ bound: true }),
+      ];
+      const at = await away(asker, owner);
+      const late = (command: string, until?: Promise<void>) =>
+        at.ask(command, via, asker.id, until).then(
+          () => "queued",
+          (error: Error) => error.message,
+        );
+      const held = [0, 1].map(() => Promise.withResolvers<void>());
+      const before = held.map(({ promise }, n) => late(`echo ${n}`, promise));
+      await asker.cut();
+      held[0]?.resolve();
+      expect(await before[0]).toBe(ASKED_ACTION_CUT);
+      // 同事的员工在群里照着说，大家都看得到。
+      expect(ASKED_ACTION_CUT).not.toContain("账号");
+      // 断开以后收下的：写明凭这个账号的不收；看不出的是他用原来的登录交代的，或者批准过的。
+      expect(await late("echo cut")).toBe(
+        via === "unknown" ? "queued" : ASKED_ACTION_CUT,
+      );
+      await asker.uncut();
+      held[1]?.resolve();
+      expect(await before[1]).toBe(ASKED_ACTION_CUT);
+      expect(await late("echo new")).toBe("queued");
+      await at.open();
+      expect(at.ran).toEqual([
+        ...(via === "unknown" ? ["echo cut"] : []),
+        "echo new",
+      ]);
+    } finally {
+      setUp();
+    }
+  },
+);
 
 test("同事自己断开：别人请他的员工做的，凭什么登录请的不算数，照旧按看不出的作废", async () => {
   const [asker, owner] = [

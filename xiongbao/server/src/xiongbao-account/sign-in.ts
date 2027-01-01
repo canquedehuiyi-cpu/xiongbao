@@ -390,16 +390,21 @@ async function cutSince(
   return last !== undefined && Number(last.at) >= at;
 }
 
-/** 凭 `via` 做的一件活，收下以后断开了没有，后来又恢复的也算：做着做着要排到同事的电脑上时问，那里看不见他的账号。 */
+/**
+ * 凭 `via` 做的一件活，收下以后断开了没有，后来又恢复的也算：做着做着要排到同事的电脑上时问，那里看不见他的账号。
+ * 断开以后才收下的，只有写明凭熊宝账号的不做；看不出凭什么的（从队列里领来的群组一轮、批准过的一步）多半是他用原来的登录
+ * 交代的，照做。
+ */
 export async function cutSinceAsked(
   userId: string,
   via: SignedInWith,
 ): Promise<boolean> {
   const { database } = state;
-  if (via === "own" || !database) return false;
   const since = workSince();
+  if (!database || (via === "own" && !(await ownAlsoEnds(userId))))
+    return false;
   return (
-    (await accountCut(database, userId)) === true ||
+    (via !== "unknown" && (await accountCut(database, userId)) === true) ||
     (await cutSince(database, userId, since))
   );
 }

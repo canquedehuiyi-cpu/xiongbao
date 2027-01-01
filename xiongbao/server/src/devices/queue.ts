@@ -133,6 +133,9 @@ export const DEVICE_STOPPED =
 /** An action for an offline device, asked for by a sign-in that is gone by now: never queued. */
 export const ACTION_CUT =
   "熊宝账号已停用或注销，这一步没有执行，之后也不会自动执行。需要的话请用原来的登录重新发起。";
+/** The same for a step asked of a colleague's employee: what it answers may be read by a whole group. */
+export const ASKED_ACTION_CUT =
+  "这一步已经作废，没有执行，之后也不会自动执行。需要的话请重新交代。";
 /** What a paused device answers every new action with until its owner has checked and resumed it. */
 export const DEVICE_PAUSED =
   "这台设备已暂停：有一项操作可能已经执行，但没有收到结果。请设备的主人先在「设置 › 电脑与设备」里核查并恢复，再让员工继续操作这台设备。";

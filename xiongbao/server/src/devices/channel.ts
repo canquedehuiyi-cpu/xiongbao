@@ -4,7 +4,7 @@ import { computerActionOrigin } from "../computer/action-identity";
 import { consentDue } from "../legal/gate";
 import { arrangedNow, cutSinceAsked } from "../xiongbao-account/sign-in";
 import {
-  ACTION_CUT,
+  ASKED_ACTION_CUT,
   actionFingerprint,
   DEVICE_PAUSED,
   DeviceDeliveryError,
@@ -505,7 +505,7 @@ export function createDeviceChannel(options?: {
               origin?.actorId === target.tenantId ? undefined : origin?.actorId;
             const askedWith = asker ? await arrangedNow(asker) : undefined;
             if (asker && askedWith && (await cutSinceAsked(asker, askedWith)))
-              throw new DeviceDeliveryError(ACTION_CUT, false);
+              throw new DeviceDeliveryError(ASKED_ACTION_CUT, false);
             await queue.enqueue(target, {
               key,
               action,
