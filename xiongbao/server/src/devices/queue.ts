@@ -21,7 +21,7 @@ import {
 } from "drizzle-orm";
 import { dropAcpTurnsOf } from "../agents/acp/account-cut";
 import type { Database } from "../db/client";
-import { threadRuns, workItems } from "../db/schema";
+import { registeredDevices, threadRuns, workItems } from "../db/schema";
 import { actAs } from "../tenant/act-as";
 import { runAsTenant } from "../tenant/context";
 import type { SignedInWith } from "../tenant/sign-in-frame";
@@ -384,7 +384,8 @@ async function pressedAt(
 
 /**
  * Going on with a computer in a conversation, where that is not plainly leaving another one for it just now:
- * they left none, or it was left at some moment before, or it is not known when.
+ * they left none, or it was left at some moment before, or it is not known when. For what does not say which
+ * computer it was approved for; what does is held to that one.
  */
 export type Left = "none" | { at?: Date | undefined; why: CalledOff };
 
@@ -437,8 +438,23 @@ export async function giveUpWaiting(
       ...(deviceId ? { deviceId } : {}),
       ...("runId" in of && of.runId ? { runId: of.runId } : {}),
     });
-  if (card)
+  if (card) {
+    const theirs = await transaction
+      .selectDistinct({ id: registeredDevices.deviceId })
+      .from(registeredDevices)
+      .where(eq(registeredDevices.tenantId, tenantId));
     for (const id of of.cardIn) {
+      for (const other of theirs)
+        if (other.id !== deviceId)
+          await writeTakenBack(
+            transaction,
+            tenantId,
+            `left:${id}/${other.id}`,
+            {
+              at,
+              why,
+            },
+          );
       const left = of.left?.get(id);
       if (left !== "none")
         await writeTakenBack(transaction, tenantId, `left:${id}`, {
@@ -446,6 +462,7 @@ export async function giveUpWaiting(
           why: left?.why ?? why,
         });
     }
+  }
   if (!bot && threadIds.length === 0) return [];
   return giveUp(
     transaction,

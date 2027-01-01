@@ -326,6 +326,33 @@ describe("each task picks its own machine", () => {
     });
   });
 
+  test("a task that begins while its own pick is looked up is kept to", async () => {
+    const read = Promise.withResolvers<void>();
+    let waits = false;
+    const selector = createDeviceSelector({
+      ownerOf: async () => TENANT,
+      devicesOf: async () => {
+        if (waits) {
+          waits = false;
+          await read.promise;
+        }
+        return [
+          { deviceId: "laptop", online: true },
+          { deviceId: "desktop", online: true },
+        ];
+      },
+      isReachable: () => true,
+    });
+    waits = true;
+    const own = selector.forBot("bot-1");
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    const task = await selector.forTask("bot-1", "run-a");
+    read.resolve();
+    await own;
+    expect(await selector.forBot("bot-1")).toEqual(task);
+    expect(selector.held("bot-1", TENANT)?.deviceId).toBe(task.deviceId);
+  });
+
   test("a tenant with no paired machine is refused, and a Bot with no tenant too", async () => {
     const selector = selectorFor([], () => false);
     await expect(selector.forTask("bot-1", "run-1")).rejects.toThrow(
