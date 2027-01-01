@@ -475,7 +475,15 @@ export function readReleasePolicy(
 
 /** Drizzle's migration journal; its last entry's tag is the database a commit migrates to. */
 export const MIGRATION_JOURNAL = "server/drizzle/meta/_journal.json";
-function lastMigration(repositoryRoot: string, revision: string): string {
+export interface MigrationJournalEntry {
+  idx: number;
+  tag: string;
+}
+
+export function readMigrationJournal(
+  repositoryRoot: string,
+  revision: string,
+): MigrationJournalEntry[] {
   let text: string;
   try {
     text = git(repositoryRoot, "show", `${revision}:${MIGRATION_JOURNAL}`);
@@ -483,14 +491,139 @@ function lastMigration(repositoryRoot: string, revision: string): string {
     throw new Error(`${revision} has no ${MIGRATION_JOURNAL}.`);
   }
   const journal: unknown = JSON.parse(text);
-  const entries =
+  const raw =
     typeof journal === "object" && journal !== null && "entries" in journal
       ? journal.entries
       : undefined;
-  const tag = Array.isArray(entries) ? entries.at(-1)?.tag : undefined;
-  if (typeof tag !== "string" || !tag)
+  if (!Array.isArray(raw) || raw.length === 0)
     throw new Error(`${MIGRATION_JOURNAL} at ${revision} has no migrations.`);
-  return tag;
+  return raw.map((entry, position) => {
+    const idx =
+      typeof entry === "object" && entry !== null && "idx" in entry
+        ? entry.idx
+        : undefined;
+    const tag =
+      typeof entry === "object" && entry !== null && "tag" in entry
+        ? entry.tag
+        : undefined;
+    if (typeof idx !== "number" || !Number.isInteger(idx) || idx < 0)
+      throw new Error(
+        `${MIGRATION_JOURNAL} at ${revision} entry ${position} has invalid idx.`,
+      );
+    if (typeof tag !== "string" || !tag)
+      throw new Error(
+        `${MIGRATION_JOURNAL} at ${revision} entry ${position} has invalid tag.`,
+      );
+    return { idx, tag };
+  });
+}
+
+function lastMigration(repositoryRoot: string, revision: string): string {
+  const last = readMigrationJournal(repositoryRoot, revision).at(-1);
+  if (!last)
+    throw new Error(`${MIGRATION_JOURNAL} at ${revision} has no migrations.`);
+  return last.tag;
+}
+
+/** Strips SQL block and line comments so rollback notes in headers never trigger false positives. */
+function stripSqlComments(sql: string): string {
+  return sql.replace(/\/\*[\s\S]*?\*\//g, " ").replace(/--.*$/gm, " ");
+}
+
+const MANUAL_RECOVERY_PATTERNS: ReadonlyArray<{
+  reason: string;
+  pattern: RegExp;
+}> = [
+  { reason: "creates trigger", pattern: /\bCREATE\s+TRIGGER\b/i },
+  {
+    reason: "creates function",
+    pattern: /\bCREATE\s+(?:OR\s+REPLACE\s+)?FUNCTION\b/i,
+  },
+  {
+    reason: "drops constraint",
+    pattern: /\bDROP\s+CONSTRAINT\b/i,
+  },
+  {
+    reason: "drops table or column",
+    pattern: /\bDROP\s+(?:TABLE|COLUMN)\b/i,
+  },
+  {
+    reason: "rewrites or backfills rows",
+    pattern: /\b(?:INSERT\s+INTO|UPDATE|DELETE\s+FROM)\s+public\./i,
+  },
+  {
+    reason: "adds sign-in origin or pause-tracking column",
+    pattern:
+      /\bADD\s+COLUMN\s+(?:IF\s+NOT\s+EXISTS\s+)?"?(?:signed_in_with|account_paused_at)"?\b/i,
+  },
+];
+
+/**
+ * Executable SQL patterns between `from` and `to` that prevent a bare image restart onto the
+ * previous release (requiring backup restore or explicit manual SQL such as stop-revoked or
+ * clear-origins).
+ */
+export function findManualRecoveryReasons(
+  entries: MigrationJournalEntry[],
+  fromTags: string[],
+  readSql: (tag: string) => string | undefined,
+): Array<{ tag: string; reasons: string[] }> {
+  const fromIndices = fromTags
+    .map((tag) => entries.find((entry) => entry.tag === tag)?.idx)
+    .filter((idx): idx is number => idx !== undefined);
+  const startAfter =
+    fromIndices.length > 0
+      ? Math.min(...fromIndices)
+      : Number.NEGATIVE_INFINITY;
+  const findings: Array<{ tag: string; reasons: string[] }> = [];
+  for (const entry of entries) {
+    if (entry.idx <= startAfter) continue;
+    const raw = readSql(entry.tag);
+    if (raw === undefined) continue;
+    const code = stripSqlComments(raw);
+    const reasons = MANUAL_RECOVERY_PATTERNS.filter(({ pattern }) =>
+      pattern.test(code),
+    ).map(({ reason }) => reason);
+    if (reasons.length > 0) findings.push({ tag: entry.tag, reasons });
+  }
+  return findings;
+}
+
+/**
+ * Refuses `rollbackCompatible: true` when any migration added since `compatibility.database.from`
+ * carries triggers, functions, constraint/table/column drops, row rewrites/backfills, or sign-in
+ * origin / account pause columns.
+ */
+export function checkRollbackSafety(
+  repositoryRoot: string,
+  commit: string,
+  policy: ReleasePolicy,
+): void {
+  if (!policy.compatibility.database.rollbackCompatible) return;
+  const entries = readMigrationJournal(repositoryRoot, commit);
+  const findings = findManualRecoveryReasons(
+    entries,
+    policy.compatibility.database.from,
+    (tag) => {
+      try {
+        return git(
+          repositoryRoot,
+          "show",
+          `${commit}:server/drizzle/${tag}.sql`,
+        );
+      } catch {
+        return undefined;
+      }
+    },
+  );
+  if (findings.length > 0) {
+    const detail = findings
+      .map(({ tag, reasons }) => `${tag} (${reasons.join(", ")})`)
+      .join("; ");
+    throw new Error(
+      `${RELEASE_POLICY_FILE} marks compatibility.database.rollbackCompatible as true, but migrations after ${JSON.stringify(policy.compatibility.database.from)} require manual recovery or backup restore: ${detail}. Set compatibility.database.rollbackCompatible to false and upgrade.recovery to "restore-backup".`,
+    );
+  }
 }
 
 /**
@@ -536,6 +669,7 @@ export function checkDatabaseTransition(
     throw new Error(
       `${RELEASE_POLICY_FILE} says this release upgrades databases from ${JSON.stringify(database.from)}, but the starting releases ${JSON.stringify(policy.upgrade.fromVersions)} end at ${JSON.stringify(from)} in their ${MIGRATION_JOURNAL}. Set compatibility.database.from to ${JSON.stringify(from)}.`,
     );
+  checkRollbackSafety(repositoryRoot, commit, policy);
 }
 
 /** The publishing identity and exact source. The upgrade policy is read separately, from the tree. */

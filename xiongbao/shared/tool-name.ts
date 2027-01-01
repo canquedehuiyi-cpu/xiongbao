@@ -1,4 +1,5 @@
 import { OFFER_CHECK_IN_TOOL } from "./check-in-offer";
+import { OFFER_CONNECT_COMPUTER_TOOL } from "./connect-computer";
 import { SHOW_APP_ACCESS_TOOL } from "./connect-prompt";
 import {
   GIT_BRANCH_TOOL,
@@ -216,19 +217,43 @@ export function approvalWords(action: {
   target?: unknown;
   /** 这个人在该应用上的哪一个账号（他有多个时）：地点读作「Gmail 账号 dana@work.example」。 */
   account?: string;
+  /** What the person's computer it is for is called, as in `approvalPhrase`. */
+  computer?: string;
 }): {
   action: string;
   place: string;
 } {
-  const { action: words, place } = approvalParts(action);
-  return { action: words, place };
+  const {
+    action: words,
+    place,
+    computer,
+  } = onComputer(approvalParts(action), action.computer);
+  return {
+    action: words,
+    place: computer ? `${place}（${computer}）` : place,
+  };
+}
+
+/** Places that say only "the computer": the person's own by its name says as much, and which. */
+const JUST_THE_COMPUTER = new Set(["workspace", "你的电脑"]);
+
+/** Which computer an action is on, in its place's stead where that says no more, else beside it. */
+function onComputer(
+  parts: ReturnType<typeof approvalParts>,
+  called: string | undefined,
+): ReturnType<typeof approvalParts> & { computer?: string } {
+  if (!called) return parts;
+  return JUST_THE_COMPUTER.has(parts.place)
+    ? { ...parts, place: `你的电脑${called}` }
+    : { ...parts, computer: `电脑${called}` };
 }
 
 /**
  * What an approval waits on as one phrase, for a card's title and a task's waiting line, by the
  * rules above: "send email（Gmail）", 「在 example.com 上点击」, and a file as its step and its
  * Activity row name it, 「保存文件 todo.txt（在 share 中）」. A step on a whole folder is
- * 「执行命令（在 share 中）」.
+ * 「执行命令（在 share 中）」. On one of the person's own computers it says which, as that is part of
+ * what they allow: 「在 你的电脑「办公室」 上执行命令」, 「在 example.com 上点击（电脑「办公室」）」.
  */
 export function approvalPhrase(action: {
   toolRef: string;
@@ -238,13 +263,27 @@ export function approvalPhrase(action: {
   account?: string;
   /** 动作的效果（`share_private` 是「分享到群」检查）。 */
   effect?: string;
+  /** What the person's computer it is for is called (`computerCalled`), as their page is given it. */
+  computer?: string;
+  /** The same, as it is saved with the request. */
+  display?: { computer?: string };
 }): string {
   const internal = internalPhrase(action);
   if (internal) return internal;
-  const { action: words, place, form } = approvalParts(action);
-  if (form === "in") return `${words}（${inFolder(undefined, place)}）`;
-  if (form === "follows") return `${words} ${place}`;
-  return atPlace(words, place);
+  const {
+    action: words,
+    place,
+    form,
+    computer,
+  } = onComputer(
+    approvalParts(action),
+    action.computer ?? action.display?.computer,
+  );
+  if (form === "in")
+    return `${words}（${[inFolder(undefined, place), computer].filter(Boolean).join("，")}）`;
+  const phrase =
+    form === "follows" ? `${words} ${place}` : atPlace(words, place);
+  return computer ? `${phrase}（${computer}）` : phrase;
 }
 
 /** 外部员工（ACP）请求许可的动作，按 kind 说成中文。 */
@@ -455,6 +494,8 @@ export function approvalContent(action: {
   scope: string;
   args: unknown;
   target?: unknown;
+  /** What the person's computer it is for is called, as in `approvalPhrase`. */
+  computer?: string;
 }): ApprovalContent | null {
   const args =
     action.args &&
@@ -473,26 +514,31 @@ export function approvalContent(action: {
       kind: "command",
       command: args.command,
       /*
-       * Only a folder's command says where it runs. `computer_run_command` runs on the Bot's own
-       * computer, on the person's paired computer, or in their current project's folder, and its
-       * approval (scope "workspace") does not say which: no place beats a wrong one.
+       * A folder's command says where it runs, and one on the person's own computer which that is.
+       * Any other `computer_run_command` runs on the Bot's own computer, on a paired one, or in a
+       * project's folder, and its approval (scope "workspace") does not say which: no place beats a
+       * wrong one.
        */
       ...(folder
         ? {
             where: folderPlace(action.target),
             access: args.writable === true ? "可以修改文件夹里的文件" : "只读",
           }
-        : {}),
+        : action.computer
+          ? { where: `你的电脑${action.computer}` }
+          : {}),
       ...(timeout ? { timeout } : {}),
     };
   }
-  if (!args) return null;
   const shown = folder
     ? Object.fromEntries(
-        Object.entries(args).filter(([key]) => !FOLDER_HANDLES.has(key)),
+        Object.entries(args ?? {}).filter(([key]) => !FOLDER_HANDLES.has(key)),
       )
     : args;
-  const fields = approvalDetails(shown);
+  const fields = [
+    ...(action.computer ? [{ label: "电脑", value: action.computer }] : []),
+    ...(shown ? approvalDetails(shown) : []),
+  ];
   return fields.length > 0 ? { kind: "fields", fields } : null;
 }
 
@@ -527,7 +573,7 @@ export function ruleTitle(rule: { toolRef: string; scope: string }): {
   place: boolean;
 } {
   const upper = (text: string) => text.charAt(0).toUpperCase() + text.slice(1);
-  if (rule.toolRef === "*") return { title: "任何操作", place: false };
+  if (rule.toolRef === "*") return { title: ANY_ACTION, place: false };
   if (rule.toolRef === "host/*")
     return { title: "你的文件夹中的任何操作", place: false };
   const ref = rule.toolRef.replace(/^mcp\//, "");
@@ -548,6 +594,21 @@ export function ruleTitle(rule: { toolRef: string; scope: string }): {
     title: upper(approvalWords({ toolRef: ref, scope: rule.scope }).action),
     place: false,
   };
+}
+
+const ANY_ACTION = "任何操作";
+
+/**
+ * A saved rule by one whole name, place and all: 「在 chat.example.com 上点击」, 「Gmail 上的任何操作」. Two
+ * rules for one action on two sites share a {@link ruleTitle}, so wherever a rule is named away from
+ * its own row (what was just taken back, what still covers it) the title alone would not say which.
+ */
+export function ruleName(rule: { toolRef: string; scope: string }): string {
+  const { title, place } = ruleTitle(rule);
+  if (place || rule.scope === "*") return title;
+  return title === ANY_ACTION
+    ? `${rule.scope} 上的${ANY_ACTION}`
+    : atPlace(title, rule.scope);
 }
 
 /** What a browser action asks to do, said as its step says it. */
@@ -717,6 +778,11 @@ const OWN_TOOLS: Record<string, OwnTool> = {
   [SHOW_APP_ACCESS_TOOL]: {
     running: "正在查看应用权限",
     done: "查看了应用权限",
+    answersTheModel: true,
+  },
+  [OFFER_CONNECT_COMPUTER_TOOL]: {
+    running: "正在准备连接电脑",
+    done: "问了要不要连接电脑",
     answersTheModel: true,
   },
   [SEARCH_TOOLS]: {

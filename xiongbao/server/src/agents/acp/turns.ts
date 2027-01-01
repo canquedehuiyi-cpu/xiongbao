@@ -1,6 +1,16 @@
-import { and, asc, eq, inArray, notInArray, sql } from "drizzle-orm";
+import {
+  and,
+  asc,
+  eq,
+  inArray,
+  isNotNull,
+  notExists,
+  notInArray,
+  type SQL,
+  sql,
+} from "drizzle-orm";
 import type { Database } from "../../db/client";
-import { type AcpTurnStatus, acpTurns } from "../../db/schema";
+import { type AcpTurnStatus, acpTurns, botLifecycle } from "../../db/schema";
 import { runAsTenant } from "../../tenant/context";
 import type { SignedInWith } from "../../tenant/sign-in-frame";
 import { refusedAtCut } from "../../xiongbao-account/sign-in";
@@ -63,16 +73,37 @@ export function acpPromptOf(row: Pick<AcpTurnRow, "prompt">): {
   trial?: true;
   signedInWith?: SignedInWith;
   accountCut?: true;
+  /** Cancelled because its computer was removed, and told like a cut ({@link CUT_MARKS}). */
+  computerRemoved?: true;
+  /**
+   * Dropped with the rest of what waited while its person's whole account was disabled; `acted`: and an
+   * action had been done in its conversation before.
+   */
+  voided?: true | "acted";
+  /** When it was last handed to the computer, in epoch milliseconds (`claim`). */
+  claimedAt?: number;
 } {
   const { prompt } = row;
   if (Array.isArray(prompt)) return { content: prompt };
   if (prompt && typeof prompt === "object") {
-    const { content, runRef, trial, signedInWith, accountCut } = prompt as {
+    const {
+      content,
+      runRef,
+      trial,
+      signedInWith,
+      accountCut,
+      computerRemoved,
+      voided,
+      claimedAt,
+    } = prompt as {
+      claimedAt?: unknown;
       content?: unknown;
       runRef?: unknown;
       trial?: unknown;
       signedInWith?: unknown;
       accountCut?: unknown;
+      computerRemoved?: unknown;
+      voided?: unknown;
     };
     return {
       content: Array.isArray(content) ? content : [],
@@ -82,6 +113,9 @@ export function acpPromptOf(row: Pick<AcpTurnRow, "prompt">): {
         ? { signedInWith }
         : {}),
       ...(accountCut ? { accountCut: true as const } : {}),
+      ...(computerRemoved ? { computerRemoved: true as const } : {}),
+      ...(voided === true || voided === "acted" ? { voided } : {}),
+      ...(typeof claimedAt === "number" ? { claimedAt } : {}),
     };
   }
   return { content: [] };
@@ -99,8 +133,14 @@ export const CUT_MARKS = {
 } as const;
 export type CutMark = (typeof CUT_MARKS)[keyof typeof CUT_MARKS];
 export const cutMark = sql`${acpTurns.prompt}->>'accountCut'`;
+const promptWith = (more: SQL) =>
+  sql`(case when jsonb_typeof(${acpTurns.prompt}) = 'array' then jsonb_build_object('content', ${acpTurns.prompt}) else ${acpTurns.prompt} end) || ${more}`;
 export const promptMarked = (mark: CutMark) =>
-  sql`(case when jsonb_typeof(${acpTurns.prompt}) = 'array' then jsonb_build_object('content', ${acpTurns.prompt}) else ${acpTurns.prompt} end) || jsonb_build_object('accountCut', ${mark}::text)`;
+  promptWith(sql`jsonb_build_object('accountCut', ${mark}::text)`);
+
+/** Never started and void: its conversation is still to be told (`createDroppedTurnNotices`), as `voided`. */
+export const promptDropped = (acted: SQL<boolean>) =>
+  sql`${promptMarked(CUT_MARKS.untold)} || jsonb_build_object('voided', case when ${acted} then '"acted"'::jsonb else 'true'::jsonb end)`;
 
 export type AcpTurnStore = {
   /** Queue a turn. A `turnId` already stored is left as it is. */
@@ -121,7 +161,10 @@ export type AcpTurnStore = {
     threadId: string,
     agentId: string,
   ): Promise<AcpTurnRow | null>;
-  /** Every `queued` turn for this device, oldest first. */
+  /**
+   * Every `queued` turn for this device, oldest first, but not of an employee its person has paused:
+   * those stay in the queue, and start once the employee is resumed.
+   */
   queuedForDevice(tenantId: string, deviceId: string): Promise<AcpTurnRow[]>;
   /**
    * Moves the tenant's turn to `status` (and `lastSeq` up to `lastSeq`). False when the tenant has
@@ -250,6 +293,18 @@ export function createAcpTurnStore(
               eq(acpTurns.tenantId, tenantId),
               eq(acpTurns.deviceId, deviceId),
               eq(acpTurns.status, "queued"),
+              notExists(
+                database
+                  .select({ agentId: botLifecycle.agentId })
+                  .from(botLifecycle)
+                  .where(
+                    and(
+                      eq(botLifecycle.ownerUserId, tenantId),
+                      eq(botLifecycle.agentId, acpTurns.agentId),
+                      isNotNull(botLifecycle.pausedAt),
+                    ),
+                  ),
+              ),
             ),
           )
           .orderBy(...oldestFirst),
@@ -352,7 +407,13 @@ export function createAcpTurnStore(
       const [row] = await runAsTenant(tenantId, () =>
         database
           .update(acpTurns)
-          .set({ status: "sent", updatedAt: sql`now()` })
+          .set({
+            status: "sent",
+            prompt: promptWith(
+              sql`jsonb_build_object('claimedAt', ${Date.now()}::bigint)`,
+            ),
+            updatedAt: sql`now()`,
+          })
           .where(
             and(
               eq(acpTurns.tenantId, tenantId),

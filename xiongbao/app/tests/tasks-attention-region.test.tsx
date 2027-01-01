@@ -10,6 +10,10 @@ import {
 } from "@tanstack/react-router";
 import { cleanup, render } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import {
+  VOIDED_ACTION_REASONS,
+  VOIDED_REASON,
+} from "@xiongbao/shared/voided-work";
 import { agentKeys } from "@/lib/agents/queries";
 import {
   AttentionRegion,
@@ -266,7 +270,7 @@ test("cards print A3's sources and the 已结束 statuses", () => {
 /*
  * Spec C3 on the card: a routine the fatigue rule switched off closes its tenth failure's card with
  * `deliverableRef: { kind: "circuit_breaker", ... }` (see `server/src/routines/runner.ts`). The board
- * shows that as 已熔断·已自动停用 with the way to the page where it can be switched back on, and the
+ * shows that as 系统已暂停 with the way to the page where it can be switched back on, and the
  * card stays in 需要操作 until a person archives it.
  */
 const BREAKER = {
@@ -344,7 +348,7 @@ test("only a failed card whose ref is a circuit breaker reads as one", () => {
   expect(breakerOf({ status: "running", deliverableRef: BREAKER })).toBeNull();
 });
 
-test("a breaker-closed failure shows 已熔断·已自动停用 with a link to 自主工作, in 需要操作", async () => {
+test("a breaker-closed failure shows 系统已暂停 with a link to 自主工作, in 需要操作", async () => {
   const view = drawRouted([
     failedCard("tripped", BREAKER),
     failedCard("plain", null),
@@ -355,10 +359,11 @@ test("a breaker-closed failure shows 已熔断·已自动停用 with a link to �
   // All three failures are on the ask side: the breaker does not move a card out of 需要关注.
   expect(view.getByRole("tab", { name: "待你处理 3" })).toBeTruthy();
   // Exactly one badge, on the tripped card.
-  const badges = view.getAllByText("已熔断·已自动停用");
+  const badges = view.getAllByText("系统已暂停");
   expect(badges).toHaveLength(1);
   expect(badges[0]?.closest("li")?.textContent).toContain("tripped card");
   expect(view.getByText(/连续失败 10 次/)).toBeTruthy();
+  expect(view.getAllByText(/之前已允许的操作仍可能继续/)).toHaveLength(1);
   const links = view.getAllByRole("link", { name: "去自主工作页处理" });
   expect(links).toHaveLength(1);
   // Straight to the 需要关注 rows on 自主工作, where the tripped one is, not to the whole list.
@@ -367,6 +372,28 @@ test("a breaker-closed failure shows 已熔断·已自动停用 with a link to �
   const archive = view.getAllByRole("button", { name: "归档" });
   expect(archive).toHaveLength(3);
   expect(badges[0]?.closest("li")?.textContent).toContain("归档");
+});
+
+test("a failure left void by a disabled account says why on its row, and that it is theirs to ask for again", () => {
+  const failed = (title: string, lastError: string | null) => ({
+    ...card({ status: "failed", title }),
+    id: title,
+    lastError,
+  });
+  const view = draw([
+    failed("作废的活", VOIDED_REASON),
+    failed("动作做过的活", VOIDED_ACTION_REASONS.done),
+    failed("别的失败", "ECONNRESET"),
+    // 还没结束的不写：它说的是这件活怎么没的。
+    { ...failed("还在做的活", VOIDED_REASON), status: "needs_action" },
+  ]);
+  const said = view.getAllByText(VOIDED_REASON);
+  expect(said).toHaveLength(1);
+  expect(said[0]?.closest("li")?.textContent).toContain("作废的活");
+  expect(
+    view.getByText(VOIDED_ACTION_REASONS.done).closest("li")?.textContent,
+  ).toContain("动作做过的活");
+  expect(view.container.textContent).not.toContain("ECONNRESET");
 });
 
 test("an automation's breaker card reads as an automation, with its count", async () => {
@@ -407,5 +434,6 @@ test("a breaker-closed failure stays in 需要关注 until archived, then moves 
 
   const view = drawRouted([archived]);
   expect(await view.findByRole("tab", { name: "待你处理 0" })).toBeTruthy();
-  expect(view.queryByText("已熔断·已自动停用")).toBeNull();
+  expect(view.queryByText("系统已暂停")).toBeNull();
+  expect(view.queryByText(/之前已允许的操作仍可能继续/)).toBeNull();
 });

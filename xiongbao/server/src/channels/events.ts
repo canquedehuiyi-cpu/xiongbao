@@ -248,20 +248,35 @@ export function notifyChannelActivity(
   }
 }
 
+const sessionEnded = (userId: string): ChannelActivityEvent => ({
+  channelId: "",
+  memberIds: [userId],
+  lastMessage: null,
+  lastMessageAt: null,
+  lastMessageAgentId: null,
+  sessionEnded: true,
+});
+
 /** Close every live connection this person has open, on every instance. Call it once their sessions are gone. */
 export function announceSessionEnded(
   database: Pick<Database, "execute">,
   userId: string,
 ): Promise<void> {
   return runAsTenant(userId, () =>
-    notifyChannelActivity(database, {
-      channelId: "",
-      memberIds: [userId],
-      lastMessage: null,
-      lastMessageAt: null,
-      lastMessageAgentId: null,
-      sessionEnded: true,
-    }),
+    notifyChannelActivity(database, sessionEnded(userId)),
+  );
+}
+
+/**
+ * The same, as a statement of the transaction that takes their access away: sent when that commits, and
+ * not at all when it does not. In the caller's frame.
+ */
+export async function endLiveConnections(
+  transaction: Pick<Database, "execute">,
+  userId: string,
+): Promise<void> {
+  await transaction.execute(
+    sql`select pg_notify(${CHANNEL_ACTIVITY_TOPIC}, ${JSON.stringify(sessionEnded(userId))})`,
   );
 }
 
@@ -288,6 +303,11 @@ export function signInOf(headers: Headers): Headers {
 }
 
 export type ChannelEventHub = {
+  /**
+   * 这次登录现在能不能开连接。不能的在门口就拒绝：先放进来再断开，开着的页面会当成是掉线，马上又来连，一秒两回。
+   * 查不出来就放行，登记以后还会再问。
+   */
+  admits(userId: string, signIn: Headers): Promise<boolean>;
   /**
    * Attach a connection for a person, with how to close it when they are signed out and the sign-in it
    * was opened by. Returns the detach.
@@ -354,6 +374,9 @@ export function createChannelEventHub(
   };
 
   return {
+    admits: async (userId, signIn) =>
+      !signedIn || (await signedIn(signIn, userId).catch(() => true)),
+
     closeOnSignOut,
 
     recheckSignIns() {

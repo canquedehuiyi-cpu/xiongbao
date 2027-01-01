@@ -14,6 +14,9 @@ import type { GrantedTool } from "@xiongbao/toolkit/granted-tool";
 import { HeadlessToolSuspension } from "@xiongbao/toolkit/headless-tools";
 import { eq, inArray, sql } from "drizzle-orm";
 import { z } from "zod";
+import { createAcpSessionHints, useDeviceAcp } from "../src/agents/acp/agent";
+import { createAcpRelay } from "../src/agents/acp/relay";
+import type { AcpTurnRow } from "../src/agents/acp/turns";
 import { createActorAgentResolver } from "../src/agents/agent-resolver";
 import { DEFERRED_CATEGORIES } from "../src/agents/prompt-slim";
 import type { AuditStore } from "../src/audit";
@@ -30,8 +33,12 @@ import { createDatabase } from "../src/db/client";
 import { tasks, threadRunEvents, threadRuns, threads } from "../src/db/schema";
 import { createTaskProjector } from "../src/tasks/projector";
 import { runAsTenant } from "../src/tenant/context";
-import { createChatServerTools } from "../src/threads/chat-server-tools";
+import {
+  createChatServerTools,
+  type TurnEnded,
+} from "../src/threads/chat-server-tools";
 import { PostgresAgentRunner } from "../src/threads/postgres-runner";
+import { createMemoryAcpTurnStore } from "./support/acp-turns-memory";
 import { TEST_POOL, testDatabaseUrl } from "./support/database";
 import { testEnvironment } from "./support/environment";
 
@@ -48,6 +55,8 @@ import { testEnvironment } from "./support/environment";
 
 const person = { id: "chat-person", name: "Person" };
 const BOT = "worker";
+/** An external employee, on the person's own computer. */
+const EXTERNAL = "external";
 const database = createDatabase(testDatabaseUrl(), TEST_POOL);
 const realFetch = globalThis.fetch;
 const started: string[] = [];
@@ -164,6 +173,8 @@ function mount(
     },
   );
 }
+/** What `serving` told of turns that ended by themselves. */
+const told: TurnEnded[] = [];
 let serving: ReturnType<typeof mount>;
 let notServing: ReturnType<typeof mount>;
 let shortClock: ReturnType<typeof mount>;
@@ -192,7 +203,7 @@ const KEEP_ALIVE = ": keep-alive\n\n";
 
 type Streamed = { type?: string; [key: string]: unknown };
 
-function runRequest(declare: boolean) {
+function runRequest(declare: boolean, bot = BOT) {
   const threadId = `thread-${randomUUID()}`;
   const runId = `run-${randomUUID()}`;
   const body = {
@@ -208,13 +219,21 @@ function runRequest(declare: boolean) {
   return {
     threadId,
     runId,
-    request: new Request(`http://127.0.0.1/api/runtime/agent/${BOT}/run`, {
+    request: new Request(`http://127.0.0.1/api/runtime/agent/${bot}/run`, {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify(body),
     }),
   };
 }
+
+/** The person presses Stop. */
+const pressStop = (runtime: typeof serving, threadId: string, bot = BOT) =>
+  runtime.handler.fetch(
+    new Request(`http://127.0.0.1/api/runtime/agent/${bot}/stop/${threadId}`, {
+      method: "POST",
+    }),
+  );
 
 /** How the board has the turn's card, once it is closed. */
 async function cardOf(runId: string) {
@@ -350,7 +369,28 @@ beforeAll(async () => {
     type: "built_in",
     systemPrompt: "Do the work you are given.",
   });
-  serving = mount(createChatServerTools({ toolsForTurn, holds: isAskedRun }));
+  roster.push({
+    id: EXTERNAL,
+    name: "小码",
+    type: "device_acp",
+    ownerUserId: person.id,
+    deviceId: "laptop",
+    harness: "codex",
+    workdirRef: "fld_work",
+    persona: "",
+    standingMessage: {
+      id: `${EXTERNAL}-role`,
+      role: "system",
+      content: "Do the work you are given.",
+    },
+  });
+  serving = mount(
+    createChatServerTools({
+      toolsForTurn,
+      holds: isAskedRun,
+      turnEnded: (ended) => told.push(ended),
+    }),
+  );
   paired = mount(
     createChatServerTools({ toolsForTurn: turnTools(true), holds: isAskedRun }),
   );
@@ -379,6 +419,7 @@ beforeAll(async () => {
 
 beforeEach(() => {
   ran.length = 0;
+  told.length = 0;
   modelRequests.length = 0;
   denied.clear();
   script = (request) =>
@@ -607,12 +648,7 @@ describe("a chat that hands its computer tools to the server", () => {
     const text = response.text();
     await began;
     expect(ran[0]?.signal?.aborted).toBe(false);
-    const stop = await serving.handler.fetch(
-      new Request(
-        `http://127.0.0.1/api/runtime/agent/${BOT}/stop/${threadId}`,
-        { method: "POST" },
-      ),
-    );
+    const stop = await pressStop(serving, threadId);
     expect(stop.status).toBe(200);
     expect(ran[0]?.signal?.aborted).toBe(true);
     // The run ends rather than waiting for a tool nobody is waiting for.
@@ -620,7 +656,105 @@ describe("a chat that hands its computer tools to the server", () => {
     // And nothing more was asked of the Bot or the computer.
     expect(modelRequests).toHaveLength(1);
     expect(ran).toHaveLength(1);
+    // The person stopped it: they are not told that it is done.
+    expect(told).toEqual([]);
   });
+
+  /*
+   * The whole way a Stop takes from the page to the person's computer: the runtime, the thread runner,
+   * the server's tools around the turn, the agent built for the run, the relay. The computer is a list of
+   * the frames sent to it; `tests/acp-e2e.integration.test.ts` has a real one.
+   */
+  test.each([
+    ["with the server's tools around the turn", true],
+    ["without them", false],
+  ])(
+    "a person's Stop reaches an external employee's computer, %s",
+    async (_name, declare) => {
+      const turns = createMemoryAcpTurnStore();
+      const down: Record<string, unknown>[] = [];
+      const adopted: AcpTurnRow[] = [];
+      const device = {
+        tenantId: person.id,
+        deviceId: "laptop",
+        connectionId: "conn-1",
+      };
+      const channel = {
+        notify: (_target: unknown, frame: Record<string, unknown>) =>
+          down.push(frame) > 0,
+        isReachable: () => true,
+        connectionOf: () => device.connectionId,
+      };
+      const acp = createAcpRelay({
+        channel,
+        turns,
+        startQueuedTurn: async () => undefined,
+        adoptTurn: async (row) => adopted.push(row) > 0,
+        log: () => undefined,
+      });
+      useDeviceAcp({
+        relay: acp,
+        turns,
+        channel,
+        sessions: createAcpSessionHints(),
+        context: async () => [],
+      });
+      try {
+        const { threadId, runId, request } = runRequest(declare, EXTERNAL);
+        const says = (frame: Record<string, unknown>) => {
+          acp.fromRunner(device, { agentId: EXTERNAL, threadId, ...frame });
+          return acp.drain(device);
+        };
+        const until = async <T>(look: () => T | undefined | false) => {
+          for (let tries = 0; tries < 400; tries += 1) {
+            const found = look();
+            if (found) return found;
+            await Bun.sleep(5);
+          }
+          throw new Error("timed out");
+        };
+        const sent = (type: string) =>
+          until(() => down.find((frame) => frame.type === type));
+        const chunk = (turnId: unknown, seq: number, text: string) =>
+          says({
+            type: "acp.update",
+            turnId,
+            seq,
+            update: {
+              sessionUpdate: "agent_message_chunk",
+              content: { type: "text", text },
+            },
+          });
+        const response = await serving.handler.fetch(request);
+        let text = "";
+        const read = (async () => {
+          const decoder = new TextDecoder();
+          for await (const bytes of response.body as ReadableStream<Uint8Array>)
+            text += decoder.decode(bytes, { stream: true });
+        })();
+        await sent("acp.open");
+        await says({ type: "acp.session", sessionId: "s", loaded: true });
+        const { turnId } = await sent("acp.prompt");
+        await chunk(turnId, 1, "在做。");
+        await until(() => text.includes("在做。"));
+        expect((await pressStop(serving, threadId, EXTERNAL)).status).toBe(200);
+        expect(down.filter((frame) => frame.type === "acp.cancel")).toEqual([
+          { type: "acp.cancel", agentId: EXTERNAL, threadId, turnId },
+        ]);
+        // What it had already said on its way here brings nothing back.
+        await chunk(turnId, 2, "做完了。");
+        await says({ type: "acp.turn.end", turnId, stopReason: "end_turn" });
+        await read;
+        expect(text).not.toContain("做完了。");
+        expect(turns.rows.map((row) => row.status)).toEqual(["cancelled"]);
+        expect(adopted).toEqual([]);
+        expect(told).toEqual([]);
+        expect(await cardOf(runId)).toBe("failed");
+      } finally {
+        useDeviceAcp(null);
+      }
+    },
+  );
 });
 
 describe("a chat the server does not take over", () => {

@@ -5,7 +5,7 @@ import {
 } from "../approvals/types";
 import type { AuditInitiator } from "../audit";
 import { HeadlessToolSuspension } from "../computer/headless-tools";
-import { GROUP_RUN_PREFIX } from "./initiator";
+import { GROUP_RUN_PREFIX, stepThreadId } from "./initiator";
 import type { StepResult } from "./store";
 
 /**
@@ -211,7 +211,7 @@ export function createActionStepRunner(
      */
     const continuation: ApprovalContinuation = {
       runId: input.stepRunRef,
-      threadId: `group-run-${input.stepRunRef}`,
+      threadId: stepThreadId(input.stepRunRef),
       toolCallId: input.stepId,
       toolName: input.tool,
       args: filled.args,

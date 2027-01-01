@@ -4,6 +4,7 @@ import { inArray } from "drizzle-orm";
 import {
   createDroppedTurnNotices,
   type DroppedTurn,
+  TURN_OF_REMOVED_COMPUTER,
   takeBackAcpTurns,
 } from "../src/agents/acp/account-cut";
 import { createAcpRelay } from "../src/agents/acp/relay";
@@ -12,8 +13,15 @@ import {
   acpPromptOf,
   createAcpTurnStore,
 } from "../src/agents/acp/turns";
+import { createBotLifecycleStore } from "../src/agents/lifecycle";
 import { createDatabase } from "../src/db/client";
-import { acpTurns, users, xiongbaoAccountLinks } from "../src/db/schema";
+import {
+  acpTurns,
+  agents,
+  users,
+  xiongbaoAccountLinks,
+} from "../src/db/schema";
+import { dropWaiting } from "../src/devices/queue";
 import { runAsTenant } from "../src/tenant/context";
 import type { SignedInWith } from "../src/tenant/sign-in-frame";
 import { TEST_POOL, testDatabaseUrl } from "./support/database";
@@ -27,11 +35,13 @@ const database = createDatabase(testDatabaseUrl(), TEST_POOL);
 const store = createAcpTurnStore(database);
 const suite = `acp-${randomUUID().slice(0, 8)}`;
 const people: string[] = [];
+const employees: string[] = [];
 
 afterAll(async () => {
   await runAsTenant("platform", async () => {
     await database.delete(acpTurns).where(inArray(acpTurns.tenantId, people));
     await database.delete(users).where(inArray(users.id, people));
+    await database.delete(agents).where(inArray(agents.id, employees));
   });
   await database.$client.close();
 });
@@ -94,6 +104,39 @@ function relayFor(tenantId: string) {
     target: { tenantId, deviceId: "laptop" },
   };
 }
+
+test("a removed computer takes along what was queued for it: told once, and not begun when it is paired again", async () => {
+  const owner = await person();
+  const other = await person();
+  const queued = await enqueue(owner);
+  const running = await enqueue(owner, { threadId: "thread-2" });
+  await setStatus(owner, running, "running");
+  const elsewhere = await enqueue(owner, { deviceId: "desk" });
+  const theirs = await enqueue(other);
+  const { relay, started, target } = relayFor(owner);
+  await runAsTenant(owner, () =>
+    database.transaction((transaction) => dropWaiting(transaction, target)),
+  );
+  const statusOf = async (tenantId: string, id: string) =>
+    (await store.get(tenantId, id))?.status;
+  expect(await statusOf(owner, queued)).toBe("cancelled");
+  expect(await statusOf(owner, running)).toBe("running");
+  expect(await statusOf(owner, elsewhere)).toBe("queued");
+  expect(await statusOf(other, theirs)).toBe("queued");
+  expect(await relay.resumeQueued(target)).toBe(0);
+  expect(started).toEqual([]);
+  const told: DroppedTurn[] = [];
+  const tell = createDroppedTurnNotices({
+    database,
+    closeCard: async () => undefined,
+    tell: async (turn) => told.push(turn) > 0,
+  });
+  await tell(owner);
+  await tell(owner);
+  expect(told.map(({ turnId: id, text }) => [id, text])).toEqual([
+    [queued, TURN_OF_REMOVED_COMPUTER],
+  ]);
+});
 
 describe("the 熊宝 account is cut", () => {
   const asked = async (
@@ -369,6 +412,9 @@ describe("acp turn store", () => {
     // `toEqual` cannot tell it is the same domain the claim returns.
     const expected: (AcpTurnRow["status"] | undefined)[] = ["sent", undefined];
     expect([one?.status, two?.status].sort()).toEqual(expected.sort());
+    // When it was handed over: its time runs from there, whichever run follows it.
+    const { claimedAt } = acpPromptOf((one ?? two) as AcpTurnRow);
+    expect(Math.abs(Date.now() - Number(claimedAt))).toBeLessThan(5_000);
     await store.unclaim(owner, id);
     expect((await store.get(owner, id))?.status).toBe("queued");
     await setStatus(owner, id, "running");
@@ -468,6 +514,32 @@ describe("acp relay on the real store", () => {
     await relay.drain(target);
     expect(started.map((row) => row.turnId)).toEqual([first, second, third]);
     expect((await store.get(owner, first))?.status).toBe("done");
+  });
+
+  test("a paused employee's turn stays queued while the computer comes and goes, and starts once it is resumed", async () => {
+    const owner = await person();
+    const { relay, started, target } = relayFor(owner);
+    const employee = `${suite}-paused-${randomUUID()}`;
+    employees.push(employee);
+    await runAsTenant(owner, () =>
+      database.insert(agents).values({
+        id: employee,
+        name: "外部员工",
+        type: "built_in",
+        configuration: {},
+      }),
+    );
+    const lifecycle = createBotLifecycleStore(database);
+    const held = await enqueue(owner, { agentId: employee, threadId: "held" });
+    const other = await enqueue(owner, { threadId: "other" });
+    await runAsTenant(owner, () => lifecycle.pause(owner, employee));
+    expect(await relay.resumeQueued(target)).toBe(1);
+    expect(await relay.resumeQueued(target)).toBe(0);
+    expect(started.map((row) => row.turnId)).toEqual([other]);
+    expect((await store.get(owner, held))?.status).toBe("queued");
+    await runAsTenant(owner, () => lifecycle.resume(owner, employee));
+    expect(await relay.resumeQueued(target)).toBe(1);
+    expect(started.map((row) => row.turnId)).toEqual([other, held]);
   });
 
   test("a turn awaiting permission holds only its own lane", async () => {

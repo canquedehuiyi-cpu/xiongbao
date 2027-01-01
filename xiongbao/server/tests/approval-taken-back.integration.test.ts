@@ -1,0 +1,899 @@
+import { afterAll, expect, spyOn, test } from "bun:test";
+import { randomUUID } from "node:crypto";
+import { and, eq, inArray } from "drizzle-orm";
+import {
+  configureBotLifecycle,
+  createBotLifecycleStore,
+  resetBotLifecycleForTests,
+} from "../src/agents/lifecycle";
+import { switchedOffBy } from "../src/agents/run-mode";
+import { createApprovedActionExecutor } from "../src/approvals/execute";
+import { createApprovalResumeTick } from "../src/approvals/resume-sweep";
+import { createApprovalStore } from "../src/approvals/store";
+import {
+  type ApprovalContinuation,
+  withApprovalContext,
+} from "../src/approvals/types";
+import { createServerApprovalService } from "../src/approvals/wiring";
+import { type AuditInitiator, PERSON_INITIATOR } from "../src/audit";
+import { personSeat } from "../src/computer/computer-key";
+import { createComputerGateway } from "../src/computer/gateway";
+import {
+  createHeadlessComputerTools,
+  HeadlessToolSuspension,
+} from "../src/computer/headless-tools";
+import { createRunnerTransport } from "../src/computer/runner-transport";
+import { createDatabase } from "../src/db/client";
+import {
+  agents,
+  approvalRequests,
+  channels,
+  groupMessages,
+  responsibilityRuns,
+  tasks,
+  threadRuns,
+  threads,
+  users,
+  workItems,
+} from "../src/db/schema";
+import {
+  createDeviceChannel,
+  type DispatchTarget,
+} from "../src/devices/channel";
+import { createDeviceQueue, giveUpWaiting } from "../src/devices/queue";
+import { createHostAccessBroker } from "../src/host-access/broker";
+import { hostAccessTools } from "../src/host-access/tools";
+import { createResponsibilityStore } from "../src/responsibilities/store";
+import { createDelivery } from "../src/tasks/delivery";
+import { createTaskProjector } from "../src/tasks/projector";
+import { runAsTenant } from "../src/tenant/context";
+import { writeTakenBack } from "../src/threads/called-off";
+import type { WorkQueue } from "../src/work/queue";
+import { TEST_POOL, testDatabaseUrl } from "./support/database";
+
+/**
+ * An action the person approved, and then took back before its turn came. The approval was on record as
+ * theirs, so it was carried out all the same: with the employee paused, the task cancelled or given to
+ * somebody else, and on a computer that only came online hours later. The real gate, the real sweep and
+ * PostgreSQL; the computer only writes down what it was sent.
+ */
+const database = createDatabase(testDatabaseUrl(), TEST_POOL);
+const queue = createDeviceQueue(database);
+const delivery = createDelivery(database);
+configureBotLifecycle({ database });
+const suite = randomUUID().slice(0, 8);
+const settle = (ms: number) =>
+  new Promise((resolve) => setTimeout(resolve, ms));
+const decided: string[] = [];
+afterAll(async () => {
+  resetBotLifecycleForTests();
+  // The sweep here is handed its item, so the ones the approvals queued are still there.
+  await runAsTenant("platform", () =>
+    database
+      .delete(workItems)
+      .where(
+        and(
+          eq(workItems.kind, "approval.resume"),
+          inArray(workItems.key, decided),
+        ),
+      ),
+  );
+  await database.$client.end({ timeout: 5 });
+});
+const approvals = createServerApprovalService({
+  storedApprovals: createApprovalStore(database),
+  config: { keyEncryptionKey: Buffer.alloc(32, 7).toString("base64") },
+  database,
+  settlement: "database",
+  sourceForCoordinationRun: async () => null,
+} as unknown as Parameters<typeof createServerApprovalService>[0]);
+const ROUTINE = { kind: "routine", id: "routine_nightly" } as const;
+const COMMAND = "Remove-Item -Recurse -Force C:\\old-project";
+
+async function world(name: string) {
+  const tenant = `apback-${name}-${suite}`;
+  const botId = `${tenant}-bot`;
+  const threadId = randomUUID();
+  const as = <T>(run: () => Promise<T>) => runAsTenant(tenant, run);
+  const taskId = await as(async () => {
+    await database
+      .insert(users)
+      .values({ id: tenant, email: `${tenant}@example.test`, name: "Owner" });
+    await database
+      .insert(agents)
+      .values({ id: botId, name: "员工", type: "built_in", configuration: {} });
+    await database
+      .insert(threads)
+      .values({ id: threadId, agentId: botId, messagesSnapshot: [] });
+    await database
+      .insert(threadRuns)
+      .values({ id: `${threadId}-r1`, threadId, agentId: botId });
+    const [card] = await database
+      .insert(tasks)
+      .values({
+        title: "清理旧项目",
+        source: "chat",
+        executorAgentId: botId,
+        tracked: true,
+        threadRef: threadId,
+        channelRef: threadId,
+      })
+      .returning({ id: tasks.id });
+    return card?.id ?? "";
+  });
+  const target: DispatchTarget = { tenantId: tenant, deviceId: "old" };
+  const channel = createDeviceChannel({ queue });
+  const gateway = createComputerGateway({
+    provider: {
+      name: "unused",
+      isolation: "per-person",
+      locate: async () => {
+        throw new Error("never located");
+      },
+      status: async (seat) => ({ botId: seat.botId, state: "ready" }),
+      list: async () => [],
+      stop: async () => ({ wasRunning: false }),
+      reset: async () => ({ cleared: false }),
+    },
+    transport: createRunnerTransport(channel),
+    resolveDevice: async () => target,
+    auditStore: { insert: async () => undefined },
+    policy: () => ({ mode: "enforce", allow: ["true"], deny: [] }),
+    approvalGate: approvals.gate,
+  });
+  const ran: string[] = [];
+  const turns = { refuse: false, whileItRuns: () => {} };
+  const comesOnline = () =>
+    channel.attach(target, {
+      send(raw) {
+        const frame = JSON.parse(raw) as {
+          type: string;
+          id: string;
+          payload: { command: string };
+        };
+        if (frame.type !== "action") return;
+        const { command } = frame.payload;
+        ran.push(command);
+        turns.whileItRuns();
+        queueMicrotask(
+          () =>
+            void channel.settle(target, {
+              id: frame.id,
+              ok: true,
+              output: { command, exitCode: 0, stdout: "ok", stderr: "" },
+            }),
+        );
+      },
+    });
+  const computerTools = async (
+    actorId: string,
+    agentId: string,
+    initiator?: AuditInitiator,
+  ) =>
+    createHeadlessComputerTools({
+      gateway,
+      seat: personSeat(actorId, agentId),
+      actor: { id: actorId, userId: actorId, initiator },
+      machine: "device",
+    } as Parameters<typeof createHeadlessComputerTools>[0]);
+
+  const hostBroker = createHostAccessBroker(Date.now, {
+    approvalGate: approvals.gate,
+  });
+  const hostGrantId = `grant-${name}-${suite}`;
+  const hostRan: string[] = [];
+  const hostToolsFor = (input: {
+    actorId: string;
+    botId: string;
+    initiator: AuditInitiator;
+  }) =>
+    hostAccessTools({
+      broker: hostBroker,
+      botId: input.botId,
+      actorId: input.actorId,
+      initiator: input.initiator,
+    });
+  const drainHost = () => {
+    for (;;) {
+      const polled = hostBroker.nextDesktopOperation();
+      const op = polled?.operations[0];
+      if (!op) break;
+      if (op.kind === "cancel" || op.kind === "stop") continue;
+      hostRan.push(op.command ?? op.relativePath ?? op.kind);
+      hostBroker.resolveDesktopOperation({
+        operationId: op.operationId,
+        ok: true,
+        result: { ok: true },
+      });
+    }
+  };
+  const connectHost = () => {
+    hostBroker.nextDesktopOperation();
+    hostBroker.rememberGrant({
+      id: hostGrantId,
+      botId,
+      actorId: tenant,
+      displayName: "项目",
+      revoked: false,
+    });
+  };
+  const withHostPoller = async <T>(work: () => Promise<T>): Promise<T> => {
+    const timer = setInterval(drainHost, 10);
+    try {
+      return await work();
+    } finally {
+      clearInterval(timer);
+      drainHost();
+    }
+  };
+  /** The same with an app's tool, which needs no computer. */
+  const sent: unknown[] = [];
+  const send = async (
+    args: unknown,
+    toolRef = "mail/send",
+    connector = false,
+  ) => {
+    await approvals.gate({
+      actorId: tenant,
+      botId,
+      toolRef,
+      effect: "send",
+      scope: "send",
+      destructive: true,
+      ...(connector ? { subject: { connector: true } } : {}),
+      args,
+    });
+    sent.push(args);
+    return { text: "sent", isError: false };
+  };
+  /** The employee wants to run the command, is asked about it, and the person says yes. */
+  const approved = async (
+    asker: AuditInitiator = PERSON_INITIATOR,
+    decision: "allow_once" | "deny" = "allow_once",
+    byApp: boolean | "host" | "host_write" | "connector_host" = false,
+  ) => {
+    const toolCallId = randomUUID();
+    const isHost = byApp === "host" || byApp === "host_write";
+    const isConnector = byApp === true || byApp === "connector_host";
+    const args =
+      byApp === "host"
+        ? { grantId: hostGrantId, command: COMMAND }
+        : byApp === "host_write"
+          ? { grantId: hostGrantId, path: ".env", content: "TOKEN=1" }
+          : isConnector
+            ? { to: "a@example.test" }
+            : { command: COMMAND };
+    const toolName =
+      byApp === "host"
+        ? "host_run_command"
+        : byApp === "host_write"
+          ? "host_write_file"
+          : byApp === "connector_host"
+            ? "mcp__host__run_command"
+            : byApp
+              ? "mail_send"
+              : "computer_run_command";
+    const context: ApprovalContinuation = {
+      runId: randomUUID(),
+      threadId,
+      toolCallId,
+      toolName,
+      args,
+      messages: [
+        {
+          id: "a1",
+          role: "assistant",
+          content: "",
+          toolCalls: [
+            {
+              id: toolCallId,
+              type: "function",
+              function: {
+                name: toolName,
+                arguments: JSON.stringify(args),
+              },
+            },
+          ],
+        },
+      ],
+      state: {},
+      context: [],
+      forwardedProps: {},
+      initiator: asker,
+    };
+    const hostTool = isHost
+      ? hostToolsFor({ actorId: tenant, botId, initiator: asker }).find(
+          ({ name: n }) => n === toolName,
+        )
+      : undefined;
+    const tool = isHost
+      ? undefined
+      : (await computerTools(tenant, botId, asker)).find(
+          ({ definition }) => definition.name === "computer_run_command",
+        );
+    const id = await as(() =>
+      withApprovalContext(context, async () => {
+        try {
+          if (byApp === "connector_host")
+            await send(args, "host/run_command", true);
+          else if (byApp === true) await send(args, "mail/send", true);
+          else if (isHost) await hostTool?.execute(args);
+          else
+            await tool?.execute(args, {
+              toolCallId,
+              signal: new AbortController().signal,
+            } as Parameters<NonNullable<typeof tool>["execute"]>[1]);
+        } catch (error) {
+          if (error instanceof HeadlessToolSuspension)
+            return (error.waiting as { approvalId?: string }).approvalId;
+          throw error;
+        }
+        throw new Error("It was not asked about.");
+      }),
+    );
+    if (!id) throw new Error("no approval");
+    decided.push(id);
+    await as(() => approvals.decide(tenant, id, decision, "web"));
+    return id;
+  };
+  const said: string[] = [];
+  const continued: string[] = [];
+  const execute = createApprovedActionExecutor({
+    sourceFor: async () => ({}),
+    gate: approvals.gate,
+    computerTools,
+    hostTools: hostToolsFor,
+    callTool: ({ ref, args }: { ref: string; args: unknown }) =>
+      send(args, ref, true),
+    credentialActorFor: async (actor: string) => actor,
+    coordinationCall: async () => null,
+    answer: () => "",
+    privateShareToolRef: "unused",
+    refusalMarker: "REFUSED",
+    personInitiator: PERSON_INITIATOR,
+  } as unknown as Parameters<typeof createApprovedActionExecutor>[0]);
+  const goals = createResponsibilityStore(database, {
+    resolveTarget: async () => ({ threadId }),
+  });
+  /** Its turn comes in the server's queue. */
+  const turnComes = async (
+    approvalId: string,
+    options?: { board?: ReturnType<typeof createTaskProjector> },
+  ) => {
+    let left = true;
+    await runAsTenant("platform", () =>
+      createApprovalResumeTick({
+        approvalQueue: {
+          claim: async () => {
+            if (!left) return [];
+            left = false;
+            return [
+              {
+                kind: "approval.resume",
+                key: approvalId,
+                tenantId: tenant,
+                payload: { ownerUserId: tenant, approvalId, threadId },
+                attempts: 1,
+              },
+            ];
+          },
+          finish: async () => true,
+          release: async () => true,
+          renew: async () => true,
+        } as unknown as WorkQueue,
+        approvalOwner: suite,
+        approvalService: approvals,
+        executeApprovedAction: execute,
+        database,
+        responsibilityStore: goals,
+        groupConversations: {
+          continueWaiting: (_id: string, run: () => Promise<unknown>) => run(),
+        },
+        approvalContinuationRunner: async (turn: {
+          onStarted?: () => void;
+          continuation?: { result: { content: string } };
+        }) => {
+          if (turns.refuse) throw new Error("no turn may start yet");
+          turn.onStarted?.();
+          continued.push(turn.continuation?.result.content ?? "");
+          return { replyText: "" };
+        },
+        channelStore: { recordActivity: async () => undefined },
+        actorFor: async (id: string) => ({ id, role: "user" }),
+        notify: async () => undefined,
+        say: async ({ text }: { text: string }) => {
+          said.push(text);
+          return true;
+        },
+        ...(options?.board ? { board: options.board } : {}),
+      } as unknown as Parameters<typeof createApprovalResumeTick>[0])(),
+    );
+  };
+  const by = `user:${tenant}` as const;
+  const back = {
+    stop: () =>
+      as(() =>
+        database.transaction((transaction) =>
+          giveUpWaiting(transaction, tenant, { threadId }),
+        ),
+      ),
+    /** 「暂不」 on the card that asked for the computer. */
+    later: () =>
+      as(() =>
+        database.transaction((transaction) =>
+          giveUpWaiting(transaction, tenant, { cardIn: [threadId] }),
+        ),
+      ),
+    /** 「换电脑」 on the card that asked for the computer. */
+    moved: () =>
+      as(() =>
+        database.transaction((transaction) =>
+          giveUpWaiting(transaction, tenant, {
+            cardIn: [threadId],
+            deviceId: "new",
+          }),
+        ),
+      ),
+    /** As 「停止」 on 「动态」 does it, on a task handed on. */
+    stopTurn: (turn: string) =>
+      as(() =>
+        writeTakenBack(database, tenant, `turn:${turn}`, { why: "stopped" }),
+      ),
+    switchOff: () =>
+      as(() =>
+        writeTakenBack(database, tenant, `routine:${ROUTINE.id}`, {
+          why: "routine",
+        }),
+      ),
+    pause: () =>
+      as(async () => {
+        const lifecycle = createBotLifecycleStore(database);
+        await lifecycle.pause(tenant, botId);
+        await lifecycle.resume(tenant, botId);
+      }),
+    cancel: async () =>
+      expect(
+        await as(() => delivery.cancelTask(tenant, taskId, by)),
+      ).not.toBeNull(),
+    handOver: async () =>
+      expect(
+        await as(() =>
+          delivery.reassign(tenant, taskId, {
+            agentId: `${botId}-2`,
+            threadRef: randomUUID(),
+            actor: by,
+          }),
+        ),
+      ).toMatchObject({ ok: true }),
+  };
+  return {
+    botId,
+    threadId,
+    taskId,
+    goals,
+    target,
+    approved,
+    turnComes,
+    turns,
+    comesOnline,
+    connectHost,
+    withHostPoller,
+    hostRan,
+    ran,
+    sent,
+    said,
+    continued,
+    back,
+  };
+}
+
+const WHY = {
+  stop: "你就按了停止",
+  later: "你就选了先不连接电脑",
+  moved: "你就改用了另一台电脑",
+  pause: "这位员工就被暂停了",
+  cancel: "这件活就取消或换人接手了",
+  handOver: "这件活就取消或换人接手了",
+};
+const WAYS = ["stop", "later", "pause", "cancel", "handOver"] as const;
+
+test("a routine's step, approved and then the routine switched off: not carried out. Approved afterwards: carried out, also when the computer is away", async () => {
+  const before = await world("routine-before");
+  before.comesOnline();
+  const first = await before.approved(ROUTINE);
+  await settle(5);
+  await before.back.switchOff();
+  await before.turnComes(first);
+  expect(before.ran).toEqual([]);
+
+  const after = await world("routine-after");
+  await after.back.switchOff();
+  await settle(5);
+  // Asked in a turn that had gone on from an answer they gave before they switched it off.
+  const answered = { at: new Date(Date.now() - 1000).toISOString() };
+  await after.turnComes(
+    await after.approved({ ...ROUTINE, resumed: answered }),
+  );
+  after.comesOnline();
+  await settle(200);
+  expect(after.ran).toEqual([COMMAND]);
+});
+
+test("what an approved step of a routine switches off is its person's doing, from when they approved it", async () => {
+  const here = await world("switches-off");
+  here.comesOnline();
+  let by: unknown;
+  here.turns.whileItRuns = () => {
+    by = switchedOffBy();
+  };
+  const answered = { said: true, at: "2026-01-01T00:00:00.000Z" } as const;
+  for (const asker of [ROUTINE, { ...ROUTINE, resumed: answered }]) {
+    const id = await here.approved(asker);
+    await settle(5);
+    await here.turnComes(id);
+    const [request] = await runAsTenant(here.target.tenantId, () =>
+      database
+        .select({ at: approvalRequests.decidedAt })
+        .from(approvalRequests)
+        .where(eq(approvalRequests.id, id)),
+    );
+    expect(by).toEqual({ before: request?.at?.toISOString() ?? "" });
+  }
+  expect(here.ran).toHaveLength(2);
+});
+
+test("approved and not taken back, it is carried out and the turn goes on", async () => {
+  const here = await world("kept");
+  const id = await here.approved();
+  here.comesOnline();
+  await here.turnComes(id);
+  expect(here.ran).toEqual([COMMAND]);
+  expect(here.continued).toHaveLength(1);
+  expect(here.said).toEqual([]);
+});
+
+test("taken back before they approved it: what they approved afterwards is carried out", async () => {
+  const here = await world("before");
+  await here.back.stop();
+  await here.back.pause();
+  const id = await here.approved();
+  here.comesOnline();
+  await here.turnComes(id);
+  expect(here.ran).toEqual([COMMAND]);
+});
+
+for (const [how, decision] of [
+  ["paused before they approved", "allow_once"],
+  ["completed since", "allow_once"],
+  ["paused before they said no", "deny"],
+] as const)
+  test(`a goal ${how}: what became of the step is said, and its run does not wait for ever`, async () => {
+    const here = await world(`goal-${how.replaceAll(" ", "-")}`);
+    const { target, goals } = here;
+    const { goalId, runId } = await runAsTenant(target.tenantId, async () => {
+      const goal = await goals.create(target.tenantId, {
+        agentId: here.botId,
+        channelId: here.threadId,
+        title: "每周报表",
+        instruction: "把报表发出去",
+        successCriteria: "发出去了",
+        trial: false,
+      });
+      const { runIds: [run = ""] = [] } = await goals.ingestEvent({
+        ownerUserId: target.tenantId,
+        responsibilityId: goal.id,
+        source: "manual",
+        externalId: randomUUID(),
+        type: "requested",
+        payload: {},
+      });
+      // Not to be begun by whoever sweeps this queue next.
+      await database.delete(workItems).where(eq(workItems.key, run));
+      return { goalId: goal.id, runId: run };
+    });
+    const off = () =>
+      runAsTenant(target.tenantId, () =>
+        goals.transition(
+          target.tenantId,
+          goalId,
+          how === "completed since" ? "completed" : "paused",
+        ),
+      );
+    here.comesOnline();
+    if (how !== "completed since") await off();
+    await settle(5);
+    const id = await here.approved(
+      { kind: "responsibility", id: goalId },
+      decision,
+    );
+    await runAsTenant(target.tenantId, () =>
+      database
+        .update(responsibilityRuns)
+        .set({
+          status: "waiting",
+          waiting: { kind: "approval", approvalId: id } as never,
+        })
+        .where(eq(responsibilityRuns.id, runId)),
+    );
+    if (how === "completed since") await off();
+    await here.turnComes(id);
+    expect(here.ran).toEqual(
+      decision === "deny" || how === "completed since" ? [] : [COMMAND],
+    );
+    expect(here.continued).toEqual([]);
+    const said =
+      decision === "deny"
+        ? "还没轮到接着做，这个长期目标已经停下或结束了，所以没有接着做。还要做的话，再发一条消息说一声就行。"
+        : how === "completed since"
+          ? "还没轮到这一步，这个长期目标就暂停或结束了，所以没有执行，之后也不会自动执行。需要的话请重新发起。"
+          : "这一步已经执行了，这个长期目标已经停下或结束了，所以没有接着做后面的。";
+    expect(here.said).toEqual([said]);
+    const [run] = await runAsTenant(target.tenantId, () =>
+      database
+        .select()
+        .from(responsibilityRuns)
+        .where(eq(responsibilityRuns.id, runId)),
+    );
+    expect(run).toMatchObject({ status: "skipped", error: said });
+  });
+
+for (const how of WAYS)
+  test(`approved, then ${how} before its turn came: not carried out, on a computer that is there or one that comes back`, async () => {
+    for (const online of [true, false]) {
+      const here = await world(`${how}-${online}`);
+      if (online) here.comesOnline();
+      const id = await here.approved();
+      await settle(5);
+      await here.back[how]();
+      await here.turnComes(id);
+      expect(await queue.pending(here.target)).toBe(0);
+      if (!online) here.comesOnline();
+      await settle(100);
+      expect(here.ran).toEqual([]);
+      expect(here.continued).toEqual([]);
+      expect(here.said).toEqual([
+        `还没轮到这一步，${WHY[how]}，所以没有执行，之后也不会自动执行。需要的话请重新发起。`,
+      ]);
+    }
+  });
+
+test("a step of an app, approved and then 「暂不」 to connecting a computer: carried out, for it needs none. Stopped, it is not", async () => {
+  for (const how of ["later", "stop"] as const) {
+    const here = await world(`app-${how}`);
+    const id = await here.approved(PERSON_INITIATOR, "allow_once", true);
+    await settle(5);
+    await here.back[how]();
+    await here.turnComes(id);
+    expect(here.sent).toHaveLength(how === "later" ? 1 : 0);
+    expect(here.continued).toHaveLength(how === "later" ? 1 : 0);
+  }
+});
+
+test("a turn nobody came back to goes on, and has a step approved: it goes with a hand-over stopped since", async () => {
+  const here = await world("still-that-turn");
+  here.comesOnline();
+  const turn = randomUUID();
+  const id = await here.approved({ ...PERSON_INITIATOR, resumed: { turn } });
+  await settle(5);
+  await here.back.stopTurn(turn);
+  await here.turnComes(id);
+  expect(here.ran).toEqual([]);
+  expect(here.continued).toEqual([]);
+});
+
+for (const how of WAYS)
+  test(`approved and carried out, then ${how} before the employee went on: said as done, and nothing follows`, async () => {
+    const here = await world(`done-${how}`);
+    here.comesOnline();
+    const id = await here.approved();
+    here.turns.refuse = true;
+    const log = spyOn(console, "error").mockImplementation(() => undefined);
+    await here.turnComes(id).finally(() => log.mockRestore());
+    expect(here.ran).toEqual([COMMAND]);
+    here.turns.refuse = false;
+    await here.back[how]();
+    await here.turnComes(id);
+    expect(here.ran).toEqual([COMMAND]);
+    expect(here.continued).toEqual([]);
+    expect(here.said).toEqual([
+      `这一步已经执行了，之后${WHY[how]}，所以没有接着做后面的。`,
+    ]);
+  });
+
+for (const kind of ["host", "host_write"] as const)
+  for (const how of ["later", "moved"] as const)
+    test(`a ${kind} action, approved and then ${how} before its turn came: not carried out`, async () => {
+      const here = await world(`${kind}-${how}`);
+      here.connectHost();
+      const id = await here.approved(PERSON_INITIATOR, "allow_once", kind);
+      await settle(5);
+      await here.back[how]();
+      await here.withHostPoller(() => here.turnComes(id));
+      expect(here.hostRan).toEqual([]);
+      expect(here.continued).toEqual([]);
+      expect(here.said).toEqual([
+        `还没轮到这一步，${WHY[how]}，所以没有执行，之后也不会自动执行。需要的话请重新发起。`,
+      ]);
+    });
+
+test("a computer command, approved and then moved to another computer before its turn came: not carried out", async () => {
+  const here = await world("computer-moved");
+  here.comesOnline();
+  const id = await here.approved();
+  await settle(5);
+  await here.back.moved();
+  await here.turnComes(id);
+  expect(here.ran).toEqual([]);
+  expect(here.continued).toEqual([]);
+  expect(here.said).toEqual([
+    `还没轮到这一步，${WHY.moved}，所以没有执行，之后也不会自动执行。需要的话请重新发起。`,
+  ]);
+});
+
+test("a host action, approved and not taken back: carried out and the turn goes on", async () => {
+  const here = await world("host-kept");
+  here.connectHost();
+  const id = await here.approved(PERSON_INITIATOR, "allow_once", "host");
+  await here.withHostPoller(() => here.turnComes(id));
+  expect(here.hostRan).toEqual([COMMAND]);
+  expect(here.continued).toHaveLength(1);
+  expect(here.said).toEqual([]);
+});
+
+test("a connector tool whose server is named host, approved and then later or moved: carried out, for it needs no computer", async () => {
+  for (const how of ["later", "moved"] as const) {
+    const here = await world(`connector-host-${how}`);
+    const id = await here.approved(
+      PERSON_INITIATOR,
+      "allow_once",
+      "connector_host",
+    );
+    await settle(5);
+    await here.back[how]();
+    await here.turnComes(id);
+    expect(here.sent).toHaveLength(1);
+    expect(here.continued).toHaveLength(1);
+    expect(here.said).toEqual([]);
+  }
+});
+
+test("a non-computer app step, approved and then moved to another computer: carried out", async () => {
+  const here = await world("app-moved");
+  const id = await here.approved(PERSON_INITIATOR, "allow_once", true);
+  await settle(5);
+  await here.back.moved();
+  await here.turnComes(id);
+  expect(here.sent).toHaveLength(1);
+  expect(here.continued).toHaveLength(1);
+  expect(here.said).toEqual([]);
+});
+
+test("approved and then stopped before its turn came: endWaiters closes unsettled untracked board cards and keeps tracked cards and deliverables", async () => {
+  const here = await world("endwaiters-board");
+  const board = createTaskProjector(database);
+  const { target, goals } = here;
+  const { goalId, runId: goalRunId } = await runAsTenant(
+    target.tenantId,
+    async () => {
+      const goal = await goals.create(target.tenantId, {
+        agentId: here.botId,
+        channelId: here.threadId,
+        title: "日报",
+        instruction: "发日报",
+        successCriteria: "已发送",
+        trial: false,
+      });
+      const { runIds: [run = ""] = [] } = await goals.ingestEvent({
+        ownerUserId: target.tenantId,
+        responsibilityId: goal.id,
+        source: "manual",
+        externalId: randomUUID(),
+        type: "requested",
+        payload: {},
+      });
+      await database.delete(workItems).where(eq(workItems.key, run));
+      return { goalId: goal.id, runId: run };
+    },
+  );
+  const id = await here.approved(
+    { kind: "responsibility", id: goalId },
+    "allow_once",
+    true,
+  );
+  const [req] = await runAsTenant(target.tenantId, () =>
+    database
+      .select({ action: approvalRequests.action })
+      .from(approvalRequests)
+      .where(eq(approvalRequests.id, id)),
+  );
+  const turnRunRef = req?.action.continuation?.runId ?? "";
+  const deliverable = { kind: "deliverable", notes: ["kept-note"] };
+  const [turnCardId, goalCardId] = await runAsTenant(
+    target.tenantId,
+    async () => {
+      const turnCard = await board.opened({
+        tenantId: target.tenantId,
+        title: "Turn card",
+        executorAgentId: here.botId,
+        source: "chat",
+        channelRef: here.threadId,
+        runRef: turnRunRef,
+      });
+      await database
+        .update(tasks)
+        .set({ deliverableRef: deliverable })
+        .where(eq(tasks.id, turnCard));
+      const goalCard = await board.opened({
+        tenantId: target.tenantId,
+        title: "Goal card",
+        executorAgentId: here.botId,
+        source: "responsibility",
+        channelRef: here.threadId,
+        runRef: goalRunId,
+      });
+      await database
+        .update(responsibilityRuns)
+        .set({
+          status: "waiting",
+          waiting: { kind: "approval", approvalId: id } as never,
+        })
+        .where(eq(responsibilityRuns.id, goalRunId));
+      return [turnCard, goalCard];
+    },
+  );
+  await settle(5);
+  await here.back.stop();
+  await here.turnComes(id, { board });
+  const [turnCard, goalCard, trackedCard] = await runAsTenant(
+    target.tenantId,
+    async () => {
+      const [t] = await database
+        .select()
+        .from(tasks)
+        .where(eq(tasks.id, turnCardId));
+      const [g] = await database
+        .select()
+        .from(tasks)
+        .where(eq(tasks.id, goalCardId));
+      const [tr] = await database
+        .select()
+        .from(tasks)
+        .where(eq(tasks.id, here.taskId));
+      return [t, g, tr];
+    },
+  );
+  expect(turnCard).toMatchObject({
+    status: "failed",
+    deliverableRef: deliverable,
+  });
+  expect(goalCard).toMatchObject({ status: "failed" });
+  expect(trackedCard?.status).toBe("running");
+  expect(here.sent).toHaveLength(0);
+});
+
+test("group thread retry after endWaiting closed the row and removeBots dropped group_bot_threads does not fall back to tellStopped", async () => {
+  const here = await world("group-removed-bot");
+  const { target } = here;
+  const groupChannelId = randomUUID();
+  await runAsTenant(target.tenantId, async () => {
+    await database
+      .insert(channels)
+      .values({ id: groupChannelId, name: "Group", description: "" });
+    await database.insert(groupMessages).values({
+      id: randomUUID(),
+      channelId: groupChannelId,
+      ownerUserId: target.tenantId,
+      agentId: here.botId,
+      threadId: here.threadId,
+      text: "这一轮没有接着做。",
+      status: "failed",
+    });
+  });
+  const id = await here.approved(PERSON_INITIATOR, "allow_once", true);
+  await settle(5);
+  await here.back.stop();
+  await here.turnComes(id);
+  expect(here.sent).toHaveLength(0);
+  expect(here.continued).toHaveLength(0);
+  expect(here.said).toEqual([]);
+});

@@ -1,5 +1,6 @@
 import type { TurnAdmission } from "@xiongbao/toolkit/ports";
 import { headlessTurnRefusal } from "../admin/controls";
+import { saidInTime } from "../threads/stopped-runs";
 import { guardBotTurn } from "./lifecycle";
 
 /**
@@ -13,10 +14,16 @@ export const serverTurnAdmission: TurnAdmission = async ({
   ownerUserId,
   agentId,
   threadId,
+  runId,
   signal,
 }) => {
   // Paused Bots do not start; a pause while running aborts this signal. See agents/lifecycle.ts.
-  const admitted = await guardBotTurn({ ownerUserId, agentId, signal });
+  const admitted = await guardBotTurn({
+    ownerUserId,
+    agentId,
+    signal,
+    ...(runId ? { over: () => saidInTime(runId) } : {}),
+  });
   // "Use Bots" and the model allowlist, which a browser run meets at the HTTP gate. No headless turn
   // crosses that gate, so every one of them meets the same check here instead.
   const refused = await headlessTurnRefusal({ ownerUserId, agentId, threadId });

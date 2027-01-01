@@ -115,7 +115,10 @@ export function SkillView({ slug }: { slug: string }) {
             <div className="whitespace-pre-wrap text-[13px] leading-[1.7]">
               {body}
             </div>
-            <TranslatedInstructions text={body} />
+            <TranslatedInstructions
+              also={[skill.title, skill.summary ?? ""]}
+              text={body}
+            />
           </>
         ) : (
           <p className="text-muted-foreground text-sm">这条技能没有正文。</p>

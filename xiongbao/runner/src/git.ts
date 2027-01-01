@@ -67,6 +67,8 @@ export type GitOptions = {
   /** The `git` binary. Default: `git` on PATH. */
   binary?: string;
   spawn?: GitSpawn;
+  /** Laid over the environment of every command. */
+  env?: Record<string, string>;
   /**
    * FOR TESTS ONLY: a plain-HTTP repository on 127.0.0.1, served by the test itself, because no test
    * may reach the network. Not reachable from the command line or the environment: only code that
@@ -152,6 +154,7 @@ export function createGit(options: GitOptions = {}): Git {
         env[key] = value;
     return {
       ...env,
+      ...options.env,
       GIT_TERMINAL_PROMPT: "0",
       GIT_ALLOW_PROTOCOL: allowProtocol,
     };

@@ -17,14 +17,18 @@
  */
 import { createHash } from "node:crypto";
 import { type AuditStore, recordAuditEvent } from "../audit";
+import { steadyRunId } from "../threads/one-at-a-time";
 import type { WorkQueue } from "../work/queue";
 import type { RunAssertion } from "./callback-token";
-import { BOT_PAUSED_REASON, botPauseReason } from "./lifecycle";
+import { BOT_PAUSED_REASON, whyNotRun } from "./lifecycle";
 import type { AgentProfileStore } from "./profile-store";
 import type { AgentActor, AgentProfile } from "./profile-types";
 
 /** The kind of work a hop is, on the shared queue. */
 export const HANDOFF_KIND = "bot.message";
+/** The turn a hop's attempt runs as: told again from the hop alone, so that one can be stopped by its hop. */
+export const handoffRunId = (key: string, attempt: number) =>
+  steadyRunId(HANDOFF_KIND, key, attempt);
 
 /** The kind of grant that lets one Bot address another. */
 export const HANDOFF_GRANT = "bot";
@@ -417,7 +421,7 @@ export function createHandoffDesk(options: {
         );
       }
       // Paused by this person: say so now rather than queue a hop that will be dropped.
-      const paused = await botPauseReason(from.actorId, found.id);
+      const paused = await whyNotRun(from.actorId, found.id);
       if (paused) {
         return refuse(
           from,

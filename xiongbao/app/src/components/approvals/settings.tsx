@@ -1,12 +1,11 @@
 import {
   IconChecklist,
   IconEyeCheck,
-  IconHandStop,
   IconTerminal2,
 } from "@tabler/icons-react";
 import { useMutation, useQuery } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
-import { Fragment } from "react";
+import { Fragment, useId } from "react";
 import { PageEmpty, PageRows } from "@/components/layout/page-shell";
 import { SettingsSection } from "@/components/settings/settings-section";
 import {
@@ -35,19 +34,118 @@ import {
   ALWAYS_ASKS,
   ASK_FIRST_DESCRIPTION,
   ASK_FIRST_TITLE,
+  ASK_IMPORTANT_DESCRIPTION,
+  ASK_IMPORTANT_TITLE,
+  ASKS_ON_YOUR_COMPUTER,
   HANDED_TO_YOU,
 } from "./ask-first-copy";
 import { HOST_LABELS, LabelSelect, RuleForm, RuleRow } from "./rules";
 
+/** 「什么时候先问你」的两个选择。写的是同一个偏好 `enabled`：开着就是改动前先问。 */
+const ASK_CHOICES = [
+  {
+    enabled: false,
+    title: ASK_IMPORTANT_TITLE,
+    description: ASK_IMPORTANT_DESCRIPTION,
+    recommended: true,
+  },
+  {
+    enabled: true,
+    title: ASK_FIRST_TITLE,
+    description: ASK_FIRST_DESCRIPTION,
+    recommended: false,
+  },
+] as const;
+
 /**
- * The person's own approval settings: whether their employees ask before changing things, and the
- * rules that apply to every one of them. Team rules are listed so the person can see them, locked.
- * Rules for a single employee are on that employee's page.
+ * When the person's employees stop to ask: one choice of two, and what asks whichever is chosen.
+ *
+ * It was a switch beside two more (自动审查, 在你电脑上运行命令) and the rules, and a newcomer had to
+ * understand all of them to know whether they were safe (Feng, 2026-12-26). The rest is in
+ * {@link AdvancedApprovalSettings}, folded; nobody needs it to be safe.
  *
  * What always asks (the floor) is stated in ask-first-copy.ts's words and is decided by the server
- * before any of these switches or rules is read; nothing here can loosen it.
+ * before any switch or rule is read; nothing here can loosen it.
  */
 export function ApprovalSettings() {
+  const inbox = useQuery(approvalInboxOptions());
+  const preferences = useMutation(
+    approvalPreferencesMutationOptions(queryClient),
+  );
+  const name = useId();
+  const error = inbox.error ?? preferences.error;
+  const asksFirst = inbox.data?.enabled ?? false;
+  return (
+    <SettingsSection id="my-approvals" title="什么时候先问你">
+      {error ? (
+        <p className="mt-4 text-destructive text-sm" role="alert">
+          {error.message}
+        </p>
+      ) : null}
+      <fieldset
+        className="mt-4 grid gap-2"
+        data-setting-key="approvals.enabled"
+        disabled={!inbox.data || preferences.isPending}
+      >
+        <legend className="sr-only">什么时候先问你</legend>
+        {ASK_CHOICES.map((choice) => {
+          const id = `${name}-${choice.enabled}`;
+          return (
+            <label
+              className="flex cursor-pointer items-start gap-3 rounded-[12px] border border-border bg-card px-4 py-3 text-sm has-checked:border-foreground/50 has-disabled:cursor-default has-focus-visible:ring-3 has-focus-visible:ring-ring"
+              htmlFor={id}
+              key={choice.title}
+            >
+              <input
+                aria-describedby={`${id}-description`}
+                aria-labelledby={`${id}-title`}
+                checked={
+                  inbox.data !== undefined && asksFirst === choice.enabled
+                }
+                className="mt-0.5 size-4 accent-foreground outline-none"
+                id={id}
+                name={name}
+                onChange={() => preferences.mutate({ enabled: choice.enabled })}
+                type="radio"
+              />
+              <span className="flex min-w-0 flex-col gap-0.5">
+                <span className="font-medium">
+                  <span id={`${id}-title`}>{choice.title}</span>
+                  {choice.recommended ? (
+                    <span className="ml-2 font-normal text-muted-foreground text-xs">
+                      推荐
+                    </span>
+                  ) : null}
+                </span>
+                <span
+                  className="text-muted-foreground"
+                  id={`${id}-description`}
+                >
+                  {choice.description}
+                </span>
+              </span>
+            </label>
+          );
+        })}
+      </fieldset>
+      <div className="mt-4 rounded-[12px] bg-muted/50 px-4 py-3 text-sm">
+        <p className="font-medium">不管选哪个，这几件不会变</p>
+        <ul className="mt-1.5 list-disc space-y-1 pl-5 text-muted-foreground">
+          <li>{ALWAYS_ASKS}</li>
+          <li>{HANDED_TO_YOU}</li>
+          <li>{ASKS_ON_YOUR_COMPUTER}</li>
+        </ul>
+      </div>
+    </SettingsSection>
+  );
+}
+
+/**
+ * The person's other approval settings, folded on the page: the reviewer, commands in shared folders,
+ * and the rules that apply to every one of their employees. Team rules are listed so the person can
+ * see them, locked. Rules for a single employee are on that employee's page.
+ */
+export function AdvancedApprovalSettings() {
   const inbox = useQuery(approvalInboxOptions());
   // The personal edition has no team, so no team rules to say are locked.
   const personal =
@@ -62,8 +160,7 @@ export function ApprovalSettings() {
     updateApprovalRuleMutationOptions(queryClient),
   );
   const revoke = useMutation(revokeApprovalRuleMutationOptions(queryClient));
-  const error =
-    inbox.error ?? preferences.error ?? changeRule.error ?? revoke.error;
+  const error = preferences.error ?? changeRule.error ?? revoke.error;
   if (inbox.isPending && !error) return null;
   const enforced = inbox.data?.team?.enforceAutoReview ?? false;
   const rulesOff = inbox.data?.team?.customRulesEnabled === false;
@@ -92,112 +189,73 @@ export function ApprovalSettings() {
           {error.message}
         </p>
       ) : null}
-      <SettingsSection
-        description={
-          /*
-           * What asks whatever these settings say (server/src/approvals/policy.ts), in the same words
-           * as onboarding's Welcome (ask-first-copy.ts). A Bot's own workspace is left out of what
-           * always asks on purpose: deleting a file there is an ordinary change, as the last sentence
-           * says.
-           */
-          <>
-            {ALWAYS_ASKS}
-            在你自己电脑上的文件夹里，每一次编辑或运行命令之前也会先问你。
-            {HANDED_TO_YOU}
-            员工在自己的工作区里新建、编辑和删除文件不用问你，除非你的设置或规则另有要求。
-          </>
-        }
-        id="my-approvals"
-        title="你的设置"
-      >
-        <PageRows>
-          <Item size="sm">
-            <ItemMedia variant="icon">
-              <IconHandStop />
-            </ItemMedia>
-            <ItemContent>
-              <ItemTitle>{ASK_FIRST_TITLE}</ItemTitle>
-              <ItemDescription className="line-clamp-none">
-                {ASK_FIRST_DESCRIPTION}
-              </ItemDescription>
-            </ItemContent>
-            <ItemActions>
-              <Switch
-                aria-label={ASK_FIRST_TITLE}
-                checked={inbox.data?.enabled ?? false}
-                data-setting-key="approvals.enabled"
-                disabled={inbox.isLoading || preferences.isPending}
-                onCheckedChange={(enabled) => preferences.mutate({ enabled })}
-              />
-            </ItemActions>
-          </Item>
-          {inbox.data?.preferences ? (
-            <>
-              <Separator />
-              <Item size="sm">
-                <ItemMedia variant="icon">
-                  <IconEyeCheck />
-                </ItemMedia>
-                <ItemContent>
-                  <ItemTitle id="auto-review-title">自动审查</ItemTitle>
-                  <ItemDescription
-                    className="line-clamp-none"
-                    id="auto-review-description"
-                  >
-                    {enforced ? "管理员要求开启。" : ""}
-                    员工要做可能影响你的账号或对外分享信息的事之前，
-                    {shortName()}
-                    会先对照你的要求和规则检查一遍；拿不准时再来问你。
-                  </ItemDescription>
-                </ItemContent>
-                <ItemActions>
-                  <Switch
-                    // Named by its title alone and described by the sentence beside it, so the name
-                    // stays short however long the description grows.
-                    aria-describedby="auto-review-description"
-                    aria-labelledby="auto-review-title"
-                    checked={enforced || inbox.data.preferences.autoReview}
-                    data-setting-key="approvals.autoReview"
-                    disabled={enforced || preferences.isPending}
-                    onCheckedChange={(autoReview) =>
-                      preferences.mutate({ autoReview })
-                    }
-                  />
-                </ItemActions>
-              </Item>
-              <Separator />
-              <Item size="sm">
-                <ItemMedia variant="icon">
-                  <IconTerminal2 />
-                </ItemMedia>
-                <ItemContent>
-                  <ItemTitle>在你电脑上运行命令</ItemTitle>
-                  <ItemDescription className="line-clamp-none">
-                    {inbox.data.hostCommands &&
-                    inbox.data.hostCommands !==
-                      inbox.data.preferences.hostCommands
-                      ? `管理员把这一项限定为「${HOST_LABELS[inbox.data.hostCommands]}」。`
-                      : ""}
-                    每条命令运行前，{shortName()}桌面端仍会先给你看。
-                  </ItemDescription>
-                </ItemContent>
-                <ItemActions>
-                  <LabelSelect
-                    disabled={preferences.isPending}
-                    settingKey="approvals.hostCommands"
-                    label="在你电脑上运行命令"
-                    labels={HOST_LABELS}
-                    onChange={(hostCommands) =>
-                      preferences.mutate({ hostCommands })
-                    }
-                    value={inbox.data.preferences.hostCommands}
-                  />
-                </ItemActions>
-              </Item>
-            </>
-          ) : null}
-        </PageRows>
-      </SettingsSection>
+      {inbox.data?.preferences ? (
+        <SettingsSection id="more-approvals" title="更多检查">
+          <PageRows>
+            <Item size="sm">
+              <ItemMedia variant="icon">
+                <IconEyeCheck />
+              </ItemMedia>
+              <ItemContent>
+                <ItemTitle id="auto-review-title">自动审查</ItemTitle>
+                <ItemDescription
+                  className="line-clamp-none"
+                  id="auto-review-description"
+                >
+                  {enforced ? "管理员要求开启。" : ""}
+                  员工要做可能影响你的账号或对外分享信息的事之前，
+                  {shortName()}
+                  会先对照你的要求和规则检查一遍；拿不准时再来问你。
+                </ItemDescription>
+              </ItemContent>
+              <ItemActions>
+                <Switch
+                  // Named by its title alone and described by the sentence beside it, so the name
+                  // stays short however long the description grows.
+                  aria-describedby="auto-review-description"
+                  aria-labelledby="auto-review-title"
+                  checked={enforced || inbox.data.preferences.autoReview}
+                  data-setting-key="approvals.autoReview"
+                  disabled={enforced || preferences.isPending}
+                  onCheckedChange={(autoReview) =>
+                    preferences.mutate({ autoReview })
+                  }
+                />
+              </ItemActions>
+            </Item>
+            <Separator />
+            <Item size="sm">
+              <ItemMedia variant="icon">
+                <IconTerminal2 />
+              </ItemMedia>
+              <ItemContent>
+                <ItemTitle>在你电脑上运行命令</ItemTitle>
+                <ItemDescription className="line-clamp-none">
+                  {inbox.data.hostCommands &&
+                  inbox.data.hostCommands !==
+                    inbox.data.preferences.hostCommands
+                    ? `管理员把这一项限定为「${HOST_LABELS[inbox.data.hostCommands]}」。`
+                    : ""}
+                  只管你在{shortName()}
+                  桌面端里共享出来的文件夹，每条命令运行前，桌面端仍会先给你看。配对的电脑不看这一项，按上面不会变的那几件来。
+                </ItemDescription>
+              </ItemContent>
+              <ItemActions>
+                <LabelSelect
+                  disabled={preferences.isPending}
+                  settingKey="approvals.hostCommands"
+                  label="在你电脑上运行命令"
+                  labels={HOST_LABELS}
+                  onChange={(hostCommands) =>
+                    preferences.mutate({ hostCommands })
+                  }
+                  value={inbox.data.preferences.hostCommands}
+                />
+              </ItemActions>
+            </Item>
+          </PageRows>
+        </SettingsSection>
+      ) : null}
       <SettingsSection
         description={
           <>

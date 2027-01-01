@@ -84,6 +84,8 @@ export function createControl(
   let secret:
     | { label: string; ref: string; snapshotId?: number; requestedAt: string }
     | undefined;
+  /** The last request for a value ran out of time with nothing entered. */
+  let secretExpired: true | undefined;
   let storageError: Error | undefined;
   const current = () =>
     data.requests.find((r) => r.id === data.currentRequestId);
@@ -187,8 +189,10 @@ export function createControl(
     if (
       secret &&
       Date.parse(now()) - Date.parse(secret.requestedAt) > SECRET_REQUEST_TTL_MS
-    )
+    ) {
       secret = undefined;
+      secretExpired = true;
+    }
   }
   function get(requestId?: string): ControlState {
     expire();
@@ -218,7 +222,9 @@ export function createControl(
             secretRef: secret.ref,
             secretSnapshotId: secret.snapshotId,
           }
-        : {}),
+        : secretExpired
+          ? { secretExpired }
+          : {}),
     };
   }
   function intended(id: string): HandoffRequest {
@@ -527,6 +533,7 @@ export function createControl(
           typeof input.snapshotId === "number" ? input.snapshotId : undefined,
         requestedAt: now(),
       };
+      secretExpired = undefined;
       return get();
     },
     pendingSecret(): { ref: string; snapshotId?: number } | null {

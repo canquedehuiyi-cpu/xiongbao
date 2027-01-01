@@ -158,6 +158,26 @@ test("a row about a Bot names it under Bot, not under On", () => {
   expect(subjectText(routed)).toBe("");
 });
 
+test("an administrator's restore of somebody another side still has out does not read as a return", () => {
+  const restored = (eventType: string, payload: Record<string, unknown>) =>
+    whatText({
+      ...event("e6", eventType, "2026-10-27T12:00:00Z"),
+      targetType: "person",
+      targetId: "u1",
+      payload,
+    } as unknown as AuditEvent);
+  expect(restored("person.access_restored", {})).toBe("恢复成员的访问权限");
+  expect(restored("platform.tenant_restored", {})).toBe("恢复工作区");
+  for (const type of ["person.access_restored", "platform.tenant_restored"]) {
+    expect(restored(type, { stillHeldBy: "account" })).toBe(
+      "解除本站的停用，熊宝账号仍停用着",
+    );
+    expect(restored(type, { stillHeldBy: "directory" })).toBe(
+      "解除本站的停用，公司目录里仍停用着",
+    );
+  }
+});
+
 test("a Team Bot publication says who it reaches, and a change of audience says so", () => {
   const published = (payload: Record<string, unknown>) =>
     ({

@@ -28,10 +28,11 @@ import type { AuditInitiator } from "../audit";
 import type { QuotaService } from "../quota/limits";
 import type { TaskProjector } from "../tasks/projector";
 import { markModelFree } from "../threads/model-free";
-import { onlyStopped, saidAll } from "../threads/stopped-runs";
+import { doneBeforeStop, onlyStopped, saidAll } from "../threads/stopped-runs";
 import { suppressRunnerCard } from "../threads/unattended-card";
 import { RUN_ASSERTION_PROP } from "./callback-token";
 import type { HandoffDelivery, HandoffWork } from "./handoff-runner";
+import { voidedAt, workVoided } from "./lifecycle";
 import { textOf } from "./message-text";
 
 /** Whatever runs an agent against a thread and records what it did. */
@@ -234,10 +235,12 @@ export function createHandoffDelivery(options: {
        * and from any other through the watcher. The runner's check before claiming is not enough on
        * its own, because a hop runs for minutes.
        */
+      const asking = asRun ?? newRunId();
       const paused = await admission({
         ownerUserId: work.actorId,
         agentId: work.toBotId,
         threadId: work.answerIn ?? undefined,
+        runId: asking,
       });
       /*
        * An answer going home is said, not generated. The Bot that was asked has already answered;
@@ -408,7 +411,7 @@ export function createHandoffDelivery(options: {
          */
         const requested = {
           threadId: where.threadId,
-          runId: asRun ?? newRunId(),
+          runId: asking,
         };
         /*
          * Waited for, a little, when somebody else is running in it. An answer going home usually
@@ -448,6 +451,7 @@ export function createHandoffDelivery(options: {
         let answered = false;
         /** Stopped by its person half-way (`threads/stopped-runs.ts`): it goes back as far as it got. */
         let stopped = false;
+        let failure: unknown;
 
         /*
          * THE CONVERSATION GOES ON THE AGENT, NOT IN THE RUN.
@@ -608,7 +612,12 @@ export function createHandoffDelivery(options: {
                 }`,
               (error) => onlyStopped(runId, error),
             ),
-          );
+          ).catch(async (error: unknown) => {
+            // Its work was done before it was stopped, and only a closing word is missing: it answered.
+            if (error === paused.reason && (await doneBeforeStop(runId)))
+              return;
+            throw error;
+          });
           // Stopped because its person's access went, it ends like one that answered, with half of it said.
           // An answer carried home is whole already, whatever was cut since.
           if (!spoken)
@@ -653,6 +662,9 @@ export function createHandoffDelivery(options: {
               // as failed and run a second time.
             });
           }
+        } catch (error) {
+          failure = error;
+          throw error;
         } finally {
           /*
            * The card is closed on the way out, both ways, because a hop has nobody watching it and a
@@ -669,6 +681,9 @@ export function createHandoffDelivery(options: {
                 runRef: runId,
                 failed: !answered,
                 stopped,
+                ...(!answered && (await workVoided(work.actorId))
+                  ? { voided: voidedAt(failure) }
+                  : {}),
               })
               .catch(() => {});
           }

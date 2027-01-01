@@ -182,6 +182,9 @@ server {
 - 每次请求都会确认你仍是成员、员工仍在、卡片仍可见（同一授权的结果缓存 1 分钟，同时到达的请求合并成一次查询）：
   不通过则 404 并清掉 cookie。所以被移出对话的人约 1 分钟内失去访问。cookie 用满一半后续期 30 分钟，
   但从第一次打开起最多续到 12 小时，之后要重新点「打开」。
+- 管理员在「目录认不出的人」里答「不是同一个人」，把别人从一个账号请出去以后，那以前打开的网页同样约 1 分钟内打不开，
+  账号主人自己开着的也一样：重新登录，再点「打开」（只凭公司令牌、没有网页登录的，要等 10 分钟以后再点）。
+  撤回结论也不会让旧的网页重新能看。
 - 页面地址里的 `/u/<令牌>/` 令牌 30 分钟过期且不续期；过期后在同一个浏览器里刷新页面（带着同一目标的有效 cookie），
   会被自动带到新的令牌地址继续看，别的情况（比如换了浏览器）一律 404，重新点「打开」即可。
 - 每次成功「打开」写一条审计 `content.opened`（员工、目录、对话或卡片、方式），**不含令牌或链接**。
@@ -260,6 +263,10 @@ SELECT rolname, rolsuper, rolbypassrls FROM pg_roles
 
 发布镜像在构建期内置 `examples/xiongbao` 品牌包。SPA 首屏标题与主 JS 品牌在构建期注入，
 只设置运行期 TENANT_PACKAGE_DIR 不会重写 bundle；换品牌包需要按附录从源码构建。
+成员在「电脑与设备」里连接另一台电脑时，要先装设备端。设 `XIONGBAO_DEVICE_DOWNLOAD_URL=https://…`（安装包的下载页或文件），
+那一步就会出现下载入口；不设，页面写的是找管理员要安装包。这个地址不登录也能读到，不要在里面带口令。
+从 v0.2.28 或更早的版本升级服务器以前，先把这个地址换成新的安装包：升级以后，`device-v0.2.28-rc.1` 和更早的设备端已经连着的照旧能用，但不能再新连接或重新连接电脑。
+
 推广条默认关闭（只有 `XIONGBAO_SELF_HOST_BANNER=true` 且租户包配了 `support_url` 才显示），这里保留 `=false` 只是显式声明。
 
 模型可在产品模型库接入并绑定到员工；部署默认的 OpenAI 兼容接口配置为：
@@ -666,8 +673,13 @@ docker start "$r"
 不先关手机入口的话，开放注册（`SIGNUP_MODE=open`）的部署上，他在手机上一派任务，服务端就会给这个熊宝账号另建一个新工作区，之后就绑不回原来的了。
 
 一定要装进**刚建的空库**，外接库也一样。对着已经跑过迁移的库用 `pg_restore`（加了 `--clean` 也不行），库里的默认授权会
-盖到每张新建的表上：审计、角色这些应用只能读或只能追加的表，会变成应用能改能删，服务端查到就拒绝启动。
+盖到每张新建的表上：审计、角色这些应用只能读或只能追加的表，会变成应用能改能删，服务端查到就拒绝启动（隔离演练中 `--clean` 实测触发 8 条报错且 ACL 摘要漂移）。
 中途出错时后面的步骤都不做，容器停着、没有启动；查清原因后把这一段**整个**再执行一遍，它会从删库重新开始。
+
+**跨集群或新实例恢复的角色与口令。** 单库 `pg_dump` 不包含集群级角色属性和口令；`0000_baseline.sql` 新建的 `xiongbao_role_writer` 默认没有口令，而内嵌库在 `/var/lib/postgresql` 下另存 `pgpassword`、`pgpassword-app`、`pgpassword-role-writer`。恢复到新集群或新容器时：
+- 内嵌库卷级搬迁必须连同这三个口令文件和 `KEY_ENCRYPTION_KEY`、`BETTER_AUTH_SECRET` 一起带走；
+- 跨集群 / 新外接库逻辑恢复后，必须在启动 API 前按第 4 节 `g7:external-roles` 重新执行 `ALTER ROLE xiongbao_app ...` 与 `ALTER ROLE xiongbao_role_writer ...` 设置独立随机口令，并核验 `rolsuper = f`、`rolbypassrls = f`（否则启动会报 `rls-role-check-unavailable` 或 `28P01` 鉴权失败）；
+- 恢复后除 `/health` 外，还必须核验 `KEY_ENCRYPTION_KEY` 能解封已有模型凭据。
 
 换成新版本的镜像启动同一个恢复出来的卷，会照常补上缺的迁移。以上备份、恢复和「升级后直接换回上一个版本」，
 每次改动迁移或镜像启动脚本时都由 `scripts/ci/release-rollback-rehearsal.sh` 用上一个发布版的真实镜像演练，
@@ -693,6 +705,9 @@ Compose 把 `.env.delivery` 中的 `XIONGBAO_IMAGE` 改为同样的 digest 引�
 - **有数据库迁移、CHANGELOG 写明可以直接换回的版本**：做法一样。新加的表和列留在库里，旧版本不读它们，之后再升级也不会重跑迁移。
   **不要撤销迁移**：撤销会连同数据删掉新表和新列；源码里的 `scripts/rollback-after-baseline.ts` 更是撤掉 v0.2.17 以来的全部迁移，只用于回到 v0.2.16。
 - **其余的**：按上面「恢复」用升级前的备份恢复，再用上一个版本的镜像启动。备份之后产生的数据会丢。
+
+从把一台电脑上的各账号分开的版本退回更早的服务器时，已经连着的电脑照旧能用。更早的服务器不说电脑是谁的，所以退回期间不要重新连接电脑：
+每重新连接一次，文件夹、本机应用、工作文件和浏览器登录都从空的开始，原来的只是收起来，没有删除。升级时先更新设备端，再更新服务器。
 
 退回 v0.2.28 或更早的版本，停用、移除和注销了的人，他们员工的心跳、主动巡检、自己安排的跟进和「从对话中学习」会重新跑起来，会花模型的钱：旧版只在登录时看停用名单。
 停掉新版以后、启动旧版以前，执行下面这一段。恢复了账号的人，心跳、巡检和从对话中学习要自己重新打开。旧版也没有「先同意协议」这一步，没同意的人的任务照常跑。
@@ -734,6 +749,20 @@ docker run --rm -i --volumes-from "$c" --entrypoint sh "$(docker inspect --forma
 ' < stop-revoked.sql
 ```
 <!-- stop-revoked-run:end -->
+
+**从 `v0.2.28`（`0013_responsibility_event_subject`）到 `0021_directory_claims` 的回退策略约束。** 这一段共新增 8 条迁移：
+- `0014_phone_tasks`：新增两张强制行级安全表 `xiongbao_account_links`、`phone_tasks`；
+- `0015_work_signed_in_with`、`0016_account_paused_at`、`0017_standing_work_signed_in_with`：新增 `signed_in_with`、`account_paused_at`；
+- `0018_board_cards_signed_in_with`：修改 `board_cards_status`/`board_cards_claimed` 约束（增加 `paused`）并改写历史行；
+- `0019_invitations_and_consents`：新增 `signup_invitations`、`legal_acceptances`（含最小授权与强制 RLS）及 2 个触发器；
+- `0020_former_addresses`：新增 `former_addresses`、1 个触发器与历史邮箱回填；
+- `0021_directory_claims`：新增 `directory_claims`、`directory_stops`、4 个触发器与停用目录回填。
+
+凡包含上述触发器、函数、约束/表/列删除、行回填/改写或 `signed_in_with`/`account_paused_at` 等需人工执行 `stop-revoked`、`clear-origins`、重放 `revoked.tsv`、清空 `sessions` 或封堵 `/api/auth/sign-up/email` 的版本，**禁止在 `release-policy.json` 中标为 `rollbackCompatible: true` 或 `recovery: "restart-previous"`**，必须标为 `rollbackCompatible: false` 与 `recovery: "restore-backup"`（`scripts/release-manifest.ts` 与 `tests/release-policy.test.ts` 会自动校验）。
+
+**真实演练边界说明（候选头 `d86f3a92` 隔离合成演练）。**
+- **已实测**：`v0.2.28` → 候选头升级（`0014`–`0021`）、静默同点 `pg_dump -Fc` + `files.tar.gz`、截断备份原子失败、`--clean` 覆盖已迁移库 ACL 漂移、`restore-revoked` 改邮箱账号重映射、`sessions` 归零、`stop-revoked`、`clear-origins`、`credentials.ts` AES-GCM+AAD 凭据解封、跨账号撤销 `409`、恢复后启动 `v0.2.28` 与幂等再升级（环境：PG `17.12` + `pgvector`、Bun `1.4.4`、合成 `WORKSPACE_DIR`/`PROFILES_DIR`）。
+- **未覆盖（正式发布前仍需单独验收）**：GHCR 正式单容器镜像（`s6` + **PG 16**）与 `workspace` 文件属主 `uid:gid` 恢复、Kubernetes/Helm/PVC 快照编排、WAL/PITR 连续归档、`reseal-credentials.ts` 密钥轮换、真实桌面/浏览器 profile 运行时、外部模型/OAuth/SCIM/熊宝 AIGC 联调，以及待人工补齐的法律材料、备案号与签名。
 
 接了熊宝账号的部署，有老用户的熊宝账号断开着的，**停掉新版以前**还有两步要做，见 [phone-tasks.md](phone-tasks.md#账号注销或停用后马上生效)。
 
@@ -797,13 +826,13 @@ docker exec -it xiongbao-local sh -c \
 
 外接库用第 4 节 `.env.migration` 里的 owner 串连接。
 
-**第一步：停用 0207 的停用触发器。** 这一步单独做，与第二步的数据回滚无关，换回旧镜像时就做。下面这段先自动核对这张表上除了作废离任管理员邀请的那个（迁移 0019 建的，留着），只有 0207 建的一个触发器，多出别的就报错停下，不会停用任何东西；核对通过才停用：
+**第一步：停用 0207 的停用触发器。** 这一步单独做，与第二步的数据回滚无关，换回旧镜像时就做。下面这段先自动核对：除了作废离任管理员邀请的（迁移 0019 建的）和作废离任管理员核实结论的（迁移 0021 建的）那两个，这张表上只有 0207 建的一个触发器，多出别的就报错停下，不会停用任何东西；核对通过才停用。那两个留着，旧代码运行期间照样有用：
 
 ```sql
 DO $$
 DECLARE
   hand_over text[] := ARRAY(SELECT tgname::text FROM pg_trigger WHERE tgrelid = 'public.revoked_access'::regclass
-    AND NOT tgisinternal AND tgname <> 'xiongbao_invitations_leave_with_inviter');
+    AND NOT tgisinternal AND tgname NOT IN ('xiongbao_invitations_leave_with_inviter', 'xiongbao_directory_answers_leave'));
 BEGIN
   IF cardinality(hand_over) <> 1 THEN
     RAISE EXCEPTION 'public.revoked_access 上要停用的触发器不是恰好一个，先查清楚再停用';

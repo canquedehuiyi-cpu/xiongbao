@@ -10,6 +10,7 @@ import {
   RouterProvider,
 } from "@tanstack/react-router";
 import { cleanup, render, waitFor } from "@testing-library/react";
+import { VOIDED_REASON } from "@xiongbao/shared/voided-work";
 import { ApprovalDetail } from "@/components/approvals/approval-detail";
 import { decidedElsewhereWords } from "@/lib/approvals";
 import { settleReactWork } from "./settle-react-work";
@@ -28,6 +29,7 @@ type Request = {
   decision: string | null;
   decidedVia: string | null;
   acp?: boolean;
+  result?: { error: string };
 };
 
 let request: Request;
@@ -40,6 +42,7 @@ function body(input: Request) {
     status: input.status,
     decision: input.decision,
     decidedVia: input.decidedVia,
+    result: input.result ?? null,
     createdAt: new Date().toISOString(),
     decidedAt: new Date().toISOString(),
     action: input.acp
@@ -193,6 +196,29 @@ test("网页上决定的（web）：外部员工的卡片照旧说「这条请�
   };
   const text = await statusText(request.id, "这条请求已经处理过了。");
   expect(text).not.toContain("已由");
+});
+
+test("账号停用时还没办的：标题「已作废」，说原因和怎么办，不说谁在哪批准的，没有按钮", async () => {
+  for (const acp of [false, true])
+    for (const [decision, decidedVia] of [
+      [null, null],
+      ["allow_once", "wechat"],
+    ]) {
+      request = {
+        id: "voided",
+        status: "completed",
+        decision: decision ?? null,
+        decidedVia: decidedVia ?? null,
+        acp,
+        result: { error: VOIDED_REASON },
+      };
+      const view = page("voided");
+      expect(await view.findByText(VOIDED_REASON)).toBeDefined();
+      expect(view.getByRole("heading", { name: "已作废" })).toBeDefined();
+      expect(view.queryByText(/已由/)).toBeNull();
+      expect(view.queryByRole("button")).toBeNull();
+      cleanup();
+    }
 });
 
 test("标题：已经决定的是「已处理」，还在等的仍是「等你确认」", async () => {

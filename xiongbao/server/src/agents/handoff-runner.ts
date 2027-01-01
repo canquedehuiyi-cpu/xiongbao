@@ -20,6 +20,7 @@ import { CONSENT_DUE_MESSAGE } from "../legal/gate";
 import {
   assertPersonTenant,
   runAsTenant,
+  runWaitingAsTenant,
   TenantContextError,
 } from "../tenant/context";
 import {
@@ -27,12 +28,14 @@ import {
   withQueuedSignIn,
   withWorkSignIn,
 } from "../tenant/sign-in-frame";
+import { VOIDED_REASON } from "../tenant/voided";
 import { conversationBusy, steadyRunId } from "../threads/one-at-a-time";
+import { untilRecorded } from "../threads/stopped-runs";
 import { DEFAULT_MAX_ATTEMPTS, type WorkQueue } from "../work/queue";
 import { QUEUED_CUT_REASON } from "../xiongbao-account/sign-in";
 import { isEndpointRefusal } from "./endpoint";
 import { HANDOFF_KIND } from "./handoff";
-import { botPauseReason } from "./lifecycle";
+import { voidedAt, whyNotRun, workVoided } from "./lifecycle";
 
 /** What a hop carries, as `handoff.ts` wrote it. */
 export type HandoffWork = {
@@ -126,6 +129,17 @@ const RENEW_EVERY_MS = 20_000;
 const BUSY_RETRY_FIRST_MS = 5_000;
 const BUSY_RETRY_MAX_MS = 60_000;
 
+/** An answer for somebody whose account is disabled is looked at again this often; their return says so too. */
+const OUT_RETRY_MS = 10 * 60_000;
+
+/**
+ * An answer already given, only to be written where it was asked: no model runs. What was said before its
+ * person's account was disabled was done, so it is not void with what was still to do. It waits until they
+ * are back (`answersGoingHome`, tenant/void-waiting.ts).
+ */
+const goesHome = (work: HandoffWork): boolean =>
+  Boolean(work.answerIn && work.answer);
+
 /**
  * How long a hop that is over is kept before it is dropped.
  *
@@ -158,6 +172,13 @@ export function createHandoffRunner(options: {
    * it was. Answered only from positive evidence; a conversation it cannot place is waited for.
    */
   answerGone?: (work: HandoffWork) => Promise<string | null>;
+  /**
+   * Whether an answer going home goes to a group others are in. There it is void with the rest once its
+   * person's account was disabled (`answersGoingHome`, tenant/void-waiting.ts).
+   */
+  answerIsShared?: (work: HandoffWork) => Promise<boolean>;
+  /** A try that is void before it began: the card of one that was put back to wait says so. */
+  putBackIsVoid?: (userId: string, runId: string) => Promise<void>;
   /** The first wait after a busy conversation, doubled each time up to `BUSY_RETRY_MAX_MS`. */
   busyRetryFirstMs?: number;
   /**
@@ -198,6 +219,8 @@ export function createHandoffRunner(options: {
     renewEveryMs = RENEW_EVERY_MS,
     busyRetryFirstMs = BUSY_RETRY_FIRST_MS,
     answerGone,
+    answerIsShared,
+    putBackIsVoid,
     onSettled,
     sayStopped,
   } = options;
@@ -245,7 +268,7 @@ export function createHandoffRunner(options: {
     work: HandoffWork,
     item: { key: string; attempts: number },
     tenant: string,
-    startedAt?: number,
+    { startedAt, begun }: { startedAt?: number; begun?: boolean } = {},
   ): Promise<boolean> => {
     if (!(await stoppedInQueue(tenant))) return false;
     const said = await sayStopped?.({
@@ -265,11 +288,34 @@ export function createHandoffRunner(options: {
         delayMs: busyRetryFirstMs,
         reason: QUEUED_CUT_REASON,
         uncounted: true,
+        // Its run is not to be taken for one that never was (`putBackIsVoid`).
+        ...(begun ? { payload: { begun } } : {}),
       });
       report.skipped.push({ key: item.key, reason: QUEUED_CUT_REASON });
     } else await notDelivered(report, work, item, QUEUED_CUT_REASON, startedAt);
     return true;
   };
+
+  const waitForThem = async (report: HandoffRunReport, key: string) => {
+    await queue.release({
+      kind: HANDOFF_KIND,
+      key,
+      owner,
+      delayMs: OUT_RETRY_MS,
+      uncounted: true,
+    });
+    report.skipped.push({ key, reason: "its person's account is disabled" });
+  };
+
+  /**
+   * Its person's account was disabled since the hop was accepted, back by now or not, and it was asked in a
+   * group others are in: the answer is not posted there, as one that was queued by then is not.
+   */
+  const offInGroup = async (work: HandoffWork): Promise<boolean> =>
+    (await workVoided(work.actorId)) &&
+    (await answerIsShared?.({ ...work, answerIn: work.threadId }).catch(
+      () => false,
+    )) === true;
 
   const settled = async (work: HandoffWork) => {
     try {
@@ -516,27 +562,41 @@ export function createHandoffRunner(options: {
             report.skipped.push({ key: item.key, reason: "tenant_unresolved" });
             continue;
           }
+          const home = goesHome(work);
+          /** It is not void, however long its person was out. */
+          const kept =
+            home && !(await answerIsShared?.(work).catch(() => false));
+          const runId = steadyRunId(HANDOFF_KIND, item.key, item.attempts);
+          // One put back after it had begun, to be told of, is no such try (`givenUpAtCut`).
+          const notBegun = async () => {
+            if (!(item.payload as { begun?: unknown }).begun)
+              await putBackIsVoid?.(tenant, runId);
+          };
           const deliverHop = async () => {
-            // A hop to a Bot its person paused is dropped, not delivered, and recorded as such. See
-            // agents/lifecycle.ts.
-            const paused = await botPauseReason(work.actorId, work.toBotId);
+            // A hop to a Bot its person paused, or of somebody whose account was disabled, is dropped, not
+            // delivered, and recorded as such. See agents/lifecycle.ts.
+            const refused = await whyNotRun(work.actorId, work.toBotId);
             // New terms to agree to since it was claimed: it stays, and goes on once they are.
-            if (paused === CONSENT_DUE_MESSAGE) {
+            if (refused === CONSENT_DUE_MESSAGE) {
               ours.delete(item.key);
               await queue.release({
                 kind: HANDOFF_KIND,
                 key: item.key,
                 owner,
                 delayMs: 0,
-                reason: paused,
+                reason: refused,
                 uncounted: true,
               });
-              report.skipped.push({ key: item.key, reason: paused });
+              report.skipped.push({ key: item.key, reason: refused });
               return;
             }
-            if (paused) {
+            if (refused) {
               ours.delete(item.key);
-              await notDelivered(report, work, item, paused);
+              if (refused === VOIDED_REASON) {
+                if (kept) return waitForThem(report, item.key);
+                await notBegun();
+              }
+              await notDelivered(report, work, item, refused);
               return;
             }
             // Queued before the person's 熊宝 account was cut: it starts nothing, now or later.
@@ -612,9 +672,9 @@ export function createHandoffRunner(options: {
                 message: attribute(work),
                 ...(shown ? { shown } : {}),
                 assertion: sign(work, { key: item.key, owner }),
-                runId: steadyRunId(HANDOFF_KIND, item.key, item.attempts),
+                runId,
               });
-              const kept = await queue.finish({
+              const finished = await queue.finish({
                 kind: HANDOFF_KIND,
                 key: item.key,
                 owner,
@@ -627,7 +687,7 @@ export function createHandoffRunner(options: {
                * not, and a person reading two similar answers would have nothing to tell a duplicate
                * from a mystery.
                */
-              if (!kept) {
+              if (!finished) {
                 report.skipped.push({
                   key: item.key,
                   reason: "delivered, but the lease had gone elsewhere",
@@ -657,7 +717,7 @@ export function createHandoffRunner(options: {
                * ever. Only for a forward hop with words to carry — a relay of a relay is the loop the
                * `answerIn` check exists to stop, and a wordless turn has nothing to say.
                */
-              if (!work.answerIn && answer) {
+              if (!work.answerIn && answer && !(await offInGroup(work))) {
                 await relay(work, item.key, answer).catch((failure) => {
                   // The turn happened and is on record; a relay that cannot be queued must not undo
                   // that by failing the hop into a retry and a second turn.
@@ -687,8 +747,29 @@ export function createHandoffRunner(options: {
                 },
               });
             } catch (error) {
+              // Void with the rest: its person's account was disabled while it ran. Nobody is told by a
+              // Bot, whose notice would be a turn of its own once they are back.
+              if (await workVoided(work.actorId)) {
+                ours.delete(item.key);
+                if (kept) return waitForThem(report, item.key);
+                if (voidedAt(error) === "not begun") await notBegun();
+                await notDelivered(
+                  report,
+                  work,
+                  item,
+                  VOIDED_REASON,
+                  startedAt,
+                );
+                return;
+              }
               // Being answered as it was cut: not tried again, and said where it was asked.
-              if (await givenUpAtCut(report, work, item, tenant, startedAt)) {
+              const begun = voidedAt(error) === "begun";
+              if (
+                await givenUpAtCut(report, work, item, tenant, {
+                  startedAt,
+                  begun,
+                })
+              ) {
                 ours.delete(item.key);
                 return;
               }
@@ -809,12 +890,15 @@ export function createHandoffRunner(options: {
               });
             }
           };
-          await runAsTenant(tenant, () =>
-            // An answer already given is only carried home, word for word: no model runs, so a cut that
-            // came while it waited does not hold it back.
-            work.answerIn && work.answer
+          // Neither a cut nor a ban that is over by now, while it waited, holds an answer back.
+          const run = () =>
+            home
               ? withWorkSignIn(tenant, "unknown", deliverHop)
-              : withQueuedSignIn(item, tenant, deliverHop),
+              : withQueuedSignIn(item, tenant, deliverHop);
+          await untilRecorded(() =>
+            kept
+              ? runAsTenant(tenant, run)
+              : runWaitingAsTenant(tenant, item, run),
           );
         }
       } finally {

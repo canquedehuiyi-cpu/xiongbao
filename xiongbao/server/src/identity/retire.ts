@@ -147,9 +147,17 @@ export async function retireIdentityLinks(
 export async function retireOwnedAccounts(retirers: {
   plugins: () => Promise<{ retired: number }>;
   identities: () => Promise<number>;
+  /** Their paired computers, which are not accounts and so not in the count. */
+  devices?: () => Promise<unknown>;
 }): Promise<{ retired: number }> {
   const failures: Array<{ part: string; error: unknown }> = [];
   let retired = 0;
+  // First, since the others can wait on a vendor: a computer paired anew by then would be unpaired too.
+  try {
+    await retirers.devices?.();
+  } catch (error) {
+    failures.push({ part: "paired computers", error });
+  }
   try {
     retired += (await retirers.plugins()).retired;
   } catch (error) {

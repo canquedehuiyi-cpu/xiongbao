@@ -76,9 +76,12 @@ import { CONSENT_DUE_MESSAGE, consentDue } from "../legal/gate";
 import type { PinnedProject, ProjectRoot } from "../projects/context";
 import { pinnedProjectFor } from "../projects/pin";
 import { tenantFrame } from "../tenant/context";
-import { withUntrustedNotice } from "../untrusted-content";
 // --- end app discovery ---
+import { arrangementOf } from "../threads/called-off";
+import { withUntrustedNotice } from "../untrusted-content";
 import {
+  askedFrom,
+  cameBackTo,
   computerActionIdentity,
   computerActionOrigin,
 } from "./action-identity";
@@ -323,6 +326,14 @@ export type ComputerGatewayOptions = {
     /** The runner's, whatever carries this deployment's own computer. */
     transport: ComputerTransport;
   };
+  /**
+   * What the person calls one of their own machines, for the approval card alone. Absent, or when the
+   * name cannot be read, the card does not say which machine; what is allowed is for that one still.
+   */
+  machineName?: (machine: {
+    tenantId: string;
+    deviceId: string;
+  }) => Promise<string | undefined>;
   /** 一次记快照最多占多久（毫秒）；超出的记为失败。默认 {@link TURN_MARK_FLUSH_MS}，测试里调小。 */
   turnMarkFlushMs?: number;
   /**
@@ -1145,9 +1156,19 @@ export function createComputerGateway(
    */
   async function takeoverTarget(
     seat: ComputerSeat,
+    requestId?: string,
   ): Promise<{ tenantId: string; deviceId: string } | null> {
     if (!options.deviceTakeovers || !options.resolveDevice) return null;
-    return options.resolveDevice(seat.botId);
+    const fallback = await options.resolveDevice(seat.botId);
+    if (requestId && fallback) {
+      const owner = options.deviceTakeovers.targetFor(
+        fallback.tenantId,
+        seat.botId,
+        requestId,
+      );
+      if (owner) return owner;
+    }
+    return fallback;
   }
 
   async function get<T>(
@@ -1387,7 +1408,7 @@ export function createComputerGateway(
       { method: "POST" },
       signal,
     );
-    await snapshots.save(seatText(seat), {
+    await snapshots.save(pageOf(seat, base), {
       snapshotId: result.snapshotId,
       url: result.url,
       elements: new Map(
@@ -1397,6 +1418,17 @@ export function createComputerGateway(
     });
     // Element names and values are whatever the page says they are, so they are marked too.
     return withUntrustedNotice(result, "web page", SNAPSHOT_FIELDS);
+  }
+
+  /**
+   * What the page a seat has open is filed under. In device mode each of the person's machines has a
+   * browser of its own, on a page of its own and counting its snapshots from its own one: filed
+   * together, a button on one machine was decided on, and shown to the person, as whatever the other
+   * machine's page had under that number. {@link forget} takes them all.
+   */
+  function pageOf(seat: ComputerSeat, address: string | undefined): string {
+    const machine = address ? parseRunnerAddress(address) : null;
+    return machine ? `${seatText(seat)}/${machine.deviceId}` : seatText(seat);
   }
 
   /**
@@ -1481,7 +1513,13 @@ export function createComputerGateway(
     seat: ComputerSeat,
     input: ClickInput,
   ): Promise<{ url: string; element: SnapshotElement } | undefined> {
-    const stored = await snapshots.load(seatText(seat));
+    const machine = options.resolveDevice
+      ? await options.resolveDevice(seat.botId).catch(() => null)
+      : undefined;
+    if (options.resolveDevice && !machine) return undefined;
+    const stored = await snapshots.load(
+      pageOf(seat, machine ? runnerAddress(machine) : undefined),
+    );
     if (!stored || stored.snapshotId !== input.snapshotId) return undefined;
     const element = stored.elements.get(input.ref);
     const url = element ? followableLink(element, stored.url) : undefined;
@@ -1567,6 +1605,8 @@ export function createComputerGateway(
       // --- end app discovery ---
     },
     /**
+     * `address`: where this action goes. Given whenever the machine or the run was settled above, and
+     * then the only place it may be sent to; absent, the action locates its computer itself.
      * `approved`: the person was asked about this very action and agreed (a desktop write's session).
      * `deviceReasons`: what the approved request's own card named of the device's reasons (round 4).
      * `decidedAt`: when they agreed, where the request says so.
@@ -1579,9 +1619,34 @@ export function createComputerGateway(
     ) => Promise<T>,
   ): Promise<T> {
     const { ref, filePath, snapshotId } = subject;
+    /*
+     * WHICH OF THE TENANT'S MACHINES THIS IS CARRIED OUT ON, ASKED ONCE: for the approval, the rows and
+     * the send. Asked again after the approval, the picker can name another one (another task started,
+     * the first machine was removed), and what the person allowed on one computer would run on the
+     * other. A resolver that fails is not "this deployment's container": in device mode the action can
+     * only go to a machine, so the gate is told it is one (SEC1 D5, fail closed), and the attempt
+     * fails with the resolver's own reason rather than going to a machine found since.
+     */
+    let unresolved: { failure: unknown } | undefined;
+    const target =
+      subject.device ??
+      (options.resolveDevice
+        ? await options.resolveDevice(seat.botId).catch((failure: unknown) => {
+            unresolved = { failure };
+            return "unknown" as const;
+          })
+        : null);
+    /** Device mode: the address every send of this action uses. */
+    const onDevice =
+      options.resolveDevice && target && target !== "unknown"
+        ? runnerAddress(target)
+        : undefined;
     // Loaded from the store, not this process's memory: the snapshot these refs belong to was very
     // likely taken by another replica, and resolving against a local map would find nothing there.
-    const stored = await snapshots.load(seatText(seat));
+    const stored =
+      options.resolveDevice && !onDevice
+        ? undefined
+        : await snapshots.load(pageOf(seat, onDevice));
     /*
      * LOCATE FIRST, THEN ASK WHICH RUN THAT WAS. The order is the check.
      *
@@ -1599,8 +1664,9 @@ export function createComputerGateway(
      * the policy has even seen it. The address that comes back is the one the attempt then uses, so
      * on the supervisor this costs no extra call for the actions that do need it.
      */
-    const located = ref ? await locateForAction(seat) : undefined;
-    const address = located?.address;
+    const located =
+      ref && !onDevice && !unresolved ? await locateForAction(seat) : undefined;
+    const address = onDevice ?? located?.address;
     const { session } = ref ? await sessionOf(seat) : { session: undefined };
     const element = resolve(stored, ref, snapshotId, session);
     // For a navigation the relevant page is the one being opened, not the one already loaded. Using
@@ -1684,18 +1750,6 @@ export function createComputerGateway(
     };
 
     const decision = evaluateComputerPolicy(options.policy(), context);
-    /*
-     * Which of the tenant's machines this is carried out on, asked once for both the row below and
-     * the approval gate. A resolver that fails is not "this deployment's container": in device mode
-     * the action can only go to a machine, so the gate is told it is one (SEC1 D5, fail closed).
-     */
-    const target =
-      subject.device ??
-      (options.resolveDevice
-        ? await options
-            .resolveDevice(seat.botId)
-            .catch(() => "unknown" as const)
-        : null);
     /** What every row about this action carries: its subject, and the policy's decision on it. */
     const subjectOf = {
       toolName,
@@ -1712,7 +1766,7 @@ export function createComputerGateway(
        * Which of the tenant's machines this was carried out on, when that is a machine and not one of
        * this deployment's containers (ticket 017).
        *
-       * Asked of the same resolver the dispatch uses and read leniently: a row that named a device the
+       * The machine the dispatch uses, read leniently: a row that named a device the
        * person could not see would be worse than one that omits it, and the refusal for an unreachable
        * machine is already in the outcome of the action itself.
        */
@@ -1827,7 +1881,7 @@ export function createComputerGateway(
     let asked: ApprovalCandidate | undefined;
     try {
       if (located?.starting) throw located.starting;
-      if (ref && stored && !element) {
+      if (ref && (stored || onDevice) && !element) {
         throw new StaleSnapshotError(
           `${ref} is not on the page this computer is showing, so nothing can be checked against it before acting. Take a fresh snapshot and use the refs it returns.`,
         );
@@ -1857,7 +1911,7 @@ export function createComputerGateway(
        * it can be another one by the time a card is answered. Which one is then part of the action: an
        * approval given for one computer is not carried out on another. A standing answer (this
        * conversation, always) is about the tool and its app on the person's computers, as in device
-       * mode, whose targets stay as they always were.
+       * mode, where the computer is named beside the target (`machine` below), whatever the tool.
        */
       const onMachine =
         !options.resolveDevice &&
@@ -1865,6 +1919,12 @@ export function createComputerGateway(
         isOwnersMachineTool(toolName)
           ? { machine: subject.device.deviceId }
           : {};
+      // For the card alone, and a computer's name for its own person alone.
+      const computer =
+        target && target !== "unknown" && target.tenantId === actor.id
+          ? await options.machineName?.(target).catch(() => undefined)
+          : undefined;
+      const description = subject.enable?.source ?? app?.description;
       asked = {
         actorId: actor.id,
         botId: seat.botId,
@@ -1897,9 +1957,6 @@ export function createComputerGateway(
                     command: subject.command,
                     pageUrl,
                   }),
-        ...(app?.description
-          ? { display: { description: app.description } }
-          : {}),
         args:
           continuation?.args ??
           // --- desktop control (sub-project 2): a write by its row, typed text by its length ---
@@ -2022,7 +2079,6 @@ export function createComputerGateway(
           ? {
               effect: "write",
               scope: subject.enable.name,
-              display: { description: subject.enable.source },
               target: {
                 ...onMachine,
                 candidate: subject.enable.candidate,
@@ -2032,6 +2088,18 @@ export function createComputerGateway(
             }
           : {}),
         // --- end app discovery ---
+        // Device mode: which computer, whatever the tool (`ApprovalCandidate.machine`).
+        ...(options.resolveDevice && target && target !== "unknown"
+          ? { machine: target.deviceId }
+          : {}),
+        ...(computer || description
+          ? {
+              display: {
+                ...(description ? { description } : {}),
+                ...(computer ? { computer } : {}),
+              },
+            }
+          : {}),
         continuation,
         declined: auditRow({
           ...subjectOf,
@@ -2108,14 +2176,28 @@ export function createComputerGateway(
      * Where this action's outcome belongs if it has to wait for a machine that is away: the run's
      * own conversation, held by the server, never the model's arguments.
      */
-    const origin = continuation?.threadId
+    const from = askedFrom.getStore();
+    const threadId = from?.threadId ?? continuation?.threadId;
+    const runId = from ? from.runId : continuation?.runId;
+    const initiator = actor.initiator ?? continuation?.initiator;
+    const by = arrangementOf(initiator);
+    // The step approved, or its turn gone on with: the person's last word on it.
+    const { at: cameBackAt, turn } = initiator?.resumed ?? {};
+    const wanted = decidedAt?.toISOString() ?? cameBackAt;
+    const here = cameBackTo(runId, turn);
+    const origin = threadId
       ? {
           botId: seat.botId,
           actorId: actor.id,
-          threadId: continuation.threadId,
-          ...(continuation.toolCallId
+          threadId,
+          ...(continuation?.toolCallId
             ? { toolCallId: continuation.toolCallId }
             : {}),
+          ...(runId ? { runId } : {}),
+          ...(by ? { by } : {}),
+          ...(turn ? { turn } : {}),
+          ...(wanted ? { decidedAt: wanted } : {}),
+          ...(here ? { cameBackAt: here } : {}),
         }
       : undefined;
     let result: T;
@@ -2123,6 +2205,7 @@ export function createComputerGateway(
     const started = now();
     // --- end desktop control ---
     try {
+      if (unresolved) throw unresolved.failure;
       result = origin
         ? await computerActionOrigin.run(origin, () =>
             run(address, approved, deviceReasons, decidedAt),
@@ -2868,7 +2951,7 @@ export function createComputerGateway(
       actor: ActionActor,
       requestId: string,
     ) {
-      const device = await takeoverTarget(seat);
+      const device = await takeoverTarget(seat, requestId);
       // Who took it, which the computer keeps as `heldBy`: the Bot's browser's bar and Record are that person's alone
       // (shared/bot-browser.ts), so a recording is never filed under someone who was only watching.
       const state = device
@@ -2897,7 +2980,7 @@ export function createComputerGateway(
       actor: ActionActor,
       requestId: string,
     ) {
-      const device = await takeoverTarget(seat);
+      const device = await takeoverTarget(seat, requestId);
       const state = device
         ? (options.deviceTakeovers as DeviceTakeovers).release(
             device,
@@ -2919,7 +3002,7 @@ export function createComputerGateway(
       actor: ActionActor,
       requestId: string,
     ) {
-      const device = await takeoverTarget(seat);
+      const device = await takeoverTarget(seat, requestId);
       const state = device
         ? (options.deviceTakeovers as DeviceTakeovers).cancel(
             device,
@@ -2940,7 +3023,7 @@ export function createComputerGateway(
       seat: ComputerSeat,
       requestId?: string,
     ): Promise<ControlState> {
-      const device = await takeoverTarget(seat);
+      const device = await takeoverTarget(seat, requestId);
       if (device)
         return (options.deviceTakeovers as DeviceTakeovers).state(
           device,
@@ -3233,9 +3316,9 @@ export function createComputerGateway(
         seat,
         actor,
         { targetUrl: url, ...(signal ? { signal } : {}) },
-        async () =>
+        async (address) =>
           transport.navigate(
-            ...route(seat, await locate(seat)),
+            ...route(seat, address ?? (await locate(seat))),
             url,
             toolCallId ?? computerActionIdentity.getStore(),
             signal ? { signal } : undefined,
@@ -3386,7 +3469,15 @@ export function createComputerGateway(
         seat,
         actor,
         { ...(signal ? { signal } : {}) },
-        () => post<ActionResult>(seat, "/scroll", input, signal),
+        (address) =>
+          post<ActionResult>(
+            seat,
+            "/scroll",
+            input,
+            signal,
+            undefined,
+            address,
+          ),
       );
     },
 
@@ -3437,7 +3528,15 @@ export function createComputerGateway(
         seat,
         actor,
         { filePath: input.path, ...(signal ? { signal } : {}) },
-        () => post<ReadFileResult>(seat, "/files/read", input, signal),
+        (address) =>
+          post<ReadFileResult>(
+            seat,
+            "/files/read",
+            input,
+            signal,
+            undefined,
+            address,
+          ),
       ).then((result) =>
         // A workspace file is whatever the Bot downloaded or was sent, so it is outside content.
         withUntrustedNotice(result, "workspace file", ["text"]),
@@ -3462,9 +3561,9 @@ export function createComputerGateway(
         seat,
         actor,
         { filePath: input.path, ...(signal ? { signal } : {}) },
-        async () => {
+        async (address) => {
           const download = await transport.download(
-            ...route(seat, await locate(seat)),
+            ...route(seat, address ?? (await locate(seat))),
             `/files/download?path=${encodeURIComponent(input.path)}`,
             signal,
             DOWNLOAD_BACKSTOP_MS,
@@ -3585,8 +3684,8 @@ export function createComputerGateway(
         seat,
         actor,
         { filePath: input.path, ...(signal ? { signal } : {}) },
-        async () => {
-          const address = await locate(seat);
+        async (decided) => {
+          const address = decided ?? (await locate(seat));
           const converted = await post<{
             path?: unknown;
             unavailable?: unknown;
@@ -3657,7 +3756,15 @@ export function createComputerGateway(
         seat,
         actor,
         { filePath: input.path ?? ".", ...(signal ? { signal } : {}) },
-        () => post<ListFilesResult>(seat, "/files/list", input, signal),
+        (address) =>
+          post<ListFilesResult>(
+            seat,
+            "/files/list",
+            input,
+            signal,
+            undefined,
+            address,
+          ),
       );
     },
 
@@ -3913,13 +4020,14 @@ export function createComputerGateway(
         seat,
         actor,
         { command: input.command, ...(caller ? { signal: caller } : {}) },
-        () =>
+        (address) =>
           post<RunCommandResult>(
             seat,
             "/exec",
             input,
             caller,
             COMMAND_BACKSTOP_MS,
+            address,
           ),
       ).then((result) =>
         // What a command prints can be anything it fetched, so the output is marked.
@@ -3951,12 +4059,14 @@ export function createComputerGateway(
         seat,
         actor,
         { filePath: input.path, ...(signal ? { signal } : {}) },
-        async () => {
+        async (address) => {
           const saved = await post<WriteFileResult>(
             seat,
             "/files/write",
             input,
             signal,
+            undefined,
+            address,
           );
           // 整份写入：写下的就是这段文字，它的摘要就是这一版（见 `WriteFileResult.sha256`）。
           return input.append === true
@@ -4001,7 +4111,15 @@ export function createComputerGateway(
         seat,
         actor,
         { filePath: input.path, ...(signal ? { signal } : {}) },
-        () => post<EditFileResult>(seat, "/files/edit", input, signal),
+        (address) =>
+          post<EditFileResult>(
+            seat,
+            "/files/edit",
+            input,
+            signal,
+            undefined,
+            address,
+          ),
       );
     },
 
@@ -4033,7 +4151,15 @@ export function createComputerGateway(
         seat,
         actor,
         { filePath: input.path ?? ".", ...(signal ? { signal } : {}) },
-        () => post<GrepResult>(seat, "/files/grep", input, signal),
+        (address) =>
+          post<GrepResult>(
+            seat,
+            "/files/grep",
+            input,
+            signal,
+            undefined,
+            address,
+          ),
       ).then((result) => markedSearch(result, "workspace file"));
     },
 
@@ -4062,7 +4188,15 @@ export function createComputerGateway(
         seat,
         actor,
         { filePath: input.path ?? ".", ...(signal ? { signal } : {}) },
-        () => post<GlobResult>(seat, "/files/glob", input, signal),
+        (address) =>
+          post<GlobResult>(
+            seat,
+            "/files/glob",
+            input,
+            signal,
+            undefined,
+            address,
+          ),
       );
     },
 

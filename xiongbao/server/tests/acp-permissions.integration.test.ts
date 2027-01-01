@@ -17,6 +17,7 @@ import {
   createAcpPermissionBridge,
 } from "../src/agents/acp/permissions";
 import { createAcpRelay } from "../src/agents/acp/relay";
+import { type AcpTurnStore, createAcpTurnStore } from "../src/agents/acp/turns";
 import { createAgentProfileStore } from "../src/agents/profile-store";
 import type { AgentActor } from "../src/agents/profile-types";
 import { reopenLostAnswer, takeBackUndone } from "../src/approvals/reopen";
@@ -36,12 +37,14 @@ import {
   xiongbaoAccountLinks,
 } from "../src/db/schema";
 import { approvalConversationGrants } from "../src/db/schema/approval-conversation-grants";
+import { restoreTenant, suspendTenant } from "../src/platform/store";
 import { createTaskProjector } from "../src/tasks/projector";
 import { runAsTenant } from "../src/tenant/context";
 import {
   type SignedInWith,
   withSignInFrame,
 } from "../src/tenant/sign-in-frame";
+import { VOIDED_ACTION_REASONS } from "../src/tenant/voided";
 import { createMemoryAcpTurnStore } from "./support/acp-turns-memory";
 import { TEST_POOL, testDatabaseUrl } from "./support/database";
 
@@ -159,7 +162,7 @@ const OPTIONS = [
 async function harness(
   hirer: AgentActor,
   permissions: Record<string, string> = {},
-  options: { trial?: boolean } = {},
+  options: { trial?: boolean; turns?: AcpTurnStore } = {},
 ) {
   const profile = await runAsTenant(hirer.id, () =>
     profileStore.create(hirer, {
@@ -188,7 +191,7 @@ async function harness(
       .where(eq(agents.id, agentId)),
   );
   const tenantId = hirer.id;
-  const turns = createMemoryAcpTurnStore();
+  const turns = options.turns ?? createMemoryAcpTurnStore();
   const down: Frame[] = [];
   let gone = false;
   const relay = createAcpRelay({
@@ -1017,4 +1020,78 @@ describe("an external employee's permission requests", () => {
     await request("req-1", "git push origin main");
     expect(answers()).toHaveLength(1);
   });
+});
+
+/*
+ * As a disable leaves a turn: its row says it is over (`voidTurns`, tenant/void-waiting.ts), and nobody
+ * told the server that follows it.
+ */
+describe("a turn that is over", () => {
+  test("is allowed nothing more: not what the rules let through, not an answer that had not arrived", async () => {
+    const hirer = await person("hirer");
+    const first = await harness(hirer);
+    const over = ({ turns, turnId }: typeof first) =>
+      runAsTenant(hirer.id, () =>
+        turns.setStatus(hirer.id, turnId, "interrupted"),
+      );
+    const allowed = ({ answers }: typeof first) =>
+      answers()
+        .filter((answer) => answer.optionId !== "no")
+        .map((answer) => answer.requestId);
+    // Allowed by the employee's own rules without a question.
+    await first.request("req-1", "ls");
+    expect(allowed(first)).toEqual(["req-1"]);
+    await first.request("req-2", "git push origin main");
+    const [asked] = await first.approvals();
+    // Answered while the computer is away: kept to send when it is back.
+    first.away(true);
+    expect(
+      (await decide(hirer.id, asked?.id as string, "allow_once")).status,
+    ).toBe(200);
+    await first.bridge.poll();
+    await over(first);
+    first.away(false);
+    await first.bridge.poll();
+    await first.request("req-2", "git push origin main");
+    expect(allowed(first)).toEqual(["req-1"]);
+
+    // Asked while the turn already waits on another question, which is when nothing else reads the row.
+    const second = await harness(hirer);
+    await second.request("req-1", "git push origin main");
+    await over(second);
+    await second.request("req-2", "ls");
+    expect(allowed(second)).toEqual([]);
+  });
+});
+
+/** 真的：许可桥、relay、外部员工的一轮、审批、看板、停用和恢复。假的：他的电脑。 */
+test("外部员工的一轮：允许过的命令已经交给电脑去做，停用又恢复：卡上说那个动作开始做过，不只叫他重新交代", async () => {
+  const hirer = await person("hirer");
+  const { request, approvals, answers, card, turns, turnId } =
+    // 恢复时作废的是数据库里的那一轮。
+    await harness(hirer, {}, { turns: createAcpTurnStore(database) });
+  await request("req-1", "git push origin main");
+  const [row] = await approvals();
+  if (!row) throw new Error("expected an approval");
+  expect((await decide(hirer.id, row.id, "allow_once")).status).toBe(200);
+  // 电脑收到的是「允许」，命令就在那边跑。
+  expect(answers()).toMatchObject([{ optionId: "yes" }]);
+  await until(
+    async () => Boolean((await approvals())[0]?.consumedAt),
+    "the answer marked sent",
+  );
+  await until(
+    async () => (await card()).status === "running",
+    "the card going on",
+  );
+  await suspendTenant(database, hirer.id, { id: "boss" });
+  await restoreTenant(database, hirer.id);
+  expect((await turns.get(hirer.id, turnId))?.status).toBe("interrupted");
+  const [said] = await runAsTenant(hirer.id, () =>
+    database
+      .select({ status: tasks.status, why: tasks.lastError })
+      .from(tasks)
+      .where(eq(tasks.tenantId, hirer.id)),
+  );
+  expect(said).toEqual({ status: "failed", why: VOIDED_ACTION_REASONS.unsure });
 });

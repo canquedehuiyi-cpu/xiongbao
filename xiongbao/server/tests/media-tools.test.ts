@@ -15,6 +15,7 @@ import { SLIM_DOCUMENTS, slimMediaGuidance } from "../src/agents/slim-guidance";
 import { toolDisabled } from "../src/approvals/policy";
 import type { AuditEventInput, AuditStore } from "../src/audit";
 import type { RuntimeModel } from "../src/copilot";
+import { answerFailed } from "../src/learning/tool-outcome";
 import { readMediaConfig } from "../src/media/config";
 import type { MediaStore, StoredMedia } from "../src/media/store";
 import {
@@ -207,6 +208,7 @@ describe("not configured", () => {
     const { image, video, check } = tools({});
     const said = await image.execute({ prompt: "一只熊猫" });
     expect(said).toContain("还没有配置生成图片的服务");
+    expect(answerFailed(said)).toBe(true);
     for (const name of [
       "XIONGBAO_IMAGE_BASE_URL",
       "XIONGBAO_IMAGE_API_KEY",
@@ -344,6 +346,7 @@ describe("generate_image, through the OpenAI-compatible images endpoint", () => 
       prompt: "一只熊猫",
     });
     expect(said).toContain("图片没有生成出来");
+    expect(answerFailed(said)).toBe(true);
     expect(said).toContain("HTTP 401");
     expect(said).toContain("Incorrect API key provided");
     expect(said).not.toContain(KEY);
@@ -515,6 +518,7 @@ describe("generate_video, through the OpenAI-compatible videos endpoint", () => 
     const said = await tools(environment()).video.execute({ prompt: "熊宝" });
     expect(said).toContain("视频没有生成出来");
     expect(said).toContain("prompt was blocked");
+    expect(answerFailed(said)).toBe(true);
   });
 
   test("starts from a picture this deployment generated, sent as the input_reference file", async () => {

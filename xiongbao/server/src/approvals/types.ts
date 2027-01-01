@@ -172,8 +172,8 @@ export type ApprovalPolicyOutcome = {
   /** The kind of action XiongBao recognised this as, where it is one (see `ActionKind`). */
   kind?: ActionKind;
   /**
-   * The admin closed this kind to standing answers: it asks every time, so the card offers Allow
-   * once and Deny only (`offersStandingRule`).
+   * Asks every time, whatever is answered: the admin closed this kind to standing answers, or a floor
+   * asks after every rule. The card offers Allow once and Deny only (`offersStandingRule`).
    */
   closed?: true;
   /**
@@ -313,9 +313,10 @@ export type ApprovalCandidate = {
    * What the card shows besides the action and is not part of it: saved with the request, never in
    * its digest or its equivalence. A local app tool's description lives here, because the device
    * reports it afresh each time (or not at all while it is away), and an approved call must still
-   * be the same action when it runs.
+   * be the same action when it runs. So does what the person calls the computer it is for
+   * (`computerCalled`), when it is one of their own: which computer that is, is part of the action.
    */
-  display?: { description?: string };
+  display?: { description?: string; computer?: string };
   subject?: ApprovalSubject;
   /**
    * 应用把这个工具标为会删除或覆盖内容：MCP 的 `destructiveHint`，或 Composio 的破坏性标签，在列出
@@ -360,6 +361,16 @@ export type ApprovalCandidate = {
    * 对话里都允许」绑定的是它，所以不会漂到另一个账号上。没给时用 `account`（见 {@link accountBindingOf}）。
    */
   accountBinding?: string;
+  /**
+   * The paired computer the call goes to (`registered_devices.device_id`), in device mode, where the
+   * next call of the same coworker can go to another of the person's computers. Part of the action,
+   * so an approval for one computer is not carried out on another; an approval kept before computers
+   * were named has none, and is asked about again rather than guessed at.
+   *
+   * Beside the target, not in it: what a "no" covers (`equivalenceOf`), which rules and floors apply
+   * and which standing answer covers a call are not about the computer.
+   */
+  machine?: string;
 };
 
 /** 一个动作的账号按什么绑定：稳定绑定，没有时是它的名字；不点名账号时为 undefined。 */
@@ -930,6 +941,7 @@ export function approvalAction(candidate: ApprovalCandidate): ApprovalAction {
         target: candidate.target,
         // 只在有账号时才加，所以账号出现之前打开的请求摘要不变。
         ...(candidate.account ? { account: candidate.account } : {}),
+        ...(candidate.machine ? { machine: candidate.machine } : {}),
       }),
     )
     .digest("hex");

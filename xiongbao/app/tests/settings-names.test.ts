@@ -127,6 +127,16 @@ const KEPT: readonly Kept[] = [
     reason: "帮员工登录网站的表单里的密码输入框，说的是那个网站的密码",
   },
   {
+    file: "app/src/components/people/directory-claim-dialog.tsx",
+    text: "邮箱和密码",
+    reason: "核实目录认不出的人时，写这个账号怎么登录，说的是账号密码",
+  },
+  {
+    file: "app/src/components/people/directory-claim-dialog.tsx",
+    text: "这个账号是用密码注册的，邮箱没有验证过，谁都可能填这个邮箱。请问清楚是不是对方本人注册的：确认以后，原来的密码仍然能登录。",
+    reason: "提醒管理员：确认以后，原来的账号密码仍然能登录，同上",
+  },
+  {
     file: "app/src/components/browser/browser-bar.tsx",
     text: "Cookie、保存的密码和浏览记录都会被清除，所有网站都要重新登录。",
     reason: "清空员工浏览器时会清掉浏览器自己记住的密码，不是已保存的登录",

@@ -1,9 +1,9 @@
 import type { Message } from "@ag-ui/client";
 import { RUN_ENDED_EARLY } from "@xiongbao/shared/run-stop";
 import { HeadlessToolSuspension } from "../computer/headless-tools";
-import { NOBODY_CAME, waitsAtComputer } from "../computer/nobody-came";
+import { NOBODY_CAME, stepAtComputer } from "../computer/nobody-came";
 import type { TurnRunner } from "../routines/runner";
-import { GROUP_RUN_PREFIX } from "./initiator";
+import { GROUP_RUN_PREFIX, stepThreadId } from "./initiator";
 import type { PipelineStepRunner } from "./store";
 
 /**
@@ -36,23 +36,7 @@ function approvalIdOf(
 export function createPipelineStepRunner(options: {
   /** The deployment's headless turn channel, already wired with its intelligence, runner and tools. */
   runTurn: TurnRunner;
-  /**
-   * Which conversation one step happens in.
-   *
-   * Defaults to one thread per step, named by the step's own run reference — the id the store keeps when
-   * a step parks, so the resume after an approval lands in the SAME thread and the coworker finishes its
-   * own turn instead of starting a second one.
-   */
-  threadIdFor?: (input: {
-    tenantId: string;
-    runId: string;
-    stepRunRef: string;
-  }) => string;
 }): PipelineStepRunner {
-  const threadIdFor =
-    options.threadIdFor ??
-    ((input: { stepRunRef: string }) => `group-run-${input.stepRunRef}`);
-
   return async (input) => {
     try {
       const { replyText, stopped } = await options.runTurn({
@@ -61,7 +45,9 @@ export function createPipelineStepRunner(options: {
         // crew run it belongs to rather than to a schedule nobody created.
         routineId: `${GROUP_RUN_PREFIX}${input.runId}`,
         agentId: input.agentId,
-        threadId: threadIdFor(input),
+        // One conversation per step, named by the reference the store keeps when a step parks, so the
+        // resume after an approval lands in the SAME one and the coworker finishes its own turn there.
+        threadId: stepThreadId(input.stepRunRef),
         instruction: input.instruction,
         /*
          * A crew's step is not a schedule, and the channel's default message says it is.
@@ -114,16 +100,9 @@ export function createPipelineStepRunner(options: {
       return { status: "done", output: replyText };
     } catch (error) {
       if (error instanceof HeadlessToolSuspension) {
-        /*
-         * Its person did not come to the computer in time. A WakerFlow's step fails, and is retried from
-         * there. A crew's run has no retry: its page has 「我处理完了」, which carries it on from this step,
-         * so it stays parked, unless the turn ran out of its own time, which has always been a failure.
-         */
-        if (
-          waitsAtComputer(error.waiting) &&
-          (input.flowId || error.waiting.outOfTime)
-        )
-          return { status: "failed", error: NOBODY_CAME };
+        // Its person did not come to the computer in time.
+        const waited = stepAtComputer(error.waiting, Boolean(input.flowId));
+        if (waited?.fails) return { status: "failed", error: NOBODY_CAME };
         const approvalId = approvalIdOf(error.waiting);
         // WF8: a turn waiting on a question (and only that kind of wait) says what it asked, so the
         // WakerFlow page can take the answer. A device or sign-in wait is not a question.
@@ -135,6 +114,7 @@ export function createPipelineStepRunner(options: {
           status: "awaiting_action",
           ...(approvalId ? { approvalId } : {}),
           ...(question ? { question } : {}),
+          ...(waited?.note ? { note: waited.note } : {}),
         };
       }
       return {

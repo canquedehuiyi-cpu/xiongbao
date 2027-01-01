@@ -36,6 +36,7 @@ import {
   keepInvitation,
   keptInvitation,
 } from "@/lib/auth/invitation";
+import { forgetPerson } from "@/lib/auth/mutations";
 import { resumeUrlFor, verifierPathFor } from "@/lib/auth/resume";
 import { safeReturnPath } from "@/lib/auth/return-to";
 import { signInRefusal, takeRefusal } from "@/lib/auth/sign-in-refusal";
@@ -45,7 +46,6 @@ import { searchText, searchTextEntry } from "@/lib/search-text";
 import { queryClient } from "@/query-client";
 import {
   type AuthProviderId,
-  authKeys,
   authProvidersQueryOptions,
   currentUserQueryOptions,
 } from "../lib/auth/queries";
@@ -361,7 +361,7 @@ function SignScreen() {
         await signInWithEmail(address.trim(), password);
       }
       keepInvitation(null);
-      queryClient.removeQueries({ queryKey: authKeys.all });
+      forgetPerson(queryClient);
       await (back ? navigate({ href: back }) : navigate({ to: "/" }));
     } catch (caughtError) {
       setError(
