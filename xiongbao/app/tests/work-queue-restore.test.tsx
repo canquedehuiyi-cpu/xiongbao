@@ -61,6 +61,8 @@ const opening = {
   content: "Stored opening",
 } satisfies Message;
 
+/** 服务器上这段对话里的消息。 */
+let history: Message[] = [opening];
 let runs: RunAgentInput[] = [];
 let deletes: string[] = [];
 /** 服务器答「收到没有」。默认：没收到，也没有在跑的。 */
@@ -163,7 +165,7 @@ beforeAll(() => {
       if (url.pathname.endsWith("/connect"))
         return sse([
           { type: "RUN_STARTED", threadId: channel.threadId, runId: "join" },
-          { type: "MESSAGES_SNAPSHOT", messages: [opening] },
+          { type: "MESSAGES_SNAPSHOT", messages: history },
           { type: "RUN_FINISHED", threadId: channel.threadId, runId: "join" },
         ]);
       if (url.pathname.endsWith("/run")) {
@@ -199,7 +201,7 @@ beforeAll(() => {
       if (/\/api\/channels\/[^/]+\/(activity|busy)$/.test(url.pathname))
         return new NativeResponse(null, { status: 204 });
       if (/\/threads\/[^/]+\/messages$/.test(url.pathname))
-        return NativeResponse.json({ messages: [opening] });
+        return NativeResponse.json({ messages: history });
       throw new Error(`Unexpected fixture request: ${url.pathname}`);
     },
     {
@@ -211,6 +213,7 @@ beforeAll(() => {
 });
 
 beforeEach(() => {
+  history = [opening];
   runs = [];
   deletes = [];
   runAnswers = [];
@@ -781,3 +784,41 @@ test.each([
     expect(deletes).toEqual([]);
   },
 );
+
+test("断开时还没交给员工的那句：本人回来按「重新发送」，原话和附件照原样交给员工，只做一遍", async () => {
+  const content = [
+    { type: "text" as const, text: "把三月的账对一遍" },
+    {
+      type: "document" as const,
+      source: { type: "url" as const, value: attachmentUrl("row-1") },
+      metadata: { attachmentId: "row-1", filename: "三月.txt" },
+    },
+  ];
+  history = [
+    opening,
+    { id: "said-1", role: "user", content },
+    {
+      id: "not-started-run-7",
+      role: "assistant",
+      content: NOT_STARTED_CUT_REASON,
+    },
+  ];
+  const view = await mountChannel();
+  const press = await view.findByRole("button", { name: "重新发送" });
+  await settleReactWork();
+  expect(runs).toEqual([]);
+
+  fireEvent.click(press);
+  await waitFor(() => expect(runs).toHaveLength(1));
+  await settleReactWork();
+  expect(runs).toHaveLength(1);
+  expect(runs[0]?.messages.at(-1)).toMatchObject({
+    id: "not-started-run-7-again",
+    role: "user",
+    content,
+  });
+  await waitFor(() =>
+    expect(view.queryByRole("button", { name: "重新发送" })).toBeNull(),
+  );
+  expect(deletes).toEqual([]);
+});

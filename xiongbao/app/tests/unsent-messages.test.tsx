@@ -519,3 +519,123 @@ describe("换账号", () => {
     await waitFor(() => expect(rows(page)).toEqual([]));
   });
 });
+
+describe("对话停在「还没有交给员工」那一句上", () => {
+  const LINE = "not-started-run-7";
+  const AGAIN = `${LINE}-again`;
+  const SAID: Message = {
+    id: "said-1",
+    role: "user",
+    content: [
+      { type: "text", text: "/对账 把三月的账对一遍" },
+      {
+        type: "document",
+        source: { type: "url", value: attachmentUrl("row-1") },
+        metadata: { attachmentId: "row-1", filename: "三月.txt" },
+      },
+    ],
+  };
+  const told = (id = LINE): Message => ({
+    id,
+    role: "assistant",
+    content: "账号停用或注销了，这句话还没有交给员工，什么都没有做。",
+  });
+  const button = (page: RenderResult) =>
+    page.queryByRole("button", { name: "重新发送" });
+
+  test("给一个「重新发送」，不按不发；按了把原话和附件发一次", async () => {
+    const page = render(view({ messages: [SAID, told()] }));
+    await settleReactWork();
+    expect(page.container.textContent).toContain("原文和附件都在 · 重新发送");
+    expect(sent).toEqual([]);
+    expect(rows(page)).toEqual([]);
+
+    const pressed = button(page) as HTMLElement;
+    fireEvent.click(pressed);
+    fireEvent.click(pressed);
+    await waitFor(() => expect(sent).toHaveLength(1));
+    await settleReactWork();
+    expect(sent).toHaveLength(1);
+    expect(sent[0]?.draft.text).toBe("/对账 把三月的账对一遍");
+    expect(sent[0]?.draft.attachments).toMatchObject([
+      {
+        type: "document",
+        filename: "三月.txt",
+        source: { type: "url", value: attachmentUrl("row-1") },
+        metadata: { attachmentId: "row-1", filename: "三月.txt" },
+      },
+    ]);
+    expect(sent[0]?.sending.id).toBe(AGAIN);
+    expect(asked[0]).toMatchObject({ ids: [AGAIN], files: ["row-1"] });
+    expect(unsentAt(place)).toEqual([]);
+    expect(deletes).toEqual([]);
+  });
+
+  test("别的窗口或者别的设备已经重新发过：问出来就不再发", async () => {
+    answer = (ids) => ({ taken: ids });
+    const page = render(view({ messages: [SAID, told()] }));
+    fireEvent.click(button(page) as HTMLElement);
+    await waitFor(() => expect(settled.at(-1)?.taken).toEqual([AGAIN]));
+    await settleReactWork();
+    expect(sent).toEqual([]);
+    expect(unsentAt(place)).toEqual([]);
+  });
+
+  test("重新发送又断在路上：列成一条未发送，只有一个按钮，再发还是同一个编号", async () => {
+    send = async () => {
+      throw CONNECTION_GONE();
+    };
+    const page = render(view({ messages: [SAID, told()] }));
+    fireEvent.click(button(page) as HTMLElement);
+    await waitFor(() => expect(rows(page)).toHaveLength(1));
+    expect(rows(page)[0]).toContain("把三月的账对一遍");
+    expect(rows(page)[0]).toContain("三月.txt");
+    expect(page.container.querySelector("[data-not-started]")).toBeNull();
+
+    send = async () => undefined;
+    fireEvent.click(page.getByRole("button", { name: /^重试发送/ }));
+    await waitFor(() => expect(sent).toHaveLength(2));
+    expect(sent.map(({ sending }) => sending.id)).toEqual([AGAIN, AGAIN]);
+  });
+
+  test("连不上时按：不发，列成一条未发送，写着还没有重新发送", async () => {
+    answer = () => null;
+    const page = render(view({ messages: [SAID, told()] }));
+    fireEvent.click(button(page) as HTMLElement);
+    await waitFor(() =>
+      expect(rows(page)[0]).toContain("现在连不上，还没有重新发送"),
+    );
+    expect(sent).toEqual([]);
+  });
+
+  test("附件已经不在了：说清楚是哪个，这一下不发", async () => {
+    answer = () => ({ gone: ["row-1"] });
+    const page = render(view({ messages: [SAID, told()] }));
+    fireEvent.click(button(page) as HTMLElement);
+    await waitFor(() => expect(rows(page)).toHaveLength(1));
+    await waitFor(() => expect(rows(page)[0]).toContain("三月.txt"));
+    expect(sent).toEqual([]);
+  });
+
+  test.each([
+    ["后面又说过别的", [SAID, told(), { ...SAID, id: "said-2" }], {}],
+    ["员工正在忙", [SAID, told()], { pending: true }],
+    ["这段对话不能再发", [SAID, told()], { disabled: true }],
+    ["做到一半才断开的", [SAID, told("cut-run-7")], {}],
+    [
+      "有一份附件读不出来",
+      [
+        {
+          ...SAID,
+          content: [{ type: "text", text: "看图" }, { type: "document" }],
+        } as unknown as Message,
+        told(),
+      ],
+      {},
+    ],
+  ])("%s：没有这个按钮", async (_why, messages, props) => {
+    const page = render(view({ messages, ...props }));
+    await settleReactWork();
+    expect(button(page)).toBeNull();
+  });
+});

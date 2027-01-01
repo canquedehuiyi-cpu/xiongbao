@@ -43,6 +43,8 @@ export type UnsentMessage = QueuedMessage & {
   sentAs: readonly string[];
   /** 发出去不带编号的（启动群组流程），没听到回音也没法问：要对人说的话。 */
   untraceable?: string;
+  /** 每次重发都用 `sentAs` 里最后那个编号（`not-started.ts`）：别处发过了，一问就知道。 */
+  sameId?: boolean;
   /** 还没有对话的（`unstarted.ts`）：「发给」里选了谁，按顺序；空的是交给系统挑。 */
   to?: readonly string[];
   /** 同上：随它选的文件叫什么。文件本身在 `kept-files.ts`，那时还没有地方可传。 */
@@ -308,6 +310,12 @@ export function keepUnsent(
   else holding.delete(key);
   report();
   changed();
+}
+
+/** 把对话里写着没交给员工的那句拿出来，当作一条没发出去的。已经拿出来过（别的窗口也算）就用那一条。 */
+export function takeUpUnsent(place: UnsentPlace, message: UnsentMessage): void {
+  if (read(keyOf(place, message.id)) === null)
+    keepUnsent(place, message, false);
 }
 
 /** 送到了，或者本人不要了。附件在服务器上的那一行由调用的人管。 */
@@ -645,7 +653,9 @@ export async function sendUnsent(
     for (const part of sending) keepUnsent(place, part);
   };
   const before = parts.flatMap((part) => part.sentAs);
-  const id = (options.sameId && before.at(-1)) || newId();
+  const last = before.at(-1);
+  const same = options.sameId || parts.some((part) => part.sameId);
+  const id = (same && last) || newId();
   mark(id);
   try {
     await send({ id, before, as: mark });

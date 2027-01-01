@@ -32,8 +32,10 @@ import {
   reduceQueue,
 } from "@/components/channels/composer";
 import { isHeldMessage } from "@/components/channels/composer/queue-recovery";
+import { ContinueLine } from "@/components/channels/step-limit-note";
 import { NotifyPrompt } from "@/components/notifications/notify-prompt";
 import { attachmentUrl } from "@/lib/channels/attachments";
+import { notStartedMessage } from "@/lib/channels/not-started";
 import type { RunStage } from "@/lib/channels/run-stage";
 import {
   attachmentRow,
@@ -47,6 +49,7 @@ import {
   type Sending,
   type Settled,
   sendUnsent,
+  takeUpUnsent,
   type UnsentMessage,
   type UnsentPlace,
   unsentAt,
@@ -501,13 +504,53 @@ export function ConversationView({
       !(message as UnsentMessage).sentAs.some((id) => drawn.has(id)),
   );
 
+  /*
+   * The conversation stands at a message the server kept and no coworker was given: 熊宝 was cut before
+   * its turn began. It can be sent from where it stands, words and files as they were. From the press on
+   * it is one that was not sent like any other: asked after first, and drawn with them if it fails.
+   */
+  const notStarted = useMemo(() => notStartedMessage(messages), [messages]);
+  const sendable =
+    notStarted !== null &&
+    !disabled &&
+    !inFlight &&
+    !restoring &&
+    !queued.some((message) => message.id === notStarted.id);
+  const placed = useMemo<readonly TranscriptNote[] | undefined>(() => {
+    if (!sendable) return notes;
+    return [
+      ...(notes ?? []),
+      {
+        key: "not-started",
+        anchor: null,
+        node: (
+          <ContinueLine
+            dataAttribute="data-not-started"
+            onContinue={() => {
+              takeUpUnsent(placeRef.current, {
+                ...notStarted,
+                at: Date.now(),
+              });
+              mirror();
+              retryQueued(notStarted.id);
+            }}
+            press="重新发送"
+            said={
+              notStarted.attachments.length > 0 ? "原文和附件都在" : "原文还在"
+            }
+          />
+        ),
+      },
+    ];
+  }, [mirror, notStarted, notes, retryQueued, sendable]);
+
   return (
     <div className="flex flex-col flex-1 min-h-0">
       <div className="flex flex-1 min-h-0">
         <ChatTranscript
           {...(acpApprovals ? { acpApprovals } : {})}
           compaction={compaction}
-          {...(notes ? { notes } : {})}
+          {...(placed ? { notes: placed } : {})}
           threadId={threadId}
           busy={busy}
           commandLabels={skillLabels(commands ?? [])}
