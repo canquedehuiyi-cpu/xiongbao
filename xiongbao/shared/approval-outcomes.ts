@@ -71,6 +71,41 @@ export const NOT_RUN_WHILE_WAITING = notRun(
 );
 
 /**
+ * What a step still held for the person is answered with when they say something else first: every call
+ * needs an answer before the next message can go out, and this one's is not there yet. It gives way to
+ * the real answer as soon as there is one (`app/src/lib/copilot/repair-history.ts`).
+ */
+export const NO_ANSWER_YET =
+  "Not done: there is no answer to this step yet, because it is still waiting for the person or has not finished. Do not repeat it; its answer comes here once there is one.";
+
+/**
+ * What a call nothing answered is answered with, in the voice of every "not run" result (see
+ * `notRun`). It used to say only "Do not assume it succeeded", and a Bot told that much did nothing
+ * with the gap: it neither fetched the thing again nor said in its answer that it was missing.
+ */
+export const UNANSWERED = notRun(
+  "no result came back for this call before the conversation moved on.",
+);
+
+/**
+ * 一条答复有没有说出这一步的结果。没说的有两种：占着位置的（SDK 记的空答复、等本人决定时的 `{waiting: true}`），
+ * 和发出去以前补上的那两句。真正的答案一到，它们都让位；它们从来不顶掉真正的答案。
+ *
+ * 空答复有时就是答案（只画一张卡片的工具），所以只有一条时，空的照旧算数；要比较两条时才问这里。
+ */
+export function saysNothingOfTheStep(content: unknown): boolean {
+  if (content === "" || content === UNANSWERED || content === NO_ANSWER_YET)
+    return true;
+  if (typeof content !== "string" || !content.startsWith("{")) return false;
+  try {
+    const parsed: unknown = JSON.parse(content);
+    return (parsed as { waiting?: unknown } | null)?.waiting === true;
+  } catch {
+    return false;
+  }
+}
+
+/**
  * An approved step that the check just before it ran turned away. `why` is one sentence, with its
  * full stop, written for whoever reads it ("The rule that allowed this was removed before it ran.").
  */
@@ -116,6 +151,7 @@ const FOR_PERSON = new Map<string, string>([
   [WITHDRAWN_RULE_ALLOWS, "已撤回：你保存的一条规则现在允许这样做。"],
   [HANDLED_BY_PERSON, "你自己完成了这一步。"],
   [NOT_RUN_WHILE_WAITING, "没有执行：员工停下来等你处理另一步了。"],
+  [NO_ANSWER_YET, "还没有结果：这一步在等你决定，或者还没做完。"],
   [OUTCOME_UNKNOWN, "已经开始执行，但熊宝无法确定它是否完成，没有再执行一次。"],
   [NOT_DONE, "没有执行。"],
 ]);

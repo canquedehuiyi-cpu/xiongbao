@@ -1,5 +1,6 @@
 import { type BaseEvent, EventType, type Message } from "@ag-ui/client";
 import { and, eq, inArray, sql } from "drizzle-orm";
+import { isQueued } from "../computer/queued";
 import type { Database } from "../db/client";
 import {
   approvalRequests,
@@ -237,7 +238,11 @@ const FILE_WRITING_TOOLS = new Set([
 /** How many written files a card that ends without a hand-in carries as its evidence. */
 export const AUTO_DELIVERY_FILE_LIMIT = 20;
 
-/** Whether a tool's answer says the call did what it was asked: the computer tools answer `{ok: true, ...}`. */
+/**
+ * Whether a tool's answer says the call did what it was asked: the computer tools answer `{ok: true, ...}`.
+ *
+ * 电脑不在线，只排了队的一步也答 `ok: true`：收下了，还没做，不算（`isQueued`）。
+ */
 function answeredOk(content: string | undefined): boolean {
   if (content === undefined) return false;
   try {
@@ -245,7 +250,8 @@ function answeredOk(content: string | undefined): boolean {
     return (
       typeof answer === "object" &&
       answer !== null &&
-      (answer as { ok?: unknown }).ok === true
+      (answer as { ok?: unknown }).ok === true &&
+      !isQueued(answer)
     );
   } catch {
     // Not JSON: a refusal in words, or nothing a computer tool says when it worked.

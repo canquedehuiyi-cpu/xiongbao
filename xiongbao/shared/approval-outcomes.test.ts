@@ -25,6 +25,7 @@ test.each([
   [ALREADY_WAITING, "这一步已经在等你答复了。"],
   [WITHDRAWN_APPROVALS_OFF, "已撤回：你关掉了「改动前先问我」。"],
   [WITHDRAWN_RULE_ALLOWS, "已撤回：你保存的一条规则现在允许这样做。"],
+  [outcomes.NO_ANSWER_YET, "还没有结果：这一步在等你决定，或者还没做完。"],
 ])("the server's sentence %#: the person reads their own", (sent, read) => {
   expect(outcomeForPerson(sent)).toBe(read);
 });
@@ -95,6 +96,7 @@ test("nothing a person reads tells them what the Bot should do next", () => {
     WITHDRAWN_RULE_ALLOWS,
     HANDLED_BY_PERSON,
     OUTCOME_UNKNOWN,
+    outcomes.NO_ANSWER_YET,
   ]) {
     const read = outcomeForPerson(sent);
     expect(read).not.toMatch(
@@ -124,4 +126,25 @@ test("every step that did not run says what happened, then the same two ways on"
     // A person reads only what happened, never the Bot's next step.
     expect(outcomeForPerson(sentence ?? "")).not.toContain("Run it again");
   }
+});
+
+test("only what stands in for an answer says nothing of the step", () => {
+  for (const nothing of [
+    "",
+    '{"waiting":true}',
+    outcomes.UNANSWERED,
+    outcomes.NO_ANSWER_YET,
+  ])
+    expect(outcomes.saysNothingOfTheStep(nothing)).toBe(true);
+  for (const said of [
+    '{"ok":true}',
+    '{"ok":true,"queued":true,"key":"k"}',
+    "{not json",
+    "null",
+    DECLINED_BY_PERSON,
+    outcomes.NOT_RUN_WHILE_WAITING,
+    undefined,
+    [{ type: "text", text: "" }],
+  ])
+    expect(outcomes.saysNothingOfTheStep(said)).toBe(false);
 });

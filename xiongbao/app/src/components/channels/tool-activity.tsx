@@ -305,6 +305,8 @@ export type StepDetails = {
   failed: boolean;
   /** 动过手，但没人知道做成没有（断线、超时）：既不画勾，也不说「没成功」。 */
   unknown?: boolean;
+  /** 电脑不在线，只排了队，还没做：不画勾，也不算出了问题。 */
+  queued?: boolean;
   refused: boolean;
   reason?: string;
   /** Pages a browser step opened, or a fetch read; zero for anything else. */
@@ -481,6 +483,7 @@ function detailsOf(step: ToolItem, folders: FolderNames): StepDetails {
       pending: browser.pending,
       failed: browser.failed,
       ...(browser.unknown ? { unknown: true } : {}),
+      ...(browser.queued ? { queued: true } : {}),
       refused: false,
       ...(browser.reason ? { reason: browser.reason } : {}),
       pages: browser.visited ? 1 : 0,
@@ -528,9 +531,10 @@ function detailsOf(step: ToolItem, folders: FolderNames): StepDetails {
   const outcome = {
     ...facts,
     id: step.id,
-    pending: step.result === undefined,
+    pending: step.result === undefined || ended === "unanswered",
     failed: !refused && (unoffered || ended === "failed"),
     ...(ended === "unknown" ? { unknown: true } : {}),
+    ...(ended === "queued" ? { queued: true } : {}),
     refused,
     // Neither what it was given nor what it said: both were for the model (a tool search's query
     // and limit), so the line says what it did and does not open.
@@ -560,7 +564,10 @@ function detailsOf(step: ToolItem, folders: FolderNames): StepDetails {
       kind: "tool",
       // Beside "Blocked", what was tried: "Save a file", not "Saved a file", which did not happen.
       label:
-        (refused || (ended !== "done" && isDesktopStep(name))
+        (refused ||
+        ended === "queued" ||
+        ended === "unanswered" ||
+        (ended !== "done" && isDesktopStep(name))
           ? ownToolAttempt(name)
           : null) ?? readToolName(name, outcome.pending).label,
       ...(subject ? { detail: subject } : {}),
@@ -883,6 +890,8 @@ export function StepStatus({
         不确定是否成功
       </span>
     );
+  if (step.queued)
+    return <span className="shrink-0 text-muted-foreground">已排队</span>;
   return null;
 }
 
@@ -1129,6 +1138,13 @@ export function ToolActivity({
   const issues = steps.filter(
     (step) => step.failed || step.unknown || step.refused,
   ).length;
+  const queued = steps.filter((step) => step.queued).length;
+  const noted = [
+    issues ? `${issues} 个问题` : "",
+    queued ? `${queued} 步已排队` : "",
+  ]
+    .filter(Boolean)
+    .join(" · ");
   const kinds = [...new Set(steps.map((step) => step.kind))];
   const stageLine = active && stage === "tool" ? stageWords(stage) : undefined;
   // 工具一跑就是几十秒，等模型那一格这时不画（见 chat-transcript.tsx 的 waitingOnTheModel），
@@ -1155,7 +1171,7 @@ export function ToolActivity({
           bare
           icon={<IconStack kinds={kinds} />}
           label={running && current ? `${current.label}…` : summarise(steps)}
-          detail={issues ? `${issues} 个问题` : undefined}
+          detail={noted || undefined}
           running={running}
         >
           <ol className="space-y-2 py-1">

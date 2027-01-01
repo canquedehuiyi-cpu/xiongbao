@@ -16,6 +16,8 @@ import userEvent from "@testing-library/user-event";
 import {
   DECLINED_BY_PERSON,
   HANDLED_BY_PERSON,
+  NO_ANSWER_YET,
+  UNANSWERED,
 } from "@xiongbao/shared/approval-outcomes";
 import { ChannelChat } from "@/components/channels/channel-chat";
 import { ActivityLog } from "@/components/computer/activity-log";
@@ -31,6 +33,7 @@ import { ActiveBotProvider } from "@/lib/copilot/active-bot";
 import { ComputerTools } from "@/lib/copilot/computer-tools";
 import { GALLERY_COMPONENTS } from "@/lib/copilot/gallery-registry";
 import { GalleryTools } from "@/lib/copilot/gallery-tools";
+import { ServerComputerToolsProvider } from "@/lib/copilot/server-computer-tools";
 import { queryClient } from "@/query-client";
 import { settleReactWork } from "./settle-react-work";
 
@@ -69,7 +72,11 @@ let replay: unknown[][] | null = null;
 let runs: RunAgentInput[] = [];
 /** What the Bot does on each of its runs, in order: call one tool, or answer in words. */
 type Turn =
-  | { call: { id: string; name: string; args: Record<string, unknown> } }
+  | {
+      call: { id: string; name: string; args: Record<string, unknown> };
+      /** The server ran the tool itself and holds the step for the person: the run ends in an interrupt. */
+      held?: true;
+    }
   | { reply: string };
 let turns: Turn[] = [];
 /** How the gate answers a step it is sent. */
@@ -85,6 +92,8 @@ let direct: string[] = [];
 /** The approval inbox, as the server answers it. */
 let inbox: { id: string; status: string; action: Record<string, unknown> }[] =
   [];
+/** 收件箱一直不答。 */
+let inboxStalls = false;
 /** What the server does when the person decides: run the step and continue the conversation. */
 let onDecision: (id: string) => void = () => {};
 let originalFetch: typeof fetch;
@@ -235,7 +244,29 @@ function runEvents(input: RunAgentInput): unknown[] {
       },
       { type: "TOOL_CALL_ARGS", toolCallId: id, delta: JSON.stringify(args) },
       { type: "TOOL_CALL_END", toolCallId: id },
-      finished,
+      turn.held
+        ? {
+            ...finished,
+            outcome: {
+              type: "interrupt",
+              interrupts: [
+                {
+                  id,
+                  reason: "human_input",
+                  message: "This action is waiting for your approval.",
+                  toolCallId: id,
+                  metadata: {
+                    xiongbaoWaiting: {
+                      kind: "approval",
+                      approvalId: `approval-${id}`,
+                      requestId: `approval-${id}`,
+                    },
+                  },
+                },
+              ],
+            },
+          }
+        : finished,
     ];
   }
   const id = `reply-${input.runId}`;
@@ -307,6 +338,8 @@ beforeAll(() => {
         gated.push(step);
         return gate(step);
       }
+      if (url.pathname === "/api/approvals" && inboxStalls)
+        return new Promise<Response>(() => {});
       if (url.pathname === "/api/approvals")
         return NativeResponse.json({
           enabled: true,
@@ -385,6 +418,7 @@ beforeEach(() => {
   gated = [];
   direct = [];
   inbox = [];
+  inboxStalls = false;
   onDecision = () => {};
   gate = () =>
     NativeResponse.json({ error: "Unexpected step" }, { status: 500 });
@@ -1380,4 +1414,268 @@ test("a file save the person declines says what was tried, live and when opened 
       "已拒绝：保存文件notes.txt · 你拒绝了这一步。",
     ),
   );
+});
+
+/*
+ * 电脑不在线时，服务器把一步收下排队，答 `{ ok: true, queued: true, key }`（`devices/channel.ts`）。以前照
+ * `ok: true` 画，一份还没写的文件写着「保存了文件」，命令写着「退出码 0」，带着下载链接。
+ */
+test("a save and a command that only queued for a computer that is away never read as done, live and when opened again", async () => {
+  turns = [
+    {
+      call: {
+        id: "call-save",
+        name: "computer_write_file",
+        args: { path: "notes.txt", contents: "Buy milk" },
+      },
+    },
+    {
+      call: {
+        id: "call-run",
+        name: "computer_run_command",
+        args: { command: "wc -c notes.txt" },
+      },
+    },
+    { reply: "Both wait for your computer." },
+  ];
+  gate = (step) =>
+    NativeResponse.json({
+      result: { ok: true, queued: true, key: `key-${step.toolCallId}` },
+    });
+  const check = async (view: ReturnType<typeof render>) => {
+    expect(
+      await view.findByText(
+        "Both wait for your computer.",
+        {},
+        { timeout: 5000 },
+      ),
+    ).toBeTruthy();
+    await waitFor(() => expect(entries(view)).toHaveLength(2), {
+      timeout: 3000,
+    });
+    const lines = transcriptLines(view);
+    expect(lines.find((text) => text.includes("保存"))).toBe(
+      "已排队：保存文件notes.txt电脑当时不在线，连上以后再做",
+    );
+    const command = lines.find((text) => text.includes("$wc -c notes.txt"));
+    expect(command).toContain("执行命令已排队");
+    expect(command).toContain("电脑当时不在线，连上以后再做。");
+    const [ran, saved] = entries(view);
+    expect(saved).toContain("已排队");
+    expect(saved).toContain("notes.txt");
+    expect(saved).toContain("电脑当时不在线，连上以后再做。");
+    expect(ran).toContain("已排队");
+    for (const text of [...lines, ran, saved])
+      expect(text).not.toMatch(
+        /保存了|执行了|退出码|没有输出|没有任何输出|没有成功|没有运行/,
+      );
+    // 还没写的文件，没有东西可以下载。
+    expect(view.container.querySelector("[data-tool-download]")).toBeNull();
+  };
+  const view = render(app());
+  await ask(view, "Save notes.txt and count it.");
+  await check(view);
+  cleanup();
+
+  await check(render(app()));
+});
+
+/*
+ * 电脑工具由服务器来跑（期九），页面上的那个没有处理函数，SDK 替它记一条空的答复。等本人批准的一步，真正的
+ * 答案由服务器后来写进对话；以前那条空的会跟着本人的下一句话发出去，把它顶掉，这一步从此写成「保存了文件」。本人在决定以前先说了别的话，也一样。
+ */
+const DECIDED = [
+  [
+    "only queued",
+    JSON.stringify({ ok: true, queued: true, key: "k" }),
+    "已排队：保存文件notes.txt电脑当时不在线，连上以后再做",
+  ],
+  [
+    "was declined",
+    DECLINED_BY_PERSON,
+    "已拒绝：保存文件notes.txt · 你拒绝了这一步。",
+  ],
+] as const;
+test.each(
+  DECIDED.flatMap(([name, answer, line]) => [
+    [name, "said nothing meanwhile", answer, line] as const,
+    [name, "said something else first", answer, line] as const,
+  ]),
+)(
+  "the answer of a step the server ran after it was decided, which %s, outlives the next message of a person who %s",
+  async (_name, meanwhile, answer, line) => {
+    const serverRuns = () => (
+      <ServerComputerToolsProvider value={true}>
+        {app()}
+      </ServerComputerToolsProvider>
+    );
+    turns = [
+      {
+        call: {
+          id: "call-save",
+          name: "computer_write_file",
+          args: { path: "notes.txt", contents: "Buy milk" },
+        },
+        held: true,
+      },
+    ];
+    const view = render(serverRuns());
+    await ask(view, "Save notes.txt for me.");
+    await waitFor(() => expect(runs).toHaveLength(1), { timeout: 5000 });
+    const saveLine = (from: ReturnType<typeof render>) =>
+      transcriptLines(from).find((text) => text.includes("notes.txt"));
+    const answersIn = (messages: readonly Message[]) =>
+      messages.flatMap((message) =>
+        message.role === "tool" ? [message.content] : [],
+      );
+    // 还没有答案，就不说做成了：卡片收起以后、答案回来以前，行上也是这一句。
+    await waitFor(() =>
+      expect(saveLine(view)).toBe("保存文件，还没有结果notes.txt"),
+    );
+    if (meanwhile === "said something else first") {
+      turns = [{ reply: "Friday." }];
+      await ask(view, "What day is it?");
+      expect(
+        await view.findByText("Friday.", {}, { timeout: 5000 }),
+      ).toBeTruthy();
+      // 员工读到的是「还没有答案，别再做」，不是「没有执行，还要就再做一遍」。
+      expect(answersIn(runs[1]?.messages ?? [])).toEqual([NO_ANSWER_YET]);
+      expect(saveLine(view)).toBe("保存文件，还没有结果notes.txt");
+    }
+    // 本人在卡片上选过以后，服务器接着跑的那一轮把答案写进对话。
+    const reply = "That is how it went.";
+    stored = [
+      ...stored,
+      {
+        id: "approval:1",
+        role: "tool",
+        toolCallId: "call-save",
+        content: answer,
+      },
+      { id: "reply-after", role: "assistant", content: reply },
+    ];
+    act(() => {
+      queryClient.setQueryData<InfiniteData<ChannelPage>>(
+        channelKeys.list(),
+        (data) => {
+          if (!data) return data;
+          const next = applyChannelEvent(data, {
+            channelId: channel.id,
+            lastMessage: reply,
+            lastMessageAt: "2026-11-03T09:02:03.000Z",
+            lastMessageAgentId: bot,
+          });
+          return next === "unknown" ? data : next;
+        },
+      );
+    });
+    expect(await view.findByText(reply, {}, { timeout: 5000 })).toBeTruthy();
+    await waitFor(() => expect(saveLine(view)).toBe(line));
+
+    turns = [{ reply: "You're welcome." }];
+    await ask(view, "Thanks.");
+    expect(
+      await view.findByText("You're welcome.", {}, { timeout: 5000 }),
+    ).toBeTruthy();
+    expect(saveLine(view)).toBe(line);
+    // 员工下一轮读到的是真正的答案，而且只有它；对话里存着的，最后也还是它。
+    expect(answersIn(runs.at(-1)?.messages ?? [])).toEqual([answer]);
+    expect(answersIn(stored).at(-1)).toBe(answer);
+    cleanup();
+
+    const again = render(serverRuns());
+    expect(
+      await again.findByText("You're welcome.", {}, { timeout: 5000 }),
+    ).toBeTruthy();
+    await waitFor(() => expect(saveLine(again)).toBe(line));
+  },
+);
+
+/*
+ * 别家应用的一步，页面上没有登记那个工具，SDK 连空的答复都不记。卡片还开着时本人说了别的话，以前对员工说的是
+ * 「没有执行，需要就再做一遍」：再做一遍，就是第二封一样的邮件。
+ */
+const MAIL = "call-mail";
+/** 对话里有一封等着确认的邮件，它的卡片在收件箱里是 `status`。 */
+function anEmailAskedAbout(status: string) {
+  stored = [
+    { id: "user-mail", role: "user", content: "Send the email." },
+    calling(MAIL, "mcp__gmail__GMAIL_SEND_EMAIL", { to: "a@example.com" }),
+  ];
+  inbox = [
+    {
+      id: "approval-mail",
+      status,
+      action: {
+        botId: bot,
+        toolRef: "mcp__gmail__GMAIL_SEND_EMAIL",
+        effect: "write",
+        scope: "",
+        threadId: channel.threadId,
+        toolCallId: MAIL,
+        args: {},
+        target: {},
+      },
+    },
+  ];
+}
+/** 员工在最近一轮里读到的那几条答复。 */
+const readLast = () =>
+  (runs.at(-1)?.messages ?? []).flatMap((message) =>
+    message.role === "tool" ? [message.content] : [],
+  );
+const says = async (view: ReturnType<typeof render>, reply: string) =>
+  expect(await view.findByText(reply, {}, { timeout: 5000 })).toBeTruthy();
+
+test("an email still waiting on its card is never called not run, to be run again, when the person says something else", async () => {
+  anEmailAskedAbout("pending");
+  turns = [{ reply: "Friday." }, { reply: "Saturday." }];
+  const view = render(app());
+  await ask(view, "What day is it?");
+  await says(view, "Friday.");
+  expect(readLast()).toEqual([NO_ANSWER_YET]);
+
+  // 决定以后，真正的答案写进了对话：下一句话带的就是它。
+  inbox = inbox.map((request) => ({ ...request, status: "completed" }));
+  stored = [
+    ...stored,
+    {
+      id: "approval:mail",
+      role: "tool",
+      toolCallId: MAIL,
+      content: "Sent.",
+    },
+  ];
+  await ask(view, "And tomorrow?");
+  await says(view, "Saturday.");
+  expect(readLast()).toEqual(["Sent."]);
+});
+
+test("an email whose card was closed with no answer does not leave the Bot waiting for one", async () => {
+  // 决定的时候员工已经用不了了：服务器了结了这张卡片，没有接着跑，对话里不会再有答案。
+  anEmailAskedAbout("pending");
+  turns = [{ reply: "Friday." }, { reply: "I will send it." }];
+  const view = render(app());
+  await ask(view, "What day is it?");
+  await says(view, "Friday.");
+  expect(readLast()).toEqual([NO_ANSWER_YET]);
+
+  inbox = inbox.map((request) => ({ ...request, status: "completed" }));
+  await ask(view, "Send the email now.");
+  await says(view, "I will send it.");
+  expect(readLast()).toEqual([UNANSWERED]);
+});
+
+test("a message does not wait for an approval inbox that never answers", async () => {
+  anEmailAskedAbout("pending");
+  turns = [{ reply: "Friday." }];
+  const view = render(app());
+  await waitFor(() =>
+    expect(queryClient.getQueryData(["approvals"])).toBeDefined(),
+  );
+  inboxStalls = true;
+  await ask(view, "What day is it?");
+  await says(view, "Friday.");
+  // 读不到新的，就按手上的那份。
+  expect(readLast()).toEqual([NO_ANSWER_YET]);
 });

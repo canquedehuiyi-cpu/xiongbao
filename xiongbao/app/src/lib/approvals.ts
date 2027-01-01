@@ -11,6 +11,7 @@ import {
   type ApprovalVia,
   approvalViaName,
 } from "../../../shared/approval-via";
+import { acpCardOf } from "../components/channels/acp-cards";
 export type ApprovalDecision =
   | "allow_once"
   | "allow_conversation"
@@ -217,6 +218,34 @@ export function systemApprovalHolding(
       request.action.toolCallId !== undefined &&
       calls.has(request.action.toolCallId),
   );
+}
+
+/**
+ * 这个对话里问过本人的那几步（工具调用 id）。它们的答案由服务器写进对话：
+ *
+ * - `waiting`：在等本人决定，或者决定了、还没做完。这时说「没有结果，可以再做一遍」是错的。
+ * - `over`：已经了结。对话里还是没有答案的，就不会再有了（账号停用过、员工用不了了）。
+ *
+ * 外部员工的审批决定以后没有「了结」这一步，所以只在还等着时算。
+ */
+export function approvedSteps(
+  inbox: ApprovalInboxData | undefined,
+  threadId: string,
+): { waiting: ReadonlySet<string>; over: ReadonlySet<string> } {
+  const waiting = new Set<string>();
+  const over = new Set<string>();
+  for (const { status, action } of inbox?.requests ?? []) {
+    if (!threadId || action.threadId !== threadId) continue;
+    // 外部员工的一步，对话里用的是它自己的工具调用 id（见 `InlineApproval`）。
+    const acp = acpCardOf(action);
+    const call = acp ? acp.toolCallId : action.toolCallId;
+    if (!call) continue;
+    if (status === "completed") over.add(call);
+    else if (!acp || status === "pending") waiting.add(call);
+  }
+  // 同一步问过两回：只要有一回还开着，就还在等。
+  for (const call of waiting) over.delete(call);
+  return { waiting, over };
 }
 
 /**

@@ -4,6 +4,7 @@ import {
   CUT_OFF_BY_STOP,
   CUT_OFF_BY_TIME,
   doneByPerson,
+  NO_ANSWER_YET,
   NOT_DONE,
   OUTCOME_UNKNOWN,
   outcomeForPerson,
@@ -11,6 +12,7 @@ import {
   saysOutcomeUnknown,
   UNKNOWN_FOR_PERSON,
 } from "@xiongbao/shared/approval-outcomes";
+import { waitsForComputer } from "@/lib/computers/queued";
 
 /**
  * What the server puts in front of a refused call's reason.
@@ -262,8 +264,13 @@ export function toolResultFailed(result: string | undefined): boolean {
   );
 }
 
-/** 一步的结局：做成了、没做成，或者没人知道做成没有。 */
-export type StepOutcome = "done" | "failed" | "unknown";
+/** 一步的结局：做成了、没做成、没人知道做成没有，电脑不在线只排了队，或者还没有结果。 */
+export type StepOutcome =
+  | "done"
+  | "failed"
+  | "unknown"
+  | "queued"
+  | "unanswered";
 
 /** 只看不动的两个桌面工具，画法在 `computer-tools.tsx`；其余的桌面工具都会动那台电脑。 */
 const DESKTOP_READS: ReadonlySet<string> = new Set([
@@ -355,6 +362,7 @@ const ACTS_ELSEWHERE = /^(computer_|host_|git_|mcp__|open_pull_request$)/;
  * - 审批服务说这一步没有执行（`Not done` / `Not run`），或者不知道结果；
  * - 这一步还没等到结果，服务就重启了、主人按了停止、或者时间到了。会改东西的，请求可能已经到了，说
  *   「没有成功」会让人再做一遍，所以算不知道；
+ * - 电脑不在线，这一步只排了队：答的也是 `ok: true`，说的是收下了（`waitsForComputer`）；
  * - 桌面上动手的一步，只有答了 `ok: true`、或者主人自己做了，才算做了。它没做成时的答复有好几种
  *   说法（批准作废、电脑关着、断线、设备拒绝），以后还会多，所以认「做了」，不去数「没做」。
  *
@@ -366,8 +374,10 @@ export function stepOutcome(
 ): StepOutcome {
   if (result === undefined) return "done";
   const answer = asText(result);
+  if (answer === NO_ANSWER_YET) return "unanswered";
   const own = objectIn(answer);
   if (appCallFailed(name, own)) return "failed";
+  if (name.startsWith("computer_") && waitsForComputer(own)) return "queued";
   const { ok, outcomeUnknown } = own ?? {};
   if (ok === true || doneByPerson(answer)) return "done";
   const error = bareError(answer);
@@ -396,13 +406,14 @@ export function stepOutcome(
 /**
  * 没做成的一步，展开后给主人看的话：审批服务那句话的中文版；桌面上的一步、或者整条答复只有 `error`
  * 一句的，再把那一句从 JSON 里取出来；本机应用说的是它自己的话。别的答复原样返回，它可能还带着输出，
- * 不能只剩一句。
+ * 不能只剩一句。排着队的、还没有结果的没有更多话。
  */
 export function outcomeWords(
   name: string,
   outcome: StepOutcome,
   answer: string,
 ): string {
+  if (outcome === "queued" || outcome === "unanswered") return "";
   if (outcome === "unknown")
     return name.startsWith("computer_") || name.startsWith("host_")
       ? UNKNOWN_FOR_PERSON

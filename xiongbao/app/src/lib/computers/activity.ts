@@ -7,7 +7,9 @@ import {
   DECLINED_BY_PERSON,
   declinedByPerson,
   doneByPerson,
+  NO_ANSWER_YET,
   outcomeForPerson,
+  saysNothingOfTheStep,
   saysOutcomeUnknown,
 } from "@xiongbao/shared/approval-outcomes";
 import type { DecisionToolName } from "@xiongbao/shared/decision-tools";
@@ -15,6 +17,7 @@ import { useEffect } from "react";
 import { readCompat, writeCompat } from "@/lib/storage-compat";
 import type { ToolOutcome } from "./call";
 import { followView, latestView } from "./panel-view";
+import { WAITS_FOR_COMPUTER, waitsForComputer } from "./queued";
 
 /**
  * What a Bot has been doing on its computer, other than browsing.
@@ -72,6 +75,8 @@ export type ComputerActivity = {
   failed?: boolean;
   /** It may have run: its answer never came. Drawn as neither done nor failed. */
   unknown?: boolean;
+  /** 电脑不在线，只排了队，还没做。见 `queued.ts`。 */
+  queued?: boolean;
   /** The far side cut the output short, or stopped the command. Said out loud rather than implied. */
   truncated?: boolean;
   timedOut?: boolean;
@@ -156,6 +161,7 @@ function sameDetails(entry: ComputerActivity, details: ActivityDetails) {
     entry.doneByPerson === details.doneByPerson &&
     entry.failed === details.failed &&
     entry.unknown === details.unknown &&
+    entry.queued === details.queued &&
     entry.truncated === details.truncated &&
     entry.timedOut === details.timedOut
   );
@@ -393,7 +399,8 @@ const FORWARDED_TO_CLIENT = "Forwarded to client";
 export function readOutcome(content: unknown): ToolOutcome | null {
   if (typeof content !== "string") return null;
   const text = content.trim();
-  if (!text || text === FORWARDED_TO_CLIENT) return null;
+  if (!text || text === FORWARDED_TO_CLIENT || text === NO_ANSWER_YET)
+    return null;
   let parsed: unknown;
   try {
     parsed = JSON.parse(text);
@@ -403,6 +410,8 @@ export function readOutcome(content: unknown): ToolOutcome | null {
   if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
     const outcome = parsed as Record<string, unknown>;
     if (outcome.waiting === true) return null;
+    // 只排了队：和电脑还在启动的那一步一样，没做，也没失败（`queued.ts`）。
+    if (waitsForComputer(outcome)) return { ok: false, queued: true };
     if (outcome.ok !== false) return { ...outcome, ok: true };
     const said = outcome.reason ?? outcome.error;
     return {
@@ -522,6 +531,7 @@ function argumentsOf(text: string): Record<string, unknown> {
  * call printed nothing rather than inventing a summary.
  */
 export function outputOf(result: ToolOutcome): string {
+  if (result.queued === true) return `${WAITS_FOR_COMPUTER}。`;
   if (
     result.refused === true ||
     result.ok === false ||
@@ -571,11 +581,13 @@ export function detailsOf(
     ...(result.refused === true ? { refused: true } : {}),
     ...(result.declined === true ? { declined: true } : {}),
     ...(result.doneByPerson === true ? { doneByPerson: true } : {}),
-    ...(result.ok === false && result.refused !== true
-      ? changes && result.unknown === true
-        ? { unknown: true }
-        : { failed: true }
-      : {}),
+    ...(result.queued === true
+      ? { queued: true }
+      : result.ok === false && result.refused !== true
+        ? changes && result.unknown === true
+          ? { unknown: true }
+          : { failed: true }
+        : {}),
   };
   const path = typeof args.path === "string" ? args.path : "";
   if (kind === "command")
@@ -701,6 +713,12 @@ export function conversationActivity(
   for (const message of messages) {
     if (message.role !== "tool") continue;
     if (computerCalls.has(message.toolCallId)) {
+      // 对话里存着的「没有结果」那句可能排在真正的答案后面，它什么都没说，不顶掉真的。
+      if (
+        answered.has(message.toolCallId) &&
+        saysNothingOfTheStep(message.content)
+      )
+        continue;
       const answer = answerOf(message);
       if (answer) answered.set(message.toolCallId, answer);
     } else if (askingAbout.has(message.toolCallId)) {
