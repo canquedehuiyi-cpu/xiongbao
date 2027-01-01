@@ -797,12 +797,14 @@ const MODES = [
   [false, "host", "device"],
   [true, "local_app", "workspace"],
 ] as const;
+/** With one computer per person, a folder on their machine: its approval does not say which computer it is for. */
+const FOLDER = [true, "host", "workspace"] as const;
 const notDone = (why: string) =>
   `还没轮到这一步，${why}，所以没有执行，之后也不会自动执行。需要的话请重新发起。`;
 
-for (const [choose, kind, machine] of MODES)
+for (const [choose, kind, machine] of [...MODES, FOLDER])
   test(`${kind || "a command"}, approved, and then they go on with the computer it is for anyway${choose ? ", one computer per person" : ""}: carried out, and the turn goes on`, async () => {
-    const here = await world(`stays-${kind}`);
+    const here = await world(`stays-${kind}-${machine}`);
     here.connectHost();
     here.comesOnline();
     if (choose) await here.back.choose("old");
@@ -814,20 +816,20 @@ for (const [choose, kind, machine] of MODES)
     await here.back.goesOn("old", choose);
     await here.withHostPoller(() => here.turnComes(id, machine));
     expect([...here.ran, ...here.hostRan, ...here.sent]).toEqual([
-      choose ? { command: COMMAND } : COMMAND,
+      kind === "local_app" ? { command: COMMAND } : COMMAND,
     ]);
     expect(here.continued).toHaveLength(1);
     expect(here.said).toEqual([]);
   });
 
-for (const [choose, kind, machine] of MODES)
+for (const [choose, kind, machine] of [...MODES, FOLDER])
   for (const [after, then] of [
     ["new", "new"],
     ["new", "old"],
     ["later", "old"],
   ] as const)
     test(`${kind || "a command"}, approved, and then ${after === "new" ? "they go on with another computer" : "「暂不」"}, and on with ${then === after ? "that one again" : "the first"}${choose ? ", one computer per person" : ""}: not carried out`, async () => {
-      const here = await world(`leaves-${kind}-${after}-${then}`);
+      const here = await world(`leaves-${kind}-${machine}-${after}-${then}`);
       here.connectHost();
       here.comesOnline();
       if (choose) await here.back.choose("old");
