@@ -780,13 +780,15 @@ async function checkCard(
             hours.timeZone,
             claim.schedule.waitingSince,
             { external },
-          ) +
-            askedInFull(
+          ),
+      {
+        now,
+        asked: handover
+          ? ""
+          : askedInFull(
               claim.card.title,
               await askedOn(database, tenantId, taskId),
             ),
-      {
-        now,
         previous: claim.card.lastNudgedAt,
         today,
         handover: handover?.pendingAt ?? null,
@@ -861,13 +863,15 @@ async function nudgeCoworker(
     now: Date;
     previous: Date | null;
     today: string;
+    /** Said after `text`, and not written down with it: the card's history has it once (`track`). */
+    asked: string;
     /** The hand-over this round says, cleared from the card once the round starts. */
     handover?: Date | null;
   },
 ): Promise<void> {
   let outcome: "started" | "skipped_running";
   try {
-    outcome = await deps.nudge(tenantId, taskId, text);
+    outcome = await deps.nudge(tenantId, taskId, text + claim.asked);
   } catch (error) {
     log("delivery-check-nudge-refused", { taskId, reason: reasonOf(error) });
     await appendTaskEvent(deps.database, {
