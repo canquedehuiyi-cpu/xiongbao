@@ -13,10 +13,15 @@ import {
   EventType,
   type RunAgentInput,
 } from "@ag-ui/client";
-import { and, eq, like } from "drizzle-orm";
+import { and, eq, like, sql } from "drizzle-orm";
 import { concat, type Observable, of, throwError } from "rxjs";
 import { checkRunningTurnsForTests } from "../src/agents/lifecycle";
-import { currentApprovalContext } from "../src/approvals/types";
+import { createApprovalService } from "../src/approvals/service";
+import { createApprovalStore } from "../src/approvals/store";
+import {
+  type ApprovalDecision,
+  currentApprovalContext,
+} from "../src/approvals/types";
 import { HeadlessToolSuspension } from "../src/computer/headless-tools";
 import {
   approvalRequests,
@@ -92,6 +97,7 @@ afterAll(async () => {
 });
 
 type Answer = { text: string; isError: boolean; outcomeUnknown?: true };
+type Called = { ref: string; botId: string; actorId: string; args: unknown };
 const mail = (w: World, tool = SEND) => ({
   id: "send",
   kind: "action",
@@ -111,7 +117,10 @@ const noted = (w: World) => ({
 
 async function flowsOf(
   w: World,
-  app: () => Promise<Answer> = async () => ({ text: "好了", isError: false }),
+  app: (input: Called) => Promise<Answer> = async () => ({
+    text: "好了",
+    isError: false,
+  }),
 ) {
   const agent = new SaysHalf({ agentId: w.bot });
   /** 头几轮由谁做；用完以后都是说到一半停住的那位。 */
@@ -127,9 +136,9 @@ async function flowsOf(
       guardTurn: async () => undefined,
       refusal: async () => null,
       granted: async () => true,
-      callTool: async ({ ref }) => {
-        sent.push(ref);
-        return app();
+      callTool: async (input) => {
+        sent.push(input.ref);
+        return app(input as Called);
       },
     }),
     executeStep: createPipelineStepRunner({
@@ -204,7 +213,32 @@ async function flowsOf(
       await Promise.all(drives);
     }
   };
-  return { agent, first, save, start, again, over, sent };
+  return { agent, first, save, start, again, over, sent, pipeline };
+}
+/** 起里面那个流程的一步。 */
+const nest = (
+  inner: { id: string; revision: number },
+  resultKey: "sent" | "logged",
+) => ({
+  id: "nest",
+  kind: "flow",
+  targetFlowId: inner.id,
+  targetRevision: inner.revision,
+  inputMap: { customer: "customer" },
+  outputKey: "quoted",
+  resultKey,
+});
+/** 里面那次运行。 */
+async function insideOf(w: World, runId: string) {
+  const [inside] = await runAsTenant(w.id, () =>
+    database
+      .select({ id: groupTaskRuns.id, why: tasks.lastError })
+      .from(groupTaskRuns)
+      .innerJoin(tasks, sql`${tasks.runRef} = ${groupTaskRuns.id}::text`)
+      .where(eq(groupTaskRuns.parentRunId, runId)),
+  );
+  if (!inside) throw new Error("nothing was started inside");
+  return inside;
 }
 
 const MOMENTS = ["停用又马上恢复", "停下以后才恢复"] as const;
@@ -266,18 +300,7 @@ for (const when of MOMENTS) {
     const w = await world();
     const { agent, save, start, over, sent } = await flowsOf(w);
     const inner = await save("发报价", [mail(w), noted(w)]);
-    const outer = await save("接单", [
-      {
-        id: "nest",
-        kind: "flow",
-        targetFlowId: inner.id,
-        targetRevision: inner.revision,
-        inputMap: { customer: "customer" },
-        outputKey: "quoted",
-        resultKey: "logged",
-      },
-      noted(w),
-    ]);
+    const outer = await save("接单", [nest(inner, "logged"), noted(w)]);
     const run = await start(outer);
     await agent.half;
     await outAndBack(w, when, agent.goOn, over);
@@ -402,16 +425,7 @@ for (const [name, steps, before, times, sent, whole, step] of [
     "里面的流程发了邮件",
     async (w, { save }) => {
       const inner = await save("发报价", [mail(w)]);
-      const nest = {
-        id: "nest",
-        kind: "flow",
-        targetFlowId: inner.id,
-        targetRevision: inner.revision,
-        inputMap: { customer: "customer" },
-        outputKey: "quoted",
-        resultKey: "sent",
-      };
-      return [nest, noted(w)];
+      return [nest(inner, "sent"), noted(w)];
     },
     (w) => [broke(w)],
     1,
@@ -454,17 +468,7 @@ test("从外面起里面那个流程的一步重来，里面又从头做时停�
     mail(w),
     noted(w),
   ]);
-  const outer = await save("接单", [
-    {
-      id: "nest",
-      kind: "flow",
-      targetFlowId: inner.id,
-      targetRevision: inner.revision,
-      inputMap: { customer: "customer" },
-      outputKey: "quoted",
-      resultKey: "logged",
-    },
-  ]);
+  const outer = await save("接单", [nest(inner, "logged")]);
   first.push(new Once(w, false, false), broke(w));
   const one = await start(outer);
   await over();
@@ -473,19 +477,31 @@ test("从外面起里面那个流程的一步重来，里面又从头做时停�
   await outAndBack(w, MOMENTS[0], agent.goOn, over);
   expect(sent).toEqual([SEND]);
   expect(await two.card()).toEqual({ status: "failed", why: maybe });
-  const [inside] = await runAsTenant(w.id, () =>
-    database
-      .select({ id: groupTaskRuns.id })
-      .from(groupTaskRuns)
-      .where(eq(groupTaskRuns.parentRunId, two.runId)),
-  );
-  const [card] = await runAsTenant(w.id, () =>
-    database
-      .select({ why: tasks.lastError })
-      .from(tasks)
-      .where(eq(tasks.runRef, inside?.id as string)),
-  );
-  expect(card?.why).toBe(maybe);
+  expect((await insideOf(w, two.runId)).why).toBe(maybe);
+}, 30_000);
+
+/** 先看一看（员工做），再发邮件。 */
+const looksThenMails = (w: World) => [
+  { ...noted(w), id: "look", outputKey: "looked" },
+  mail(w),
+];
+
+test("里面那次没做成，本人在里面的流程上重来、邮件发了；再从外面重来，停用又恢复：里外都说上一次发过", async () => {
+  const w = await world();
+  const { agent, first, save, start, again, over, sent } = await flowsOf(w);
+  const inner = await save("发报价", looksThenMails(w));
+  const outer = await save("接单", [nest(inner, "sent")]);
+  first.push(broke(w), new Once(w, false, false));
+  const one = await start(outer);
+  await over();
+  await again(inner, (await insideOf(w, one.runId)).id);
+  await over();
+  const two = await again(outer, one.runId);
+  await agent.half;
+  await outAndBack(w, MOMENTS[0], agent.goOn, over);
+  expect(sent).toEqual([SEND]);
+  expect(await two.card()).toEqual({ status: "failed", why: maybe });
+  expect((await insideOf(w, two.runId)).why).toBe(maybe);
 }, 30_000);
 
 /** 发邮件那一步停下来，等本人批准。 */
@@ -545,6 +561,153 @@ for (const [name, before] of [
     await w.back();
     expect(await two.card()).toEqual({ status: "failed", why: notDone });
   }, 30_000);
+
+const approvalStore = createApprovalStore(database);
+const approvals = createApprovalService(approvalStore);
+/** 先过真的审批门，再到应用；`reached`：应用收到了几次。本人要先看，批准时怎么选由每条测试定。 */
+async function approvedFlows(w: World, vendor: () => Promise<Answer>) {
+  await runAsTenant(w.id, () => approvalStore.setEnabled(w.id, true));
+  const reached: string[] = [];
+  const flows = await flowsOf(w, async ({ ref, ...input }) => {
+    const permit = await approvals.gate({
+      ...input,
+      toolRef: ref,
+      effect: "write",
+      scope: SERVER,
+      continuation: currentApprovalContext(),
+    } as never);
+    if (permit && "replay" in permit) return permit.replay as Answer;
+    reached.push(ref);
+    const answer = await vendor();
+    await permit?.complete(answer);
+    return answer;
+  });
+  const decides = async (runId: string, decision: ApprovalDecision) => {
+    const [run] = await runAsTenant(w.id, () =>
+      database.select().from(groupTaskRuns).where(eq(groupTaskRuns.id, runId)),
+    );
+    const steps = (run?.steps ?? []) as { approvalId?: string }[];
+    const approvalId = steps.find((step) => step.approvalId)?.approvalId;
+    if (!approvalId) throw new Error("nothing waits for an approval");
+    await runAsTenant(w.id, () =>
+      approvals.decide(w.id, approvalId, decision, "web"),
+    );
+    await runAsTenant(w.id, () =>
+      flows.pipeline.resumeAction({ tenantId: w.id, runId, approvalId }),
+    );
+  };
+  return { ...flows, reached, decides };
+}
+const unanswered = async (): Promise<Answer> => {
+  throw new Error("The vendor answered 504");
+};
+
+/** 选了「都允许」，那一次批准就不再用掉：它看着像从没用过，做没做过要看那一步自己。 */
+test("批准时选了「这个对话里都允许」，应用收到了没有答复；重来又停在批准上，停用又恢复：请本人先看看", async () => {
+  const w = await world();
+  const { save, start, again, over, reached, decides } = await approvedFlows(
+    w,
+    unanswered,
+  );
+  const flow = await save("报价", [mail(w)]);
+  const one = await start(flow);
+  await over();
+  await decides(one.runId, "allow_conversation");
+  const two = await again(flow, one.runId);
+  await over();
+  expect((await two.steps())[0]?.state).toBe("awaiting_action");
+  await w.ban();
+  await w.back();
+  expect(reached).toEqual([SEND]);
+  expect(await two.card()).toEqual({ status: "failed", why: maybe });
+}, 30_000);
+
+test("里面那一步选了「总是允许」，应用收到了没有答复；从外面重来，里面又从头做时停用又恢复：请本人先看看", async () => {
+  const w = await world();
+  const { agent, first, save, start, again, over, reached, decides } =
+    await approvedFlows(w, unanswered);
+  const inner = await save("发报价", looksThenMails(w));
+  const outer = await save("接单", [nest(inner, "sent")]);
+  first.push(new Once(w, false, false));
+  const one = await start(outer);
+  await over();
+  await decides((await insideOf(w, one.runId)).id, "allow_always");
+  await over();
+  const two = await again(outer, one.runId);
+  await agent.half;
+  await outAndBack(w, MOMENTS[0], agent.goOn, over);
+  expect(reached).toEqual([SEND]);
+  expect(await two.card()).toEqual({ status: "failed", why: maybe });
+}, 30_000);
+
+test("选了「这个对话里都允许」，邮件正在发时停用又恢复；重来又停在批准上，再停用又恢复：还是请本人先看看", async () => {
+  const w = await world();
+  const sending = Promise.withResolvers<void>();
+  const answer = Promise.withResolvers<void>();
+  const { save, start, again, over, reached, decides } = await approvedFlows(
+    w,
+    async () => {
+      sending.resolve();
+      await answer.promise;
+      return { text: "好了", isError: false };
+    },
+  );
+  const flow = await save("报价", [mail(w)]);
+  const one = await start(flow);
+  await over();
+  const carried = decides(one.runId, "allow_conversation").catch(
+    (error: unknown) => error,
+  );
+  await sending.promise;
+  await w.ban();
+  await w.back();
+  answer.resolve();
+  await carried;
+  await over();
+  const two = await again(flow, one.runId);
+  await over();
+  await w.ban();
+  await w.back();
+  expect(reached).toEqual([SEND]);
+  expect(await two.card()).toEqual({ status: "failed", why: maybe });
+}, 30_000);
+
+test("里面那一步没有答复，还没告诉外面进程就没了，停用又恢复：外面也请本人先看看", async () => {
+  const w = await world();
+  const { save, start, over, reached, decides } = await approvedFlows(
+    w,
+    unanswered,
+  );
+  const inner = await save("发报价", [mail(w)]);
+  const one = await start(await save("接单", [nest(inner, "sent")]));
+  await over();
+  const its = eq(groupTaskRuns.id, one.runId);
+  const ofCard = eq(tasks.runRef, one.runId);
+  const [run, card] = await runAsTenant(w.id, async () => [
+    (await database.select().from(groupTaskRuns).where(its))[0],
+    (await database.select().from(tasks).where(ofCard))[0],
+  ]);
+  if (!run || !card) throw new Error("the outer run is not there");
+  expect(run.status).toBe("awaiting_action");
+  await decides((await insideOf(w, one.runId)).id, "allow_always");
+  await over();
+  // 外面那次还是它原来等着的样子。
+  await runAsTenant(w.id, async () => {
+    const { status, steps, cursor } = run;
+    await database
+      .update(groupTaskRuns)
+      .set({ status, steps, cursor, advanceOwner: null })
+      .where(its);
+    await database
+      .update(tasks)
+      .set({ status: card.status, lastError: null })
+      .where(ofCard);
+  });
+  await w.ban();
+  await w.back();
+  expect(reached).toEqual([SEND]);
+  expect(await one.card()).toEqual({ status: "failed", why: maybe });
+}, 30_000);
 
 test("没有停用：应用没有答复，不说没有执行；被我们自己挡下的才这样说", async () => {
   const w = await world();

@@ -15,8 +15,9 @@ import {
 } from "drizzle-orm";
 import type { Database } from "../db/client";
 import { acpTurns, groupBotThreads, tasks } from "../db/schema";
-import { holdCards } from "../tasks/account-cut";
-import { runAsTenant } from "./context";
+import { holdCards, voidedRound } from "../tasks/account-cut";
+import { actedNearCard } from "./acted-nearby";
+import { cardsActedNear } from "./acted-steps";
 import { begunActions, firstOf, reasonsOfWork } from "./void-actions";
 import {
   among,
@@ -25,7 +26,11 @@ import {
   giveBackQuota,
   sayTurnsVoid,
 } from "./void-records";
-import { VOIDED_REASON, withoutWhoseAccount } from "./voided";
+import {
+  VOIDED_ACTION_REASONS,
+  VOIDED_REASON,
+  withoutWhoseAccount,
+} from "./voided";
 
 type Transaction = Parameters<Parameters<Database["transaction"]>[0]>[0];
 
@@ -37,75 +42,132 @@ export type AskedTurn = {
   runRef?: string | null;
 };
 
-/** Who asked for a turn in this conversation, when that is not who hired the employee (`hirer`). */
-export async function askerOf(
-  database: Database,
-  threadId: string,
-  hirer: string,
-): Promise<string | null> {
-  const [thread] = await runAsTenant("platform", () =>
-    database
-      .select({ asker: groupBotThreads.ownerUserId })
-      .from(groupBotThreads)
-      .where(eq(groupBotThreads.threadId, threadId))
-      .limit(1),
+/**
+ * What a turn the computer had says of what was done in it. At the least that there may be something: what a
+ * computer does up to the moment it hears that it is to stop is heard of later, or never.
+ */
+async function reasonOfTurn(
+  tx: Transaction,
+  { tenantId, turnId, runRef }: AskedTurn,
+): Promise<string> {
+  const allowed = await begunActions(
+    tx,
+    tenantId,
+    sql`"approval_requests"."run_id" = ${`acp:${turnId}`}`,
   );
-  return thread && thread.asker !== hirer ? thread.asker : null;
+  const known = await reasonsOfWork(tx, tenantId, [cardOfTurn(turnId, runRef)]);
+  return firstOf([
+    VOIDED_ACTION_REASONS.maybe,
+    ...known.values(),
+    ...allowed.map(({ reason }) => reason),
+  ]);
 }
 
 /**
- * Said of one such turn in the group and on its card, in the platform's frame. `begun`: the computer had it,
- * and something may have been done. A card that is followed is its person's to end: it is held where it is,
- * and nobody is set to work on it again until they say so (`holdCards`).
+ * A round of this card's that a computer had begun and not brought to its end; `unbegun` is known not to be
+ * one. One that it was told to stop too, if anything was heard of it: what it did until then may not be.
  */
-export async function sayAskedTurnVoid(
+const cutShort = (unbegun: string) => sql<boolean>`exists (
+  select 1 from ${acpTurns}
+  where ${acpTurns.tenantId} = "tasks"."tenant_id" and ${acpTurns.threadId} = "tasks"."thread_ref"
+    and (${acpTurns.status} not in ('queued', 'done', 'cancelled')
+      or (${acpTurns.status} = 'cancelled' and ${acpTurns.lastSeq} > 0))
+    and ${acpTurns.turnId} <> ${unbegun}
+    and ${acpTurns.createdAt} > "tasks"."created_at" - interval '1 minute')`;
+
+/**
+ * The followed cards of the one who hired the employee that answer `which`. Theirs to end: each is held where
+ * it is, and nobody is set to work on it again until they say so (`holdCards`). It says `atLeast`, or more
+ * where more is known: what was found before, when its steps were at hand, is not taken back.
+ */
+export async function holdAskedCards(
   tx: Transaction,
-  { tenantId, turnId, threadId, runRef }: AskedTurn,
-  begun: boolean,
+  tenantId: string,
+  which: SQL | undefined,
+  atLeast: string = VOIDED_REASON,
+  unbegun = "",
 ): Promise<void> {
-  const card = cardOfTurn(turnId, runRef);
-  const reason = begun
-    ? firstOf([
-        ...(await reasonsOfWork(tx, tenantId, [card])).values(),
-        ...(
-          await begunActions(
-            tx,
-            tenantId,
-            sql`"approval_requests"."run_id" = ${`acp:${turnId}`}`,
-          )
-        ).map((action) => action.reason),
-      ])
-    : VOIDED_REASON;
-  const said = withoutWhoseAccount(reason);
-  await sayTurnsVoid(
-    tx,
-    tenantId,
-    [{ turnId, threadId }],
-    new Set(reason === VOIDED_REASON ? [] : [turnId]),
-  );
-  await closeCardsVoid(tx, tenantId, [card], said);
-  if (!begun) await giveBackQuota(tx, tenantId, [card]);
   const followed = await tx
-    .select({ id: tasks.id })
+    .select({
+      id: tasks.id,
+      near: sql<boolean>`(${cutShort(unbegun)} or ${actedNearCard})`,
+    })
     .from(tasks)
     .where(
       and(
         eq(tasks.tenantId, tenantId),
         eq(tasks.tracked, true),
         inArray(tasks.status, ["running", "needs_action"]),
-        or(eq(tasks.runRef, card), eq(tasks.threadRef, threadId)),
+        which,
       ),
-    );
-  for (const { id } of followed)
-    await holdCards(tx, tenantId, { onlyTask: id, reason: said });
+    )
+    .orderBy(tasks.id);
+  for (const { id, near } of followed) {
+    const before = await voidedRound(tx, tenantId, id);
+    const acted =
+      near || (await cardsActedNear(tx, tenantId, eq(tasks.id, id))).length > 0;
+    const reason = firstOf([
+      atLeast,
+      ...(acted ? [VOIDED_ACTION_REASONS.maybe] : []),
+      ...Object.values(VOIDED_ACTION_REASONS).filter(
+        (said) => before === said || before === withoutWhoseAccount(said),
+      ),
+    ]);
+    const said = withoutWhoseAccount(reason);
+    if (said !== before)
+      await holdCards(tx, tenantId, { onlyTask: id, reason: said });
+  }
 }
 
-/** Every turn of these that is not over, as their asker comes back. Their own computers' are `voidTurns`'. */
+/**
+ * Said of one such turn in the group and on its card, in the platform's frame. `begun`: the computer had it,
+ * and nobody is asked to say it again as if nothing had been done.
+ */
+export async function sayAskedTurnVoid(
+  tx: Transaction,
+  turn: AskedTurn,
+  begun: boolean,
+): Promise<void> {
+  const { tenantId, turnId, threadId, runRef } = turn;
+  const card = cardOfTurn(turnId, runRef);
+  const reason = begun ? await reasonOfTurn(tx, turn) : VOIDED_REASON;
+  await sayTurnsVoid(
+    tx,
+    tenantId,
+    [{ turnId, threadId }],
+    new Set(begun ? [turnId] : []),
+  );
+  await closeCardsVoid(
+    tx,
+    tenantId,
+    [card],
+    withoutWhoseAccount(reason),
+    reason === VOIDED_REASON ? { saidLess: [VOIDED_REASON] } : {},
+  );
+  if (!begun) await giveBackQuota(tx, tenantId, [card]);
+  await holdAskedCards(
+    tx,
+    tenantId,
+    or(eq(tasks.runRef, card), eq(tasks.threadRef, threadId)),
+    reason,
+    begun ? "" : turnId,
+  );
+}
+
+/**
+ * Every turn of these that is not over, as their asker comes back. Their own computers' are `voidTurns`'. And
+ * the cards followed in their conversations whether or not a turn is under way: the next round would be
+ * started by nobody's wish but the old one's.
+ */
 export async function voidAskedTurns(
   tx: Transaction,
   userId: string,
   runRef: SQL<string | null>,
 ): Promise<void> {
+  const theirs = tx
+    .select({ threadId: groupBotThreads.threadId })
+    .from(groupBotThreads)
+    .where(eq(groupBotThreads.ownerUserId, userId));
   const open = await tx
     .select({
       tenantId: acpTurns.tenantId,
@@ -119,18 +181,11 @@ export async function voidAskedTurns(
       and(
         ne(acpTurns.tenantId, userId),
         notInArray(acpTurns.status, ["done", "interrupted", "cancelled"]),
-        inArray(
-          acpTurns.threadId,
-          tx
-            .select({ threadId: groupBotThreads.threadId })
-            .from(groupBotThreads)
-            .where(eq(groupBotThreads.ownerUserId, userId)),
-        ),
+        inArray(acpTurns.threadId, theirs),
       ),
     )
     .orderBy(acpTurns.turnId)
     .for("update");
-  if (open.length === 0) return;
   for (const begun of [false, true]) {
     const these = open.filter(({ status }) => (status !== "queued") === begun);
     if (these.length === 0) continue;
@@ -148,4 +203,18 @@ export async function voidAskedTurns(
       );
     for (const turn of these) await sayAskedTurnVoid(tx, turn, begun);
   }
+  const hirers = await tx
+    .selectDistinct({ tenantId: tasks.tenantId })
+    .from(tasks)
+    .where(
+      and(
+        ne(tasks.tenantId, userId),
+        eq(tasks.tracked, true),
+        inArray(tasks.status, ["running", "needs_action"]),
+        inArray(tasks.threadRef, theirs),
+      ),
+    )
+    .orderBy(tasks.tenantId);
+  for (const { tenantId } of hirers)
+    await holdAskedCards(tx, tenantId, inArray(tasks.threadRef, theirs));
 }

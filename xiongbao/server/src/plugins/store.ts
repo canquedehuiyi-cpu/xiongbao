@@ -11771,12 +11771,14 @@ export function createPluginStore(options: PluginStoreOptions) {
         const result =
           effect === "read"
             ? await withReadRetries(callVendor)
-            : await withTurnedAwayRetries(
-                callVendor,
-                async () =>
-                  input.actorId === "" ||
-                  !(await accessLost(database, input.actorId, sentAt)),
-              );
+            : await withTurnedAwayRetries(callVendor, async () => {
+                // Whose work it is, and whose account it goes out on.
+                for (const who of new Set([input.actorId, opensAsPerson]))
+                  if (who !== "" && (await accessLost(database, who, sentAt)))
+                    return false;
+                return (await this.decide("mcp", input.ref, input.botId))
+                  .allowed;
+              });
         await recordAuditEvent(auditStore, {
           eventType: result.isError ? "mcp.call_failed" : "mcp.call_succeeded",
           targetType: "mcp_tool",

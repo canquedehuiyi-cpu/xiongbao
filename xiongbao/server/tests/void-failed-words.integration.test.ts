@@ -158,6 +158,17 @@ const MAYBE: [string, string, string | (() => Promise<string>)][] = [
   ],
   ["图片生成了没存下", "generate_image", "图片生成失败：disk full"],
   ["外部员工的命令没成", "acp/execute", "失败。"],
+  // 命令打印什么都有可能，和我们自己的说法一样也不算数。
+  [
+    "外部员工的命令自己打印了 Refused.",
+    "acp/execute",
+    "Refused. 1 of 3 recipients bounced; 2 sent",
+  ],
+  [
+    "外部员工的命令自己打印了「没有做」",
+    "acp/execute",
+    failed("Not done: 2 of 3 mails were sent"),
+  ],
   ["库里直接冒出来的错", "message_bot", failed("Failed query: insert into …")],
   ["从来没见过的说法", "calendar_create", failed("E_WHO_KNOWS")],
   // 几种说法只有说它的那个工具说了才算：别处的同一句话是别的意思。

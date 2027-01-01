@@ -94,7 +94,8 @@ const NOT_AS_ASKED = /^没有(?:生成|提交)：/;
  * some tools say counts from those alone: of a mail, "bounced" is said after it was sent.
  */
 function neverBegan(tool: string, answer: string): boolean {
-  if (saysOutcomeUnknown(answer)) return false;
+  // What an external employee's own commands print comes as it is: none of it is in words of our own.
+  if (tool.startsWith("acp/") || saysOutcomeUnknown(answer)) return false;
   if (answer.startsWith(REFUSAL_MARKER)) return !AFTER_IT_BEGAN.test(answer);
   if (NOT_AS_ASKED.test(answer)) return LOOKS_FIRST.test(tool);
   const atAComputer = AT_A_COMPUTER.test(tool);

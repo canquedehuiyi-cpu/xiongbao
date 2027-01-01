@@ -27,8 +27,13 @@ import { and, eq, inArray, isNotNull, sql } from "drizzle-orm";
 import type { Database } from "../db/client";
 import { botLifecycle, updateRoutingPreferences } from "../db/schema/lifecycle";
 import { CONSENT_DUE_MESSAGE, consentDue } from "../legal/gate";
+import { askerOf } from "../tenant/asker";
 import { currentTenant, runAsTenant } from "../tenant/context";
-import { VOIDED_GOING_ON, VOIDED_REASON } from "../tenant/voided";
+import {
+  VOIDED_GOING_ON,
+  VOIDED_REASON,
+  withoutWhoseAccount,
+} from "../tenant/voided";
 import { workingSince } from "../tenant/working-since";
 import { neverBegan } from "../threads/one-at-a-time";
 
@@ -98,6 +103,8 @@ type RunningTurn = {
   startedAt: number;
   since: number;
   tenant: string;
+  /** The colleague whose conversation it is in, when that is not the person it runs for (`whyNotForAsker`). */
+  asker?: string;
   over?: () => boolean;
 };
 
@@ -198,6 +205,30 @@ async function readPause(
 }
 
 /**
+ * Why nothing runs in the conversation of this colleague, who asked this person's external employee for it in
+ * a group: their account is disabled, or was since. Their work is void wherever it is done, and nobody is told
+ * whose account it was. `undefined` when the read failed.
+ */
+async function whyNotForAsker(
+  asker: string,
+  since?: number,
+): Promise<string | null | undefined> {
+  try {
+    return (await state.accessRevokedOf?.(asker, since))
+      ? withoutWhoseAccount(VOIDED_REASON)
+      : null;
+  } catch (error) {
+    console.error(
+      JSON.stringify({
+        type: "asker-check-failed",
+        error: error instanceof Error ? error.message : String(error),
+      }),
+    );
+    return undefined;
+  }
+}
+
+/**
  * Why this Bot does not run for this person now, as whatever it leaves undone says it, or null when it
  * may run.
  *
@@ -274,6 +305,8 @@ export async function voidedWhy(
 export async function guardBotTurn(input: {
   ownerUserId: string;
   agentId: string;
+  /** The conversation it runs in: it may be a colleague's. */
+  threadId?: string;
   signal?: AbortSignal;
   over?: () => boolean;
 }): Promise<AbortSignal> {
@@ -281,6 +314,12 @@ export async function guardBotTurn(input: {
   const now = Date.now();
   const refused = await whyNotRun(input.ownerUserId, input.agentId);
   if (refused) throw new BotPausedError(refused);
+  const asker =
+    state.database && input.threadId
+      ? await askerOf(state.database, input.threadId, input.ownerUserId)
+      : null;
+  const refusedToo = asker === null ? null : await whyNotForAsker(asker);
+  if (refusedToo !== null) throw new BotPausedError(refusedToo);
   const controller = new AbortController();
   // Read from the frame the guard itself just read the pause in, never from the input.
   const tenant = currentTenant();
@@ -293,6 +332,7 @@ export async function guardBotTurn(input: {
     startedAt: now,
     since: workingSince(input.ownerUserId) ?? now,
     tenant,
+    ...(asker === null ? {} : { asker }),
     ...(input.over ? { over: input.over } : {}),
   });
   state.running.set(key, turns);
@@ -370,9 +410,17 @@ async function checkRunningTurns() {
     // One turn at a time: access that was gone and is back stops those from before it, not newer ones.
     let unread = false;
     for (const turn of [...turns]) {
-      const why = await runAsTenant(turn.tenant, () =>
-        readPause(database, ownerUserId, agentId, turn.since),
-      );
+      const why = await runAsTenant(turn.tenant, async () => {
+        const theirs = await readPause(
+          database,
+          ownerUserId,
+          agentId,
+          turn.since,
+        );
+        return theirs === null && turn.asker
+          ? whyNotForAsker(turn.asker, turn.startedAt)
+          : theirs;
+      });
       if (why === undefined) unread = true;
       else if (why) {
         stopTurn(turn, why);

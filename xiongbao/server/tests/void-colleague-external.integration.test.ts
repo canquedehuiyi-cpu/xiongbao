@@ -14,7 +14,10 @@ import {
   type DeviceAcpEmployee,
   routeExternalTurns,
 } from "../src/agents/acp/agent";
-import { createAcpDelivery } from "../src/agents/acp/delivery";
+import {
+  createAcpDelivery,
+  externalTurnWaiting,
+} from "../src/agents/acp/delivery";
 import { externalEmployeesAmong } from "../src/agents/acp/external";
 import { createAcpRelay } from "../src/agents/acp/relay";
 import {
@@ -22,6 +25,10 @@ import {
   acpPromptOf,
   createAcpTurnStore,
 } from "../src/agents/acp/turns";
+import {
+  checkRunningTurnsForTests,
+  configureBotLifecycle,
+} from "../src/agents/lifecycle";
 import { createAgentProfileStore } from "../src/agents/profile-store";
 import type { AgentActor } from "../src/agents/profile-types";
 import {
@@ -48,9 +55,12 @@ import {
 } from "../src/db/schema";
 import { restoreTenant, suspendTenant } from "../src/platform/store";
 import { createQuotaService } from "../src/quota/limits";
+import { createTurnRunner } from "../src/routines/run-turn";
 import { heldSinceCut } from "../src/tasks/account-cut";
 import { createDelivery } from "../src/tasks/delivery";
+import { runDeliveryCheck, threadRunning } from "../src/tasks/delivery-checker";
 import { createEvidenceGate } from "../src/tasks/evidence-gate";
+import { createNudgeRuns } from "../src/tasks/nudge-run";
 import { createTaskProjector } from "../src/tasks/projector";
 import { accessLost } from "../src/tenant/access";
 import { asPlatform, runAsTenant } from "../src/tenant/context";
@@ -141,7 +151,15 @@ const disable = (who: AgentActor) =>
 const letIn = (who: AgentActor) => restoreTenant(database, who.id);
 
 /** 一个群：招了外部员工的人，和一位同事。同事派了一件活，电脑没开。`followed`：在跟，正式环境里群里派的都是。 */
-async function room({ followed = true }: { followed?: boolean } = {}) {
+async function room({
+  followed = true,
+  askerCheckMs = 50,
+  lost = (userId, since) => accessLost(database, userId, since),
+}: {
+  followed?: boolean;
+  askerCheckMs?: number;
+  lost?: (userId: string, since: number) => Promise<boolean>;
+} = {}) {
   const hirer = await person("hirer");
   const asker = await person("asker");
   const other = await person("other");
@@ -233,8 +251,8 @@ async function room({ followed = true }: { followed?: boolean } = {}) {
     turns,
     runner,
     employeeFor: async () => employee,
-    accessLost: (userId, since) => accessLost(database, userId, since),
-    askerCheckMs: 50,
+    accessLost: lost,
+    askerCheckMs,
     abandoned: async (row, runRef, why) => {
       if (runRef || why === "void")
         await projector.finished({
@@ -245,7 +263,7 @@ async function room({ followed = true }: { followed?: boolean } = {}) {
           ...(why === "void" ? { voided: "not begun" as const } : {}),
         });
     },
-    agentFor: (_employee, row) =>
+    agentFor: (_employee, row, adopted) =>
       new DeviceAcpAgent({
         agentId: external,
         ownerUserId: hirer.id,
@@ -259,6 +277,7 @@ async function room({ followed = true }: { followed?: boolean } = {}) {
         reachable: () => online,
         context: async () => [],
         claimed: row,
+        adopted,
         ...delivery,
         every: () => () => undefined,
         onPermission: () => undefined,
@@ -278,6 +297,105 @@ async function room({ followed = true }: { followed?: boolean } = {}) {
     await runAsTenant(hirer.id, () =>
       conversations.addMember(hirer.id, channel.id, { email }),
     );
+
+  const runTurn = createTurnRunner({
+    intelligence: {
+      getOrCreateThread: async (params: { threadId: string }) => ({
+        thread: { id: params.threadId },
+        created: false,
+      }),
+      getThreadMessages: async () => ({ messages: [] }),
+      ɵacquireThreadLock: async (params: {
+        threadId: string;
+        runId: string;
+      }) => ({
+        threadId: params.threadId,
+        runId: params.runId,
+        joinToken: "test",
+      }),
+      ɵrenewThreadLock: async () => ({ ttlSeconds: 20 }),
+      ɵcleanupThreadLock: async () => undefined,
+    } as never,
+    runner: runner as never,
+    buildAgentFor: async () =>
+      new DeviceAcpAgent({
+        agentId: external,
+        ownerUserId: hirer.id,
+        tenantId: hirer.id,
+        deviceId: "laptop",
+        harness: "codex",
+        workdirRef: "fld_work",
+        name: "小码",
+        relay,
+        turns,
+        reachable: () => online,
+        context: async () => [],
+        ...delivery,
+        every: () => () => undefined,
+        onPermission: () => undefined,
+        log: () => undefined,
+      }),
+  });
+  const nudgeRuns = createNudgeRuns({
+    database,
+    runTurn,
+    runner,
+    isExternal: async () => true,
+  });
+  const promptsSent = () =>
+    sent.filter(({ type }) => type === "acp.prompt").length;
+  /** 电脑跟着开好会话，答这期间有没有又叫员工做一轮。 */
+  const anotherRound = async (starts: () => Promise<unknown>) => {
+    const before = promptsSent();
+    const from = sent.length;
+    const starting = starts();
+    if (
+      await until(
+        () => sent.slice(from).some(({ type }) => type === "acp.open"),
+        1_500,
+      )
+    )
+      device("acp.session", {
+        threadId: turn.threadId,
+        sessionId: `s-${randomUUID()}`,
+        loaded: false,
+      });
+    await starting;
+    return until(() => promptsSent() > before, 500);
+  };
+  /** 过了 6 个小时，检查交付的那一趟来了。 */
+  const checked = () =>
+    runDeliveryCheck(
+      {
+        database,
+        workHours: async () => ({
+          start: "00:00",
+          end: "24:00",
+          weekends: true,
+          timeZone: "Asia/Shanghai",
+        }),
+        notify: async () => "sent",
+        nudge: nudgeRuns.startNudgeRun,
+        turnRunning: threadRunning(runner),
+        turnQueued: externalTurnWaiting({
+          turns,
+          reachable: async () => online,
+        }),
+        isExternal: async () => true,
+        agentName: async () => "小码",
+        onlyTenants: [hirer.id],
+      },
+      new Date(Date.now() + 6 * 60 * 60_000),
+    );
+  let seq = 0;
+  const device = (type: string, more: Record<string, unknown> = {}) =>
+    relay.fromRunner({ ...target, connectionId: "conn-1" }, {
+      type,
+      agentId: external,
+      ...more,
+    } as never);
+  const update = (threadId: string, turnId: string, value: unknown) =>
+    device("acp.update", { threadId, turnId, seq: ++seq, update: value });
 
   const rowsOf = () =>
     asPlatform(() =>
@@ -315,6 +433,21 @@ async function room({ followed = true }: { followed?: boolean } = {}) {
       ms,
     );
   };
+  const theCard = async (row: AcpTurnRow = turn) => {
+    const [card] = await asPlatform(() =>
+      database
+        .select()
+        .from(tasks)
+        .where(
+          and(
+            eq(tasks.tenantId, hirer.id),
+            eq(tasks.runRef, cardOfTurn(row.turnId, acpPromptOf(row).runRef)),
+          ),
+        ),
+    );
+    if (!card) throw new Error("no card");
+    return card;
+  };
   return {
     hirer,
     asker,
@@ -329,6 +462,65 @@ async function room({ followed = true }: { followed?: boolean } = {}) {
         runner.isRunning({ threadId: turn.threadId }),
       ),
     cancelled: () => sent.some(({ type }) => type === "acp.cancel"),
+    rowsOf,
+    checked,
+    anotherRound,
+    /** 招聘人自己在卡上点「再催」。 */
+    pressed: async () =>
+      nudgeRuns.nudgeNow(hirer.id, (await theCard()).id, {
+        actor: `user:${hirer.id}`,
+        now: new Date(),
+        timeZone: "Asia/Shanghai",
+      }),
+    /** 员工在电脑上跑了部署命令，没有问过谁。 */
+    deploys(turnId = turn.turnId) {
+      const { threadId } = turn;
+      const call = { toolCallId: "c-1", kind: "execute" };
+      update(threadId, turnId, {
+        ...call,
+        sessionUpdate: "tool_call",
+        title: "./deploy.sh production",
+        status: "in_progress",
+        rawInput: { command: "./deploy.sh production" },
+      });
+      update(threadId, turnId, {
+        ...call,
+        sessionUpdate: "tool_call_update",
+        status: "completed",
+      });
+    },
+    /** 最近交给电脑的那一轮：电脑听到要停以前又动了手，然后停下了。 */
+    stopsLate() {
+      const turnId = String(
+        sent.findLast(({ type }) => type === "acp.prompt")?.turnId,
+      );
+      this.deploys(turnId);
+      device("acp.turn.end", {
+        threadId: turn.threadId,
+        turnId,
+        stopReason: "cancelled",
+        interrupted: false,
+      });
+      return until(async () =>
+        (await rowsOf()).some(
+          (row) => row.turnId === turnId && row.status === "cancelled",
+        ),
+      );
+    },
+    /** 这一轮说完这句就做完了。 */
+    async finishes(text: string) {
+      const { threadId, turnId } = turn;
+      update(threadId, turnId, {
+        sessionUpdate: "agent_message_chunk",
+        content: { type: "text", text },
+      });
+      device("acp.turn.end", {
+        threadId,
+        turnId,
+        stopReason: "end_turn",
+        interrupted: false,
+      });
+    },
     /** 设备开好了会话，交出去的话也到了它手上。 */
     async begins(row: AcpTurnRow = turn) {
       expect(await comesBack(row, 5_000)).toBe(true);
@@ -348,23 +540,13 @@ async function room({ followed = true }: { followed?: boolean } = {}) {
           ),
         ),
       ).toBe(true);
+      frame("acp.turn.ack", { turnId: row.turnId });
+      expect(await until(async () => (await statusOf(row)) === "running")).toBe(
+        true,
+      );
     },
     /** 招聘人看板上的这张卡。 */
-    async card(row: AcpTurnRow = turn) {
-      const [card] = await asPlatform(() =>
-        database
-          .select()
-          .from(tasks)
-          .where(
-            and(
-              eq(tasks.tenantId, hirer.id),
-              eq(tasks.runRef, cardOfTurn(row.turnId, acpPromptOf(row).runRef)),
-            ),
-          ),
-      );
-      if (!card) throw new Error("no card");
-      return card;
-    },
+    card: theCard,
     /** 这一轮以后群里说的。 */
     async saidInGroup(row: AcpTurnRow = turn) {
       const lines = await asPlatform(() =>
@@ -383,7 +565,28 @@ async function room({ followed = true }: { followed?: boolean } = {}) {
   };
 }
 
+// 正在做的一轮，同一个生命周期检查也看着。
+configureBotLifecycle({
+  database,
+  accessRevokedOf: (userId, since) => accessLost(database, userId, since),
+});
+
 const NEUTRAL = withoutWhoseAccount(VOIDED_REASON);
+const LOOK_FIRST = withoutWhoseAccount(VOIDED_ACTION_REASONS.maybe);
+type Room = Awaited<ReturnType<typeof room>>;
+/** 头一轮说了几句就完了，没交东西：卡还在跟，没有哪一轮在做。 */
+async function firstRoundOver({
+  begins,
+  finishes,
+  turn,
+  statusOf,
+  runningHere,
+}: Room) {
+  await begins();
+  await finishes("我看了一下，还在查。");
+  expect(await until(async () => (await statusOf(turn)) === "done")).toBe(true);
+  expect(await until(async () => !(await runningHere()))).toBe(true);
+}
 
 for (const [when, back] of [
   ["停用着", false],
@@ -502,3 +705,121 @@ test("别的同事和招聘人自己派的不受影响", async () => {
   expect(await comesBack(theirs, 5_000)).toBe(true);
   expect(await comesBack(own, 5_000)).toBe(true);
 }, 30_000);
+
+for (const back of [false, true])
+  test(`在跟的活两轮之间，派活的同事停用${back ? "又恢复" : "着"}：不再自动催出新的一轮，卡上写着原因`, async () => {
+    const r = await room();
+    await firstRoundOver(r);
+    await disable(r.asker);
+    if (back) await letIn(r.asker);
+    expect(await r.anotherRound(r.checked)).toBe(false);
+    const { status, lastError } = await r.card();
+    expect([status, lastError]).toEqual(["running", NEUTRAL]);
+    // 招聘人自己点「再催」：人还停用着，说清楚为什么不做；恢复了，就是招聘人自己要接着做。
+    let pressed: unknown;
+    const began = await r.anotherRound(async () => {
+      pressed = await r.pressed();
+    });
+    expect([began, pressed]).toEqual(
+      back
+        ? [true, { ok: true, nudges: 1 }]
+        : [false, { ok: false, why: "refused", message: NEUTRAL }],
+    );
+  }, 40_000);
+
+test("在跟的活两轮之间，别的同事停用：照样催", async () => {
+  const r = await room();
+  await firstRoundOver(r);
+  await disable(r.other);
+  expect(await r.anotherRound(r.checked)).toBe(true);
+}, 40_000);
+
+for (const back of [false, true])
+  test(`催出来的那一轮正在电脑上做，派活的同事停用${back ? "又马上恢复" : ""}：停下它，不再接着催，卡上请人先看看`, async () => {
+    const r = await room();
+    await firstRoundOver(r);
+    expect(await r.anotherRound(r.checked)).toBe(true);
+    await disable(r.asker);
+    if (back) await letIn(r.asker);
+    await checkRunningTurnsForTests();
+    expect(await until(r.cancelled)).toBe(true);
+    expect(await until(async () => !(await r.runningHere()))).toBe(true);
+    if (!back) expect(await r.stopsLate()).toBe(true);
+    expect(await r.anotherRound(r.checked)).toBe(false);
+    expect((await r.card()).lastError).toBe(LOOK_FIRST);
+    if (!back) await letIn(r.asker);
+    expect((await r.card()).lastError).toBe(LOOK_FIRST);
+  }, 40_000);
+
+for (const followed of [true, false])
+  for (const how of ["恢复", "重启以后接上"])
+    test(`员工在电脑上动过手，派活的同事停用，停下了；${how}，卡上还是请人先看看（${followed ? "在跟的卡" : "没人跟的卡"}）`, async () => {
+      const r = await room({ followed });
+      await r.begins();
+      r.deploys();
+      await disable(r.asker);
+      expect(await until(r.cancelled)).toBe(true);
+      expect(await until(async () => !(await r.runningHere()))).toBe(true);
+      expect(
+        await until(async () => (await r.card()).lastError === LOOK_FIRST),
+      ).toBe(true);
+      if (how === "恢复") await letIn(r.asker);
+      else {
+        const [row] = (await r.rowsOf()).filter(
+          ({ turnId }) => turnId === r.turn.turnId,
+        );
+        expect(await r.start.adopt(row as AcpTurnRow)).toBe(false);
+      }
+      expect((await r.card()).lastError).toBe(LOOK_FIRST);
+      expect(await r.saidInGroup()).toEqual([GROUP_WAITING_ENDED]);
+    }, 30_000);
+
+test("停用又马上恢复，下一次检查以前员工才动的手：群里不请人重新说一遍，卡上请人先看看", async () => {
+  const r = await room({ askerCheckMs: 1_000 });
+  await r.begins();
+  await disable(r.asker);
+  await letIn(r.asker);
+  r.deploys();
+  expect(await until(r.cancelled)).toBe(true);
+  expect(
+    await until(async () => (await r.card()).lastError === LOOK_FIRST),
+  ).toBe(true);
+  expect(await r.saidInGroup()).toEqual([GROUP_WAITING_ENDED]);
+}, 30_000);
+
+for (const asking of [false, true])
+  test(`派活的同事停用以后${asking ? "、正查着他在不在的时候" : "、下一次检查以前"}，那一轮做完了：交的东西在招聘人那里，群里说一声没有接着做`, async () => {
+    let held: Promise<void> | undefined;
+    let questions = 0;
+    const r = await room({
+      askerCheckMs: asking ? 50 : 20_000,
+      lost: async (userId, since) => {
+        const answer = await accessLost(database, userId, since);
+        if (held) {
+          questions++;
+          await held;
+        }
+        return answer;
+      },
+    });
+    await r.begins();
+    await disable(r.asker);
+    const { promise, resolve } = Promise.withResolvers<void>();
+    if (asking) {
+      held = promise;
+      expect(await until(() => questions > 0)).toBe(true);
+    }
+    await r.finishes(
+      "结论：已经重新部署好了。\n自查：看过健康检查，全是绿的。",
+    );
+    expect(await until(async () => !(await r.runningHere()))).toBe(true);
+    resolve();
+    held = undefined;
+    expect(await until(async () => (await r.saidInGroup()).length > 0)).toBe(
+      true,
+    );
+    expect(await r.saidInGroup()).toEqual([GROUP_WAITING_ENDED]);
+    const { status, lastError, deliverableRef } = await r.card();
+    expect([status, lastError]).toEqual(["awaiting_review", null]);
+    expect(JSON.stringify(deliverableRef)).toContain("已经重新部署好了");
+  }, 30_000);

@@ -22,7 +22,11 @@
  * reported as unknown by its own sweep).
  */
 
-import { HANDLED_BY_PERSON } from "@xiongbao/shared/approval-outcomes";
+import {
+  HANDLED_BY_PERSON,
+  WITHDRAWN_APPROVALS_OFF,
+  WITHDRAWN_RULE_ALLOWS,
+} from "@xiongbao/shared/approval-outcomes";
 import {
   and,
   eq,
@@ -89,7 +93,7 @@ import {
 } from "../db/schema";
 import { TEAM_TENANT } from "../db/schema/tenant";
 import { PHONE_TASK_RUNS } from "../phone-tasks/store";
-import { turnedAwayUncalled } from "../pipeline/action-step";
+import { answeredByApp, turnedAwayUncalled } from "../pipeline/action-step";
 import { nextOccurrence, ScheduleRefusedError } from "../routines/schedule";
 import { holdCards } from "../tasks/account-cut";
 import { triedRuns } from "../tasks/runner";
@@ -1341,24 +1345,39 @@ const stepsOf = ({ steps }: Pick<PipelineRun, "steps">) =>
   Array.isArray(steps) ? steps : [];
 
 const NOTHING_DONE = [VOIDED_REASON, withoutWhoseAccount(VOIDED_REASON)];
+const MAY_BE_DONE = Object.values(VOIDED_ACTION_REASONS).flatMap((said) => [
+  said,
+  withoutWhoseAccount(said),
+]);
+/** Why a request was taken back that its person had not answered, for what it asked to go on without. */
+const ALLOWED_BY_RULE: readonly string[] = [
+  WITHDRAWN_APPROVALS_OFF,
+  WITHDRAWN_RULE_ALLOWS,
+];
 
-/** What is known of these steps of one run, whatever they did it with. `open`: the runs as they were. */
+/**
+ * What is known of these steps of one run, whatever they did it with. `open`: the runs as they were.
+ * `read`: the runs within this one whose steps have been looked at.
+ */
 async function saidBySteps(
   tx: Transaction,
   userId: string,
   steps: readonly PipelineStepStateRow[],
-  open: readonly PipelineRun[],
+  open: readonly TriedRun[],
+  read: Set<string> = new Set(),
 ): Promise<string[]> {
   const refs = steps.flatMap(({ runRef }) => runRef ?? []);
   const said = [...(await reasonsOfWork(tx, userId, refs)).values()];
   for (const step of steps)
-    said.push(...(await saidByStep(tx, userId, step, open)));
+    said.push(...(await saidByStep(tx, userId, step, open, read)));
   return said;
 }
 
 /**
- * Whether an action step that failed never got to its app: we turned it away, it had stopped for a decision
- * that never let it go on, or this looked at it before (an earlier disable) and nothing of it was done.
+ * Whether an action step that is over never got to its app: we turned it away, its person skipped it or it
+ * had stopped for a decision that never let it go on, or this looked at it before (an earlier disable) and
+ * nothing of it was done. A request that was allowed, or taken back because a rule allows it from now on,
+ * says nothing: what a rule lets through is not marked on it.
  */
 async function neverCalled(
   tx: Transaction,
@@ -1366,11 +1385,16 @@ async function neverCalled(
   runRef: string,
   { state, error }: PipelineStepStateRow,
 ): Promise<boolean> {
-  if (state !== "failed") return false;
-  if (error && (NOTHING_DONE.includes(error) || turnedAwayUncalled(error)))
-    return true;
+  if (state !== "failed" && state !== "skipped") return false;
+  if (error) {
+    if (MAY_BE_DONE.includes(error) || answeredByApp(error)) return false;
+    if (NOTHING_DONE.includes(error) || turnedAwayUncalled(error)) return true;
+  }
   const asked = await tx
-    .select({ consumedAt: approvalRequests.consumedAt })
+    .select({
+      status: approvalRequests.status,
+      why: sql<string | null>`${approvalRequests.result}->>'error'`,
+    })
     .from(approvalRequests)
     .where(
       and(
@@ -1378,18 +1402,27 @@ async function neverCalled(
         eq(approvalRequests.runId, runRef),
       ),
     );
-  return asked.length > 0 && asked.every(({ consumedAt }) => !consumedAt);
+  return (
+    asked.length > 0 &&
+    asked.every(
+      ({ status, why }) =>
+        status === "pending" ||
+        (status === "denied" && !ALLOWED_BY_RULE.includes(why ?? "")),
+    )
+  );
 }
 
 /**
  * What a step did that is in no turn of its own: an app called with nobody in between, which leaves no step
- * to look at and, where nobody had to be asked, no request; or a Flow started within this one.
+ * to look at and, where nobody had to be asked, no request; or a Flow started within this one, whichever
+ * time it was tried.
  */
 async function saidByStep(
   tx: Transaction,
   userId: string,
   step: PipelineStepStateRow,
-  open: readonly PipelineRun[],
+  open: readonly TriedRun[],
+  read: Set<string> = new Set(),
 ): Promise<string[]> {
   const { kind, tool, runRef, approvalId, childRunId } = step;
   if (kind === "action")
@@ -1400,25 +1433,41 @@ async function saidByStep(
       !(await neverCalled(tx, userId, runRef, step))
       ? [VOIDED_ACTION_REASONS.maybe]
       : [];
-  if (!childRunId) return [];
+  if (!childRunId || read.has(childRunId)) return [];
   const child =
     open.find(({ id }) => id === childRunId) ??
-    (
-      await tx
-        .select({ id: groupTaskRuns.id, steps: groupTaskRuns.steps })
-        .from(groupTaskRuns)
-        .where(
-          and(
-            eq(groupTaskRuns.tenantId, userId),
-            eq(groupTaskRuns.id, childRunId),
-          ),
-        )
-    )[0];
-  return child ? saidBySteps(tx, userId, stepsOf(child), open) : [];
+    (await triedRun(tx, userId, childRunId));
+  if (!child) return [];
+  const said: string[] = [];
+  for (const one of [child, ...(await otherTries(tx, userId, child))]) {
+    if (read.has(one.id)) continue;
+    read.add(one.id);
+    said.push(...(await saidBySteps(tx, userId, stepsOf(one), open, read)));
+  }
+  return said;
 }
 
 type TriedRun = PipelineRun &
   Pick<typeof groupTaskRuns.$inferSelect, "parentRunId" | "parentStepId">;
+
+const ofTry = {
+  id: groupTaskRuns.id,
+  steps: groupTaskRuns.steps,
+  parentRunId: groupTaskRuns.parentRunId,
+  parentStepId: groupTaskRuns.parentStepId,
+};
+
+const triedRun = async (
+  tx: Transaction,
+  userId: string,
+  id: string,
+): Promise<TriedRun | undefined> =>
+  (
+    await tx
+      .select(ofTry)
+      .from(groupTaskRuns)
+      .where(and(eq(groupTaskRuns.tenantId, userId), eq(groupTaskRuns.id, id)))
+  )[0];
 
 /**
  * The other runs of the same piece of work, by their steps: what this one was started again from, and those
@@ -1435,12 +1484,7 @@ async function otherTries(
   const found = new Map([[run.id, run]]);
   const look = async (which: SQL | undefined) => {
     const rows = await tx
-      .select({
-        id: groupTaskRuns.id,
-        steps: groupTaskRuns.steps,
-        parentRunId: groupTaskRuns.parentRunId,
-        parentStepId: groupTaskRuns.parentStepId,
-      })
+      .select(ofTry)
       .from(groupTaskRuns)
       .where(and(eq(groupTaskRuns.tenantId, userId), which));
     const more = rows.filter(({ id }) => !found.has(id));
@@ -1450,20 +1494,7 @@ async function otherTries(
   const { parentRunId, parentStepId } = run;
   let next: TriedRun[] = [run];
   if (parentRunId && parentStepId) {
-    const [parent] = await tx
-      .select({
-        id: groupTaskRuns.id,
-        steps: groupTaskRuns.steps,
-        parentRunId: groupTaskRuns.parentRunId,
-        parentStepId: groupTaskRuns.parentStepId,
-      })
-      .from(groupTaskRuns)
-      .where(
-        and(
-          eq(groupTaskRuns.tenantId, userId),
-          eq(groupTaskRuns.id, parentRunId),
-        ),
-      );
+    const parent = await triedRun(tx, userId, parentRunId);
     const before = parent ? await otherTries(tx, userId, parent) : [];
     if (before.length > 0)
       next.push(

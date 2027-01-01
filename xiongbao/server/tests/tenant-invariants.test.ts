@@ -158,8 +158,9 @@ const SRC_DOORS: Record<string, Record<string, number>> = {
   // A queued turn whose hirer was out: told in the group it was asked for in, which everyone there reads,
   // or, by the second, marked to be told in the hirer's own conversation, once it is known to be no group.
   // The third: one asked for by a colleague whose account was disabled, told in the group, where their
-  // conversation is theirs, and on the hirer's card.
-  "src/agents/acp/agent.ts": { 'runAsTenant("platform"': 3 },
+  // conversation is theirs, and on the hirer's card. The fourth: that an answer which came after that is not
+  // said there.
+  "src/agents/acp/agent.ts": { 'runAsTenant("platform"': 4 },
   "src/agents/acp/external.ts": { "asPlatform(": 1 },
   "src/agents/bot-owner.ts": { "asPlatform(": 2 },
   "src/agents/handoff-runner.ts": { 'runAsTenant("platform"': 1 },
@@ -354,7 +355,7 @@ const SRC_DOORS: Record<string, Record<string, number>> = {
   "src/tenant/context.ts": { 'runAsTenant("platform"': 1 },
   // Who asked a colleague's external employee in a group: one id, by the conversation's, which the hirer's
   // frame cannot see.
-  "src/tenant/void-asked.ts": { 'runAsTenant("platform"': 1 },
+  "src/tenant/asker.ts": { 'runAsTenant("platform"': 1 },
   // Letting somebody back in ends what they had waiting, in the `platform` transaction that lifts the ban.
   // A table only its owner can see answers `platform` with no rows, so for those the same transaction
   // becomes the person's frame and then what it was before (`asThePerson`).

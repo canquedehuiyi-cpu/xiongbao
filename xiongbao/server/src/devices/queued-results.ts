@@ -161,7 +161,7 @@ export function createQueuedResultNotices(options: {
       /*
        * A colleague's, asked through an employee of this computer's owner: they were told that it waits
        * and would start by itself, in a conversation of their own. It may be void for either of them, or
-       * with the 熊宝 account of this computer's owner, and neither is told whose account it was.
+       * with the outside account of this computer's owner, and neither is told whose account it was.
        */
       const colleagues =
         (notice.voided || notice.accountCut) &&
