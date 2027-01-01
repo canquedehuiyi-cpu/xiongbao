@@ -207,6 +207,43 @@ function approvedFor({ machine, target }: ApprovalAction): string | undefined {
 }
 
 /**
+ * Whose computer a step is for: a colleague may use an employee that works on its owner's. A folder is on the
+ * asker's own.
+ */
+async function whoseComputer(
+  database: Database,
+  { actorId, botId, toolRef }: ApprovalAction,
+): Promise<string> {
+  if (toolRef.startsWith("host/")) return actorId;
+  return (await ownerTenantOfBot(database, botId)) ?? actorId;
+}
+
+/**
+ * Why what they approved no longer counts, where the computer it was for, `whose`, was removed since then, or was
+ * another account's in between, however it is connected now. A colleague is not told what became of it.
+ */
+async function computerChanged(
+  database: Database,
+  action: ApprovalAction,
+  whose: string,
+  since: Date,
+): Promise<string | undefined> {
+  const machine = approvedFor(action);
+  const [removed, handed] = await runAsTenant(whose, async () => [
+    await removedSince(database, whose, machine, since),
+    await handedOnSince(database, whose, machine, since),
+  ]);
+  if (!removed && !handed) return undefined;
+  if (whose !== action.actorId)
+    return "批准以后，这位员工用的电脑变过，这个批准不再算数。";
+  if (machine)
+    return removed
+      ? "批准以后，本人移除了批准时用的那台电脑，这个批准不再算数。"
+      : "批准以后，批准时用的那台电脑重新配对过，这个批准不再算数。";
+  return `批准以后，本人${removed ? "移除过电脑" : "的电脑重新配对过"}，不能确定是不是批准时用的那台，这个批准不再算数。`;
+}
+
+/**
  * One pass of the approval resume loop: claim a decided approval, carry it out, and pick the waiting
  * turn back up — a responsibility run, a group conversation or a routine run — then tell the channel.
  *
@@ -1224,10 +1261,9 @@ export function createApprovalResumeTick(deps: {
                     executeApprovedAction(action),
                   );
                 // Somebody else's, whose employee they use, is not theirs to leave, nor to take off the list.
-                const owner =
-                  (await ownerTenantOfBot(database, action.botId)) ?? actorId;
+                const whose = await whoseComputer(database, action);
                 const left =
-                  owner === actorId && decidedAt
+                  whose === actorId && decidedAt
                     ? await runAsTenant(actorId, () =>
                         leftWhereAsked(
                           database,
@@ -1248,7 +1284,7 @@ export function createApprovalResumeTick(deps: {
                  * the server may have started again since and know of no task's computer but this one.
                  */
                 if (
-                  owner === actorId &&
+                  whose === actorId &&
                   (machine
                     ? await runAsTenant(actorId, () =>
                         movedOff(
@@ -1263,29 +1299,10 @@ export function createApprovalResumeTick(deps: {
                   throw new ApprovalRefusedError(
                     "The approved action or resolved target has changed.",
                   );
-                if (
-                  machine &&
+                const changed =
                   decidedAt &&
-                  (await runAsTenant(owner, () =>
-                    removedSince(database, owner, machine, decidedAt),
-                  ))
-                )
-                  throw new ApprovalRefusedError(
-                    `批准以后，${owner === actorId ? "本人移除了批准时用的那台电脑" : "批准时用的那台电脑被移除过"}，这个批准不再算数。`,
-                  );
-                // What they approved before another account had it is not made up for now that it is back.
-                if (
-                  decidedAt &&
-                  (machine || onTheirComputer(action, deps.machine)) &&
-                  (await runAsTenant(action.actorId, () =>
-                    handedOnSince(database, action.actorId, machine, decidedAt),
-                  ))
-                )
-                  throw new ApprovalRefusedError(
-                    machine
-                      ? "批准以后，批准时用的那台电脑改连过别的账号，这个批准不再算数。"
-                      : "批准以后，本人的电脑改连过别的账号，不能确定是不是批准时用的那台，这个批准不再算数。",
-                  );
+                  (await computerChanged(database, action, whose, decidedAt));
+                if (changed) throw new ApprovalRefusedError(changed);
                 return approvalService.validateReentry(action, () =>
                   executeApprovedAction(action),
                 );

@@ -216,14 +216,18 @@ export function declinedByPerson(text: string): boolean {
   return text.trim() === DECLINED_BY_PERSON;
 }
 
-/** Where the first sentence ends: a full stop followed by a space, outside any parentheses. */
+/** Where the first sentence ends: a full stop of either language followed by a space, outside any parentheses. */
 function firstSentenceEnd(text: string): number {
   let depth = 0;
   for (let index = 0; index < text.length; index += 1) {
     const character = text[index];
     if (character === "(") depth += 1;
     else if (character === ")") depth = Math.max(0, depth - 1);
-    else if (character === "." && depth === 0 && text[index + 1] === " ")
+    else if (
+      (character === "." || character === "。") &&
+      depth === 0 &&
+      text[index + 1] === " "
+    )
       return index;
   }
   return -1;
