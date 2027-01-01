@@ -39,6 +39,13 @@ const named = (
   list: readonly RegisteredDevice[] = devices,
 ) => devices.map((device) => deviceCalled(device, list)).join("");
 
+/**
+ * 设备模式里有几台电脑：员工各用各的，服务器不说 `inUse`，这一页也就不知道这位员工用的是哪一台。连着的哪一台都
+ * 不当成是它，写出名字由他点。
+ */
+const perEmployee = (list: readonly RegisteredDevice[]) =>
+  list.length > 1 && list.every((device) => device.inUse === undefined);
+
 /** 这一页已经告诉过服务器要接着做的卡片：话没说成再按一次，不当成是别的窗口说的。 */
 const toldHere = new Set<string>();
 rememberForSession(() => toldHere.clear());
@@ -105,7 +112,10 @@ export function ConnectComputerCard({ place }: { place?: CardPlace }) {
   const wanted = (list: readonly RegisteredDevice[]) => {
     const online = list.filter((device) => device.online);
     // 没有点过就跟着服务器：员工用的那台。它不在、或者几台里还没选过，别的连着也不自己换过去。
-    if (!choice) return online.find((device) => device.inUse !== false);
+    if (!choice)
+      return perEmployee(list)
+        ? undefined
+        : online.find((device) => device.inUse !== false);
     if (choice.kind === "here")
       return online.find((device) => device === pairedHere(here, list));
     if (choice.kind === "another")
@@ -234,15 +244,20 @@ export function ConnectComputerCard({ place }: { place?: CardPlace }) {
                 ? `员工用的是${deviceCalled(awaited, list)}，它现在不在线。${named(others, list)}连着，不会自己换过去。`
                 : unsaid
                   ? `还没有选员工用哪一台电脑。现在连着的有${named(others, list)}。`
-                  : `${named(others, list)}现在连上了。${
-                      choice?.kind === "open"
-                        ? "你点过「暂不」"
-                        : "它不是你要连接的那台"
-                    }，所以员工没有接着做。`}
+                  : !choice
+                    ? `现在连着的有${named(others, list)}，不会自己换过去。`
+                    : `${named(others, list)}现在连上了。${
+                        choice?.kind === "open"
+                          ? "你点过「暂不」"
+                          : "它不是你要连接的那台"
+                      }，所以员工没有接着做。`}
               {offer
                 ? gone
                   ? GONE_ON
                   : `要用${others.length > 1 ? "其中一台" : "它"}，请点下面的按钮。`
+                : ""}
+              {offer && !gone && perEmployee(list)
+                ? "点了以后，这位员工在其他对话里的事也改到那台电脑上做。"
                 : ""}
             </p>
           ) : own ? (

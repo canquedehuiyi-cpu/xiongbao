@@ -3650,11 +3650,12 @@ await startupLifecycle.run(async (startup) => {
       botId,
       actorId,
       ownerOf: deviceSelection.ownerOf,
-      // 只看员工用的那一台：它不在、或者几台里还没选过，别的连着也不自己换过去，要问他。
+      // 只看员工用的那一台：它不在、或者几台里还没选过，别的连着也不自己换过去，要问他。设备模式里他为这位员工
+      // 选过一台的，也只看那一台：新的活去的就是它。
       devicesOf: async (tenantId) => {
         const machines = await deviceStore.list(tenantId);
         return computerMachine === "device"
-          ? machines
+          ? await deviceSelector.couldGoTo(botId, tenantId, machines)
           : machines.filter((each) => each.inUse);
       },
     })),

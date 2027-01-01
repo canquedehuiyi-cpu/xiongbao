@@ -887,6 +887,33 @@ test("the one employees use is away and another is on: it does not move by itsel
   expect(view.container.textContent).toContain("「我的笔记本」连接好了");
 });
 
+test("where each employee has a computer of their own, none that is on is taken for it: each by its name, and what moves along is said", async () => {
+  // Device mode: the server does not say which one is used, and the card is only drawn while it is away.
+  devices = [
+    { ...old, online: true },
+    { ...fresh, online: false },
+  ];
+  const view = draw(place(), "device");
+  await view.findByText(/现在连着的有「我的笔记本」，不会自己换过去。/);
+  expect(view.container.textContent).toContain("这件事要用到你的电脑");
+  expect(view.container.textContent).toContain(
+    "这位员工在其他对话里的事也改到那台电脑上做",
+  );
+  expect(view.asked).toEqual([]);
+  // The one that was away is back: whichever they press, and nothing before that.
+  await view.read([
+    { ...old, online: true },
+    { ...fresh, online: true },
+  ]);
+  await view.findByRole("button", { name: "用「我的笔记本」继续" });
+  expect(view.asked).toEqual([]);
+  expect(uses()).toEqual([]);
+  await view.user.click(view.getByRole("button", { name: "用「新电脑」继续" }));
+  await waitFor(() => expect(view.asked).toEqual([COMPUTER_READY_MESSAGE]));
+  expect(uses()).toEqual(["POST /api/devices/d2/use"]);
+  expect(view.container.textContent).toContain("「新电脑」连接好了");
+});
+
 test("or it comes back, and the task goes on there", async () => {
   devices = [
     { ...old, online: true, inUse: false },

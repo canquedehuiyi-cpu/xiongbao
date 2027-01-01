@@ -86,6 +86,15 @@ export type DeviceSelector = {
     tenantId: string,
     devices: DeviceCandidate[],
   ) => DispatchTarget | null;
+  /**
+   * Which of these machines of its owner's the Bot's next work could go to: the one they said to go on
+   * with alone, also while it is away, since nothing moves the work off it but they; else any of them.
+   */
+  couldGoTo: <Device extends DeviceCandidate>(
+    botId: string,
+    tenantId: string,
+    devices: Device[],
+  ) => Promise<Device[]>;
 };
 
 const DEFAULT_PIN_TTL_MS = 12 * 60 * 60 * 1000;
@@ -270,6 +279,12 @@ export function createDeviceSelector(
       if (registered(own)) return { tenantId, deviceId: own.deviceId };
       const deviceId = choose(tenantId, devices);
       return deviceId ? { tenantId, deviceId } : null;
+    },
+    async couldGoTo(botId, tenantId, devices) {
+      const only = await said(tenantId, botId, devices);
+      return only
+        ? devices.filter((device) => device.deviceId === only)
+        : devices;
     },
   };
 }

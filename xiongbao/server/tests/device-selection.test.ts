@@ -17,6 +17,7 @@ import {
   type DispatchTarget,
   runnerAddress,
 } from "../src/devices/channel";
+import { connectComputerTools } from "../src/devices/connect-offer-tool";
 import type { DeviceQueue, QueuedAction } from "../src/devices/queue";
 import {
   computerProviderFor,
@@ -308,6 +309,45 @@ describe("each task picks its own machine", () => {
     expect(await first(13)).toBe("laptop");
     devices.splice(1, 1);
     expect(await first(1)).toBe("laptop");
+  });
+
+  test("the one they said is away and another is on: its work waits there, and they are offered to move it", async () => {
+    const devices = [
+      { deviceId: "laptop", online: true },
+      { deviceId: "desktop", online: false },
+    ];
+    let move: { deviceId: string; at: Date } | undefined = {
+      deviceId: "desktop",
+      at: new Date(),
+    };
+    const selector = createDeviceSelector({
+      ownerOf: async () => TENANT,
+      devicesOf: async () => devices,
+      isReachable: ({ deviceId }) => deviceId === "laptop",
+      movedTo: async () => move,
+    });
+    const offered = async () =>
+      (
+        await connectComputerTools({
+          botId: "bot-1",
+          actorId: TENANT,
+          ownerOf: async () => TENANT,
+          devicesOf: (tenantId) =>
+            selector.couldGoTo("bot-1", tenantId, devices),
+        })
+      ).length;
+    const next = async (run: string) =>
+      (await selector.forTask("bot-1", run)).deviceId;
+    expect(await next("first")).toBe("desktop");
+    expect(await offered()).toBe(1);
+    // Said to go on with the one that is on: nothing is left to ask.
+    move = { deviceId: "laptop", at: new Date() };
+    expect(await next("second")).toBe("laptop");
+    expect(await offered()).toBe(0);
+    // Nothing said: new work takes the one that is on by itself.
+    move = undefined;
+    expect(await next("third")).toBe("laptop");
+    expect(await offered()).toBe(0);
   });
 
   test("work a Bot starts inside its own task is on that task's machine; another Bot's picks its own", async () => {
