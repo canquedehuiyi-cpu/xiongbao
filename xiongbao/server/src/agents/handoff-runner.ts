@@ -29,6 +29,7 @@ import {
   withWorkSignIn,
 } from "../tenant/sign-in-frame";
 import { VOIDED_REASON } from "../tenant/voided";
+import { HANDED_ON } from "../threads/called-off";
 import { conversationBusy, steadyRunId } from "../threads/one-at-a-time";
 import { untilRecorded } from "../threads/stopped-runs";
 import { DEFAULT_MAX_ATTEMPTS, type WorkQueue } from "../work/queue";
@@ -104,6 +105,8 @@ export type HandoffDelivery = {
     shown?: string;
     /** The signed statement of the run it is starting, carrying its depth. */
     assertion: string;
+    /** When it was handed on: a pause of the addressed Bot's from before then is not about it. */
+    sentAt?: Date;
     /** The run id to ask for. The same for each try that found the conversation busy. */
     runId?: string;
   }) => Promise<{ answer: string | null }>;
@@ -149,6 +152,12 @@ const goesHome = (work: HandoffWork): boolean =>
  * somebody can query, and a day is long enough to query it in.
  */
 const REAP_OLDER_THAN_MS = 24 * 60 * 60 * 1_000;
+/**
+ * And when its work was asked for. A step that waits for a computer carries that itself, and one a person
+ * allows counts from then. It is read while the addressed Bot's turn may go on with nobody having come back to
+ * it, which is as long as a question to them stays open: nothing ends one, so far longer than any is left.
+ */
+const HANDED_ON_KEPT_MS = 90 * 24 * 60 * 60 * 1_000;
 
 export function createHandoffRunner(options: {
   queue: WorkQueue;
@@ -448,11 +457,15 @@ export function createHandoffRunner(options: {
      * enough that the table reflects roughly a day's work.
      */
     async reap(): Promise<number> {
-      return queue.purge({
+      const hops = await queue.purge({
         kind: HANDOFF_KIND,
         olderThanMs: REAP_OLDER_THAN_MS,
         maxAttempts,
       });
+      return (
+        hops +
+        (await queue.purge({ kind: HANDED_ON, olderThanMs: HANDED_ON_KEPT_MS }))
+      );
     },
 
     /** Deliver whatever this replica can claim. */
@@ -672,6 +685,7 @@ export function createHandoffRunner(options: {
                 message: attribute(work),
                 ...(shown ? { shown } : {}),
                 assertion: sign(work, { key: item.key, owner }),
+                ...(item.createdAt ? { sentAt: item.createdAt } : {}),
                 runId,
               });
               const finished = await queue.finish({

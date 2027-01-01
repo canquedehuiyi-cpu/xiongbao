@@ -34,6 +34,7 @@ import {
   type Moment,
   momentAgo,
   removedComputers,
+  sentAt,
   sentFrom,
   writeTakenBack,
 } from "../threads/called-off";
@@ -104,6 +105,8 @@ export type QueuedOrigin = {
   decidedAt?: string;
   /** When they came back to that turn while it waited for them on the spot, and went on as the same turn. */
   cameBackAt?: string;
+  /** When a colleague was sent it (`sentAt`), written by the queue. */
+  sentAt?: string;
   /** When it was asked for (`askedAt`), written by the queue. */
   askedAt?: string;
 };
@@ -162,6 +165,7 @@ function originOf(value: unknown): QueuedOrigin | null {
     "turn",
     "decidedAt",
     "cameBackAt",
+    "sentAt",
     "askedAt",
   ] as const) {
     const value = field(name);
@@ -689,10 +693,11 @@ export function createDeviceQueue(
   ): Promise<QueuedOrigin | undefined> => {
     const origin = originOf(value);
     if (!origin) return undefined;
-    const at = await runAsTenant(origin.actorId, () =>
-      askedAt(database, origin),
-    );
-    return { ...origin, askedAt: at };
+    const [at, sent] = await runAsTenant(origin.actorId, async () => [
+      await askedAt(database, origin),
+      await sentAt(database, origin),
+    ]);
+    return { ...origin, askedAt: at, ...(sent ? { sentAt: sent } : {}) };
   };
   /**
    * Whether what was asked for from here has been taken back since ({@link calledOff}): by the person it
@@ -716,6 +721,7 @@ export function createDeviceQueue(
       unsaid: !origin.askedAt,
       decidedAt: origin.decidedAt,
       cameBackAt,
+      sentAt: origin.sentAt,
       deviceId,
     };
     if (actorId === tenantId)
@@ -734,7 +740,7 @@ export function createDeviceQueue(
     const owners = await calledOff(
       tx,
       tenantId,
-      { agentId, threadId, cameBackAt, deviceId },
+      { agentId, threadId, cameBackAt, sentAt: origin.sentAt, deviceId },
       since,
       about,
     );

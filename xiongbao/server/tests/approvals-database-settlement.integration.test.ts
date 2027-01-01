@@ -1,6 +1,7 @@
 import { afterAll, beforeAll, expect, test } from "bun:test";
 import { randomUUID } from "node:crypto";
 import { and, eq, inArray, sql } from "drizzle-orm";
+import { HANDOFF_TOOL, handoffTool } from "../src/agents/handoff-tool";
 import {
   APPROVAL_OUTCOME_UNKNOWN,
   ApprovalRecoveryBlockedError,
@@ -210,6 +211,58 @@ afterAll(async () => {
     database.delete(users).where(inArray(users.id, [owner, stranger])),
   );
   await database.$client.close();
+});
+
+/*
+ * What they took back before they allowed it, and a colleague who was paused then, is not about what they
+ * allow: the colleague's work counts from their word, as the employee's own next step does.
+ */
+test("a routine's hand-off they are asked about is handed over as from when they allowed it", async () => {
+  const sent: unknown[] = [];
+  const initiator = { kind: "routine", id: "routine_nightly" } as const;
+  const args = { bot: "Target", task: "整理文件夹" };
+  const call = { ...snapshot(), toolName: HANDOFF_TOOL, args, initiator };
+  const tool = handoffTool({
+    desk: {
+      send: async ({ from }) => {
+        sent.push(from.initiator);
+        return { ok: true, to: "target", toName: "Target" };
+      },
+    },
+    from: {
+      botId,
+      actorId: owner,
+      runId: call.runId,
+      threadId: call.threadId,
+      depth: 0,
+      initiator,
+    },
+    approvalGate: (candidate) => currentService.gate(candidate),
+    hasSomebodyToAsk: true,
+    maxDepth: 1,
+    maxPerRun: 3,
+  });
+  const handOver = async () =>
+    withApprovalContext(call, async () => tool?.execute(args));
+  const asked = await asOwner(handOver).catch((error: unknown) => error);
+  if (!(asked instanceof HeadlessToolSuspension)) throw new Error("not asked");
+  const id = String(asked.waiting.requestId);
+  await asOwner(() => currentService.decide(owner, id, "allow_once", "web"));
+  await asOwner(() =>
+    currentService.resume(
+      owner,
+      id,
+      worker([], {
+        validate: (action) => currentService.validateReentry(action, handOver),
+        execute: handOver,
+      }),
+    ),
+  );
+  const at = (await row(id)).decidedAt;
+  if (!at) throw new Error("no time of decision");
+  expect(sent).toEqual([
+    { ...initiator, resumed: { at: new Date(at).toISOString() } },
+  ]);
 });
 
 test("approve runs the held command exactly once, through the gateway, and the conversation continues with its result", async () => {

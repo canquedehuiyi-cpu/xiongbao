@@ -11,7 +11,7 @@ import { createDatabase } from "../src/db/client";
 import { tasks, workItems } from "../src/db/schema";
 import { createTaskProjector } from "../src/tasks/projector";
 import { runAsTenant } from "../src/tenant/context";
-import { askedAt } from "../src/threads/called-off";
+import { askedAt, sentAt } from "../src/threads/called-off";
 import { TEST_POOL, testDatabaseUrl } from "./support/database";
 
 /**
@@ -146,21 +146,33 @@ test("a hop that answered is one card, under the turn that asked", async () => {
  */
 test("a hop is from when the turn that asked was told to go on, however late it begins", async () => {
   const at = "2026-12-01T08:00:00.000Z";
-  const runId = `${hopRunId}-late`;
-  await runAsTenant(person, () =>
-    harness(FINISHED, true, runId).deliver({
-      work: {
-        ...WORK,
-        runId: `${WORK.runId}-late`,
-        initiator: carriedOnBy(PERSON_INITIATOR, { at }),
-      },
-      message: "worker was asked to find the outage window",
-      shown: "Ask worker: find the outage window",
-      assertion: "signed",
-    }),
-  );
-  const asked = await runAsTenant(person, () => askedAt(database, { runId }));
-  expect(new Date(asked).toISOString()).toBe(at);
+  const sent = "2026-12-01T09:00:00.000Z";
+  const begins = async (runId: string, answerIn?: string) => {
+    await runAsTenant(person, () =>
+      harness(FINISHED, true, runId).deliver({
+        work: {
+          ...WORK,
+          ...(answerIn ? { answerIn } : {}),
+          runId: `${WORK.runId}-late`,
+          initiator: carriedOnBy(PERSON_INITIATOR, { at }),
+        },
+        message: "worker was asked to find the outage window",
+        shown: "Ask worker: find the outage window",
+        assertion: "signed",
+        sentAt: new Date(sent),
+      }),
+    );
+    return runAsTenant(person, async () => [
+      new Date(await askedAt(database, { runId })).toISOString(),
+      await sentAt(database, { runId }),
+    ]);
+  };
+  expect(await begins(`${hopRunId}-late`)).toEqual([at, sent]);
+  // What goes back to the one who asked is no new work of theirs: a pause since they asked is about it.
+  expect(await begins(`${hopRunId}-back`, WORK.threadId)).toEqual([
+    at,
+    undefined,
+  ]);
 });
 
 /**
