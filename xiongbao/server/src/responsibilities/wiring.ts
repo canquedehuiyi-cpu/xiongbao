@@ -79,7 +79,11 @@ export function createServerResponsibilityEngine(deps: {
   /** An event that woke a coworker is board work too (ticket 020): same projector, same ceiling. */
   board?: Pick<TaskProjector, "opened" | "finished">;
   quota?: QuotaService;
-  deviceIdOf?: (agentId: string, taskRef?: string) => Promise<string | null>;
+  deviceIdOf?: (
+    agentId: string,
+    taskRef?: string,
+    channelId?: string,
+  ) => Promise<string | null>;
   /** Spec J5: a responsibility woken for a banned workspace stays in place until the ban is lifted. */
   accessRevokedOf?: (userId: string, since?: number) => Promise<boolean>;
   signInOf?: SignInOfWork;

@@ -252,6 +252,16 @@ export function createDeviceRoutes(
     return context.body(null, 204);
   });
 
+  /* Which computer a conversation of theirs uses, and what waits in it for which: a card says so first. */
+  routes.get("/conversations/:conversation", requireUser, async (context) =>
+    context.json(
+      await store.inConversation(
+        context.var.actor.id,
+        context.req.param("conversation"),
+      ),
+    ),
+  );
+
   /*
    * The person says which of their machines their coworkers use from here on: the one they connected
    * from the card in a conversation, or picked there or in the settings. Only their own, and only one that is

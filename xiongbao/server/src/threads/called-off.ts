@@ -21,6 +21,7 @@ import {
   taskEvents,
   tasks,
   threadRuns,
+  threads,
   wakerFlowRequests,
   workItems,
 } from "../db/schema";
@@ -34,6 +35,8 @@ export const CALLED_OFF = {
   stopped: "你就按了停止",
   declined: "你就选了先不连接电脑",
   moved: "你就改用了另一台电脑",
+  /** They went on with a computer, and since when it has been the one in use is not known, or only since. */
+  unsure: "批准时用的不一定是现在这台电脑",
   ended: "这件活就取消或换人接手了",
   run: "这次流程就被中止了",
   goal: "这个长期目标就暂停或结束了",
@@ -86,7 +89,7 @@ export type Work = {
    * then, and what had arranged it switched off before then, are not about what they came back for.
    */
   cameBackAt?: Moment | undefined;
-  /** The computer it would run on. */
+  /** The computer it would run on, where that is known. */
   deviceId?: string | undefined;
 };
 
@@ -108,7 +111,7 @@ export type About =
   | "speaking";
 
 /** A moment as Postgres writes it, or a `Date`, which has lost what came after the millisecond. */
-type Moment = string | Date;
+export type Moment = string | Date;
 const moment = (at: Moment) =>
   sql`${typeof at === "string" ? at : at.toISOString()}::text::timestamptz`;
 
@@ -122,14 +125,22 @@ type Handle = Pick<Database, "execute">;
  * the work queue: nobody claims it.
  */
 const TAKEN_BACK = "work.taken-back";
-/** What an entry counts for: an employee, a conversation, a turn, what a computer is for in one, or what arranges work. */
+/**
+ * What an entry counts for: an employee, a conversation, a turn, or what arranges work; and, from a
+ * conversation's card, what was last said of a computer there (`computer`), and when they last said 「暂不」 or
+ * left the one it had used for another (`left`), which going on with the same one again does not hide: once
+ * for the conversation, and once for each computer that was not the one they went on with (`/<deviceId>`).
+ * `removed`: a computer, which may be paired again ({@link removedSince}).
+ */
 type Scope =
   | `bot:${string}`
   | `thread:${string}`
   | `turn:${string}`
   | `computer:${string}`
-  /** An employee moved to another computer, with all of their work ({@link lastMove}). */
+  | `left:${string}`
+  /** The computer a conversation goes on with, where each has one of its own ({@link chosenFor}). */
   | `moved:${string}`
+  | `removed:${string}`
   | `goal:${string}`
   | `routine:${string}`
   | `automation:${string}`
@@ -142,7 +153,7 @@ export const ANY_EMPLOYEE = "*";
  * Write down that the person took back what they had asked for until `at`, or now. `before`: until just
  * before then, where what they asked for at that very moment is wanted. `agentId`: whose work it arranged.
  * `runId`: the turn they stopped; what begins after it is not taken back, however late this is written.
- * In their own frame.
+ * `usedSince`: since when it was done on the computer they go on with already. In their own frame.
  */
 export async function writeTakenBack(
   handle: Handle,
@@ -155,13 +166,15 @@ export async function writeTakenBack(
     deviceId,
     agentId,
     runId,
+    usedSince,
   }: {
-    at?: string;
+    at?: Moment;
     before?: string;
     why: CalledOff;
     deviceId?: string;
     agentId?: string;
     runId?: string;
+    usedSince?: Moment | undefined;
   },
 ): Promise<void> {
   const said = JSON.stringify({
@@ -169,6 +182,7 @@ export async function writeTakenBack(
     ...(deviceId ? { deviceId } : {}),
     ...(agentId ? { agentId } : {}),
     ...(runId ? { runId } : {}),
+    ...(usedSince ? { usedSince } : {}),
   });
   const until = before
     ? sql`${moment(before)} - interval '1 microsecond'`
@@ -185,42 +199,172 @@ export async function writeTakenBack(
         updated_at = now()`);
 }
 
-/** The computer the person last had this employee go on with (`goesOn` in `devices/store.ts`), and when. */
-export type Move = { deviceId: string; at: Date };
-
-/**
- * Where a deployment gives each employee a computer by itself, that is kept in memory only. What the
- * person said about it is written down, so that the server starting again does not take the work back to
- * the computer they had it leave. In their own frame.
- */
-export async function lastMove(
+/** Whether they removed this computer since then. Paired again since or not, it is not what they had approved. */
+export async function removedSince(
   handle: Handle,
   tenantId: string,
-  agentId: string,
-): Promise<Move | undefined> {
-  const [move] = await handle.execute<{ device: string | null; at: string }>(
-    sql`select payload->>'deviceId' as device, finished_at::text as at from ${workItems}
-      where tenant_id = ${tenantId} and kind = ${TAKEN_BACK} and key = ${keyOf(tenantId, `moved:${agentId}`)}`,
-  );
-  return move?.device
-    ? { deviceId: move.device, at: new Date(move.at) }
-    : undefined;
+  deviceId: string,
+  since: Moment,
+): Promise<boolean> {
+  const [mark] = await handle.execute(sql`
+    select 1 from ${workItems}
+    where tenant_id = ${tenantId} and kind = ${TAKEN_BACK}
+      and key = ${keyOf(tenantId, `removed:${deviceId}`)} and finished_at >= ${moment(since)}`);
+  return mark !== undefined;
 }
 
 /**
- * Whether what was asked for at `since`, on this computer, is from before its employee was moved to
+ * A conversation, by its own id or its thread's, and with it those its work was sent out from: what a
+ * colleague is handed is done in a thread of its own that nobody is shown (`agents/handoff-delivery.ts`),
+ * and what the person says where they asked for it is about that as well. In the frame of who asked.
+ */
+const askedIn = (
+  tenantId: string,
+  place: string,
+) => sql`asked_in(thread_id) as (
+  (select ${place}::text
+    union all select thread_id from ${intelligenceChannelMappings}
+      where user_id = ${tenantId} and channel_id = ${place})
+  union select card.channel_ref from asked_in
+    join ${threadRuns} hop on hop.thread_id = asked_in.thread_id
+    join ${tasks} card on card.run_ref = hop.id
+    where card.tenant_id = ${tenantId} and card.source = 'handoff' and card.channel_ref is not null
+      and not exists (select 1 from ${intelligenceChannelMappings} shown where shown.thread_id = asked_in.thread_id))`;
+
+/** What they last said of the computer for a conversation: `device`, when (`at`), and whether it was removed since. */
+const choiceFor = (tenantId: string, place: string) => sql`(
+  with recursive ${askedIn(tenantId, place)}
+  select payload->>'deviceId' as device, finished_at as at, payload->'removed' is not null as removed,
+    coalesce(payload->>'usedSince', finished_at::text) as since
+  from ${workItems} where tenant_id = ${tenantId} and kind = ${TAKEN_BACK}
+    and key in (select ${`${tenantId}/moved:`}::text || thread_id from asked_in)
+  order by finished_at desc limit 1)`;
+
+/** The computer the person had a conversation go on with (`goesOn` in `devices/store.ts`), and when. */
+export type Choice = {
+  deviceId: string;
+  /** Since when its work is done there: from before they said so, where it was there already. */
+  since: string;
+  /** It was taken away since: it says where the work is not, and no longer where it goes. */
+  removed: boolean;
+};
+
+/**
+ * Where a deployment gives each piece of work a computer by itself, that is kept in memory only. What the
+ * person said about it is written down, for that conversation and what it sends out, and holds until they
+ * say otherwise there or take that computer away: the server starting again, or a long wait, does not take
+ * the work back to the one they had it leave. In their own frame.
+ */
+export async function chosenFor(
+  handle: Handle,
+  tenantId: string,
+  place: string,
+): Promise<Choice | undefined> {
+  const [choice] = await handle.execute<{
+    device: string;
+    since: string;
+    removed: boolean;
+  }>(
+    sql`select device, since, removed from ${choiceFor(tenantId, place)} choice`,
+  );
+  return (
+    choice && {
+      deviceId: choice.device,
+      since: choice.since,
+      removed: choice.removed,
+    }
+  );
+}
+
+/**
+ * Whether what was asked for at `since`, on this computer, is from before its conversation went on with
  * another one. The one it was asked about must not do it then, however late its person allows it: they
  * are asked again, about the computer it is on now.
  */
 export async function movedOff(
   handle: Handle,
   tenantId: string,
-  work: { agentId: string; deviceId: string },
-  since: Date,
+  work: { threadId: string; deviceId: string },
+  since: Moment,
 ): Promise<boolean> {
-  const move = await lastMove(handle, tenantId, work.agentId);
+  const [moved] = await handle.execute(
+    sql`select 1 from ${choiceFor(tenantId, work.threadId)} choice
+      where choice.device <> ${work.deviceId} and choice.at >= ${moment(since)}`,
+  );
+  return moved !== undefined;
+}
+
+/** The computers an employee's conversations were told to go on with, where one is. In their own frame. */
+export async function chosenWith(
+  handle: Handle,
+  tenantId: string,
+  agentId: string,
+): Promise<string[]> {
+  const chosen = await handle.execute<{ device: string }>(
+    sql`select distinct payload->>'deviceId' as device from ${workItems}
+      where tenant_id = ${tenantId} and kind = ${TAKEN_BACK} and starts_with(key, ${`${tenantId}/moved:`})
+        and payload->>'agentId' = ${agentId} and payload->'removed' is null`,
+  );
+  return chosen.map(({ device }) => device);
+}
+
+/**
+ * A computer was taken away: no conversation goes on with it any more, and what was approved for it and not
+ * carried out yet is not, also when it is paired again.
+ */
+export async function computerRemoved(
+  handle: Handle,
+  tenantId: string,
+  deviceId: string,
+): Promise<void> {
+  await writeTakenBack(handle, tenantId, `removed:${deviceId}`, {
+    why: "moved",
+  });
+  await handle.execute(sql`
+    update ${workItems} set payload = payload || '{"removed":true}'::jsonb, updated_at = now()
+    where tenant_id = ${tenantId} and kind = ${TAKEN_BACK} and starts_with(key, ${`${tenantId}/moved:`})
+      and payload->>'deviceId' = ${deviceId}`);
+}
+
+/** Whether this work was asked for in one of these conversations, or sent out from there. In their own frame. */
+export async function sentFrom(
+  handle: Handle,
+  tenantId: string,
+  threadId: string,
+  conversations: readonly string[],
+): Promise<boolean> {
+  const from = await handle.execute<{ thread_id: string }>(
+    sql`with recursive ${askedIn(tenantId, threadId)} select thread_id from asked_in`,
+  );
+  return from.some(({ thread_id }) => conversations.includes(thread_id));
+}
+
+/**
+ * Where the person reads of work done in this thread, where that is not the thread itself: the conversation
+ * it was sent out from, or the group a Bot's thread there stands for. In their own frame.
+ */
+export async function toldIn(
+  handle: Handle,
+  tenantId: string,
+  threadId: string,
+): Promise<{ threadId: string; agentId: string; group: boolean } | undefined> {
+  const [shown] = await handle.execute<{
+    id: string;
+    agent_id: string;
+    in_group: boolean;
+  }>(sql`with recursive ${askedIn(tenantId, threadId)}
+    select thread.id, thread.agent_id, in_group from asked_in
+    join ${threads} thread on thread.id = asked_in.thread_id,
+    lateral (select exists (select 1 from ${groupBotThreads} where thread_id = thread.id) as in_group) as place
+    where in_group or (thread.id <> ${threadId}
+      and exists (select 1 from ${intelligenceChannelMappings} shown where shown.thread_id = thread.id))
+    limit 1`);
   return (
-    move !== undefined && move.deviceId !== work.deviceId && move.at >= since
+    shown && {
+      threadId: shown.id,
+      agentId: shown.agent_id,
+      group: shown.in_group,
+    }
   );
 }
 
@@ -416,11 +560,18 @@ export async function calledOff(
   const scopes: Scope[] = [`bot:${agentId}`, `thread:${threadId}`];
   for (const id of [runId, turn]) if (id) scopes.push(`turn:${id}`);
   // What they said on the computer's card a card asks about itself (`goesOn` in `devices/store.ts`).
+  // Going on with the one an approval was given for takes nothing of it back. Not every approval says which.
   if (about !== "speaking" && about !== "answered" && !work.noComputer)
-    scopes.push(`computer:${threadId}`);
-  // An approved one is asked about again instead ({@link movedOff}).
-  if ((about === "waiting" || about === "running") && !work.noComputer)
-    scopes.push(`moved:${agentId}`);
+    scopes.push(
+      about !== "approved"
+        ? `computer:${threadId}`
+        : deviceId
+          ? `left:${threadId}/${deviceId}`
+          : `left:${threadId}`,
+    );
+  // Gone from their list when they went on with another one here, it was not written down as left.
+  if (about === "approved" && deviceId && !work.noComputer)
+    scopes.push(`moved:${threadId}`);
   const keys = scopes.map((scope) => sql`${keyOf(tenantId, scope)}`);
   /** It would begin by itself: not a turn going on, nor a card that speaks. */
   const begins =
@@ -477,6 +628,21 @@ export async function calledOff(
             : moment(marksSince)
         })`,
   );
+  /*
+   * Its own conversation's card is among the marks; this is where it was sent out from another one. What was
+   * allowed is not taken back there: nobody has that turn go on with a word of their own, so it does, and
+   * they are asked again about the computer it is on now ({@link movedOff}).
+   */
+  if (
+    deviceId &&
+    !work.noComputer &&
+    (about === "waiting" || about === "running")
+  )
+    when(
+      "moved",
+      sql`exists (select 1 from ${choiceFor(tenantId, threadId)} choice
+        where choice.device <> ${deviceId} and choice.at >= ${moment(marksSince)})`,
+    );
   /*
    * A cancelled task, and one somebody else has now. What waits goes with every task of the conversation:
    * which of them it was for is not known. A step under way goes with its own only, and so does an answer:

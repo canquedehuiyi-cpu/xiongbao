@@ -756,6 +756,7 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
     private readonly deviceOf?: (
       agentId: string,
       taskRef?: string,
+      threadId?: string,
     ) => Promise<string | null>,
     coordination?: ReplicaRunCoordination,
     /**
@@ -1754,7 +1755,7 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
     // Stopped by now, it opens none of its own: no work is done, and the month is not charged for it.
     const card =
       this.board && !cardIsTaken && (adopted || !neverBegins(arriving))
-        ? Promise.resolve(this.deviceOf?.(agentId, cardRef))
+        ? Promise.resolve(this.deviceOf?.(agentId, cardRef, threadId))
             .catch(() => null)
             .then((deviceId) =>
               // biome-ignore lint/style/noNonNullAssertion: a board is set before any run is accepted here

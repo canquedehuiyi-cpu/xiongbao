@@ -239,7 +239,11 @@ export type ChannelDispatchDeps = {
    */
   workspaceFilesOf?: AutoDeliveryReader["workspaceFilesOf"];
   eventsPersisted?: AutoDeliveryReader["eventsPersisted"];
-  deviceIdOf?(agentId: string): Promise<string | null>;
+  deviceIdOf?(
+    agentId: string,
+    taskRef: undefined,
+    channelId: string,
+  ): Promise<string | null>;
   /**
    * F03：被派活的员工有没有模型可调（`models/run-credential.ts` 的 `modelNotConnected`）。返回错误就是没有：
    * 在排队、开卡（开卡即扣本月任务）之前拒绝，把它的中文原话作为 400 回给发消息的人。省略即不检查。
@@ -371,7 +375,10 @@ export function createChannelDispatch(deps: ChannelDispatchDeps) {
         channelId: channel.id,
         agentId: bot.id,
         text: payload.text,
-        deviceId: (await deps.deviceIdOf?.(bot.id).catch(() => null)) ?? null,
+        deviceId:
+          (await deps
+            .deviceIdOf?.(bot.id, undefined, channel.id)
+            .catch(() => null)) ?? null,
       });
       carded = true;
     } catch (error) {
@@ -560,7 +567,10 @@ export function createChannelDispatch(deps: ChannelDispatchDeps) {
         channelId: channel.id,
         agentId: bot.id,
         text: body.text,
-        deviceId: (await deps.deviceIdOf?.(bot.id).catch(() => null)) ?? null,
+        deviceId:
+          (await deps
+            .deviceIdOf?.(bot.id, undefined, channel.id)
+            .catch(() => null)) ?? null,
       });
       return { taskId, runId, queued: offered === "queued" };
     },

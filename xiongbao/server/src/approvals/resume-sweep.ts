@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { isOwnersMachineTool } from "@xiongbao/shared/local-tools";
 import { RUN_ENDED_EARLY, replyShown } from "@xiongbao/shared/run-stop";
 import {
   HeadlessToolSuspension,
@@ -8,7 +9,6 @@ import type { TurnRunner } from "@xiongbao/toolkit/run-turn";
 import { and, eq, isNull, sql } from "drizzle-orm";
 import { z } from "zod";
 import { headlessTurnRefusal } from "../admin/controls";
-import { ownerTenantOfBot } from "../agents/bot-owner";
 import type { AgentActor } from "../agents/profile-types";
 import { type AuditInitiator, carriedOnBy, goesOn } from "../audit";
 import { firingOfInitiator } from "../automations/initiator";
@@ -61,7 +61,12 @@ import {
   VOIDED_REASON,
 } from "../tenant/voided";
 import { workingFrom } from "../tenant/working-since";
-import { arrangementOf, calledOff, movedOff } from "../threads/called-off";
+import {
+  arrangementOf,
+  calledOff,
+  movedOff,
+  removedSince,
+} from "../threads/called-off";
 import { ASK_AGAIN_MS, conversationBusy } from "../threads/one-at-a-time";
 import { untilRecorded } from "../threads/stopped-runs";
 import { holdWhileWorking } from "../work/loop";
@@ -173,6 +178,32 @@ export type ResumablePipeline = {
 };
 
 /**
+ * Whether it is done on a computer of the person's, so that what they say about those is about it as well. With
+ * employees working on the deployment's computer (`workspace`), only some of their tools reach the person's.
+ */
+function onTheirComputer(
+  { toolRef, continuation }: ApprovalAction,
+  machine: "device" | "workspace" = "device",
+): boolean {
+  if (toolRef.startsWith("acp/")) return true;
+  // `approvalAction` strips `subject`, so real `host/` folder tools are told apart from a custom MCP
+  // connector named `host` (`mcp__host__*`) by `continuation.toolName` (`execute.ts`).
+  if (toolRef.startsWith("host/"))
+    return continuation?.toolName.startsWith("host_") === true;
+  return machine === "device"
+    ? toolRef.startsWith("computer_")
+    : isOwnersMachineTool(toolRef);
+}
+
+/** The computer of theirs it was approved for, where the approval names it (`onMachine` in computer/gateway.ts). */
+function approvedFor({ machine, target }: ApprovalAction): string | undefined {
+  if (machine) return machine;
+  // As an older server wrote it down.
+  const named = (target as { machine?: unknown } | null | undefined)?.machine;
+  return typeof named === "string" ? named : undefined;
+}
+
+/**
  * One pass of the approval resume loop: claim a decided approval, carry it out, and pick the waiting
  * turn back up — a responsibility run, a group conversation or a routine run — then tell the channel.
  *
@@ -193,6 +224,8 @@ export function createApprovalResumeTick(deps: {
   approvalOwner: string;
   /** Only for tests. */
   leaseMs?: number;
+  /** Where the employees' computer tools work: on their owner's own computer, or on the deployment's. */
+  machine?: "device" | "workspace";
   approvalService: ApprovalService;
   executeApprovedAction: ApprovalResumeDependencies["execute"];
   database: Database;
@@ -1134,16 +1167,8 @@ export function createApprovalResumeTick(deps: {
                             threadId: action.threadId,
                             runId: action.continuation?.runId,
                             turn: action.continuation?.initiator?.resumed?.turn,
-                            // `approvalAction` strips `subject`, so real `host/` folder tools are told apart from a
-                            // custom MCP connector named `host` (`mcp__host__*`) by `continuation.toolName` (`execute.ts`).
-                            noComputer:
-                              !/^(?:computer_|acp\/)/.test(action.toolRef) &&
-                              !(
-                                action.toolRef.startsWith("host/") &&
-                                action.continuation?.toolName.startsWith(
-                                  "host_",
-                                )
-                              ),
+                            noComputer: !onTheirComputer(action, deps.machine),
+                            deviceId: approvedFor(action),
                             by: arrangementOf(action.continuation?.initiator),
                           },
                           decidedAt,
@@ -1188,31 +1213,43 @@ export function createApprovalResumeTick(deps: {
                   threadId: action.threadId,
                 });
               },
-              validate: async (action, askedAt) => {
+              validate: async (action, askedAt, decidedAt) => {
+                const { actorId, threadId } = action;
+                const machine = approvedFor(action);
+                const before = (is: () => Promise<boolean>) =>
+                  machine ? runAsTenant(actorId, is) : false;
                 /*
-                 * Asked about one of their computers before they had the employee go on with another: the
+                 * Asked about one of their computers before they had its conversation go on with another: the
                  * one it names does nothing of that any more, whatever they answer. The Bot is told that
                  * it changed, and asks again where it is now. Which computer that is, is not asked here:
                  * the server may have started again since and know of no task's computer but this one.
                  */
-                const { machine, botId } = action;
-                // Whose computers they are, also where a colleague had asked the employee.
-                const owner =
-                  machine && (await ownerTenantOfBot(database, botId));
                 if (
-                  machine &&
-                  owner &&
-                  (await runAsTenant(owner, () =>
+                  await before(() =>
                     movedOff(
                       database,
-                      owner,
-                      { agentId: botId, deviceId: machine },
+                      actorId,
+                      { threadId, deviceId: machine as string },
                       askedAt,
+                    ),
+                  )
+                )
+                  throw new ApprovalRefusedError(
+                    "The approved action or resolved target has changed.",
+                  );
+                if (
+                  decidedAt &&
+                  (await before(() =>
+                    removedSince(
+                      database,
+                      actorId,
+                      machine as string,
+                      decidedAt,
                     ),
                   ))
                 )
                   throw new ApprovalRefusedError(
-                    "The approved action or resolved target has changed.",
+                    "批准以后，本人移除了批准时用的那台电脑，这个批准不再算数。",
                   );
                 return approvalService.validateReentry(action, () =>
                   executeApprovedAction(action),

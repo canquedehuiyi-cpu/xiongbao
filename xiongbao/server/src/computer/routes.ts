@@ -348,7 +348,19 @@ export function createComputerRoutes(
 
   routes.post("/:botId/snapshot", async (context) => {
     try {
-      return context.json(await gateway.snapshot(await seatOf(context)));
+      // Sent by a page that carries a task on after its person handed back; older ones send nothing.
+      const body: unknown = await context.req.json().catch(() => null);
+      const requestId =
+        body && typeof body === "object" && "requestId" in body
+          ? body.requestId
+          : undefined;
+      return context.json(
+        await gateway.snapshot(
+          await seatOf(context),
+          undefined,
+          typeof requestId === "string" ? requestId : undefined,
+        ),
+      );
     } catch (error) {
       return context.json(errorBody(error), statusFor(error));
     }

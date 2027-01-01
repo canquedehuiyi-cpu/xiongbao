@@ -198,6 +198,9 @@ export function memoryDeviceStore(options?: { now?: () => number }) {
       if (choose) await this.choose({ tenantId, deviceId });
       return "yes";
     },
+    async inConversation() {
+      return { uses: null, waiting: {} };
+    },
     async tenantForCode(code) {
       const wanted = code.trim().toUpperCase();
       if (!wanted) return null;
