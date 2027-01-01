@@ -77,7 +77,7 @@ export type PrivateShareInput = {
 };
 
 export type PrivateShareVerdict =
-  /** `decidedAt`: when its owner allowed it, this once or from then on, where it took them to. */
+  /** `decidedAt`: when its owner allowed it, where this very send is what they were asked about. */
   | { status: "allowed"; reason: string; decidedAt?: Date | undefined }
   | { status: "denied"; message: string }
   | {
@@ -143,14 +143,10 @@ export function createPrivateShareCheck(deps: {
         rule.effect === PRIVATE_SHARE_EFFECT &&
         rule.scope === scope,
     );
-    if (always)
-      return {
-        status: "allowed",
-        reason: "You always allow this.",
-        decidedAt: always.createdAt,
-      };
-
     const continuation = input.continuation ?? currentApprovalContext();
+    // Only a handoff asks when it was allowed.
+    if (always && (!continuation || input.audience.kind !== "handoff"))
+      return { status: "allowed", reason: "You always allow this." };
     if (!continuation)
       return {
         status: "denied",
@@ -205,8 +201,16 @@ export function createPrivateShareCheck(deps: {
           record.decision === "allow_always") &&
         !isVoided(record) &&
         record.decidedAt &&
-        now().getTime() - record.decidedAt.getTime() < ONCE_WINDOW_MS,
+        (always ||
+          now().getTime() - record.decidedAt.getTime() < ONCE_WINDOW_MS),
     );
+    // Said on another card, 「总是允许」 is no word about what this turn does.
+    if (always)
+      return {
+        status: "allowed",
+        reason: "You always allow this.",
+        decidedAt: recent?.decidedAt ?? undefined,
+      };
     if (recent)
       return {
         status: "allowed",
@@ -222,11 +226,7 @@ export function createPrivateShareCheck(deps: {
       };
     if (isVoided(request)) return { status: "denied", message: VOIDED_REASON };
     if (request.status !== "pending")
-      return {
-        status: "allowed",
-        reason: "You allowed this share.",
-        decidedAt: request.decidedAt ?? undefined,
-      };
+      return { status: "allowed", reason: "You allowed this share." };
     const message = `Waiting for permission to share private information with ${input.audience.label ?? scope}. Nothing was sent.`;
     return {
       status: "pending",
