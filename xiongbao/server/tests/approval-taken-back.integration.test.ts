@@ -893,6 +893,20 @@ for (const [how, leave, why = WHY.unsure] of [
     expect(here.continued).toHaveLength(1);
   });
 
+/** Paired before the choice was kept: several, and none said. They were approved for one all the same. */
+for (const to of ["old", "new"] as const)
+  test(`with several computers and none said, approved for an app on one, and they go on with ${to === "old" ? "that one: carried out" : "another: not done there"}`, async () => {
+    const here = await world(`none-said-${to}`);
+    const id = await here.approved(PERSON_INITIATOR, "local_app");
+    await settle(5);
+    await here.back.goesOn(to, true);
+    await here.turnComes(id, "workspace");
+    expect(here.sent).toEqual(to === "old" ? [{ command: COMMAND }] : []);
+    // Either way the turn goes on, and on the other one it is told that this was not done.
+    expect(here.continued).toHaveLength(1);
+    expect(here.said).toEqual([]);
+  });
+
 test("approved for an app on one computer, and another chosen in the settings: not done on that one, pressed on the card or not", async () => {
   for (const press of [false, true]) {
     const here = await world(`settings-${press}`);

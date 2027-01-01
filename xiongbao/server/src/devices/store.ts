@@ -784,12 +784,13 @@ export function createDeviceStore(
           const pairedAt = machines.find(
             (each) => each.deviceId === deviceId,
           )?.createdAt;
+          const inUse = computerInUse(machines, chosen)?.deviceId;
           const left = new Map<string, Left>();
           for (const { id, agentId } of asked) {
-            // One computer per person: an approval names the one it is for, and this press leaves none.
+            // One computer per person: an approval names the one it is for, and is refused on any other. Where
+            // none was in use, or this one was, the press leaves none.
             if (going.choose) {
-              if (computerInUse(machines, chosen)?.deviceId === deviceId)
-                left.set(id, "none");
+              if ((inUse ?? deviceId) === deviceId) left.set(id, "none");
               continue;
             }
             /*
