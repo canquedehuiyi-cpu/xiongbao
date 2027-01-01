@@ -299,6 +299,12 @@ for (const decision of ["allow_once", "allow_always"] as const)
       status: "allowed",
       decidedAt: new Date(decidedAt),
     });
+    // Anything else goes without asking as well, and is nothing they were asked about.
+    if (decision === "allow_always") {
+      const other = await shares("the guest list");
+      expect(other.status).toBe("allowed");
+      expect(other).toMatchObject({ decidedAt: undefined });
+    }
   });
 
 test("approve runs the held command exactly once, through the gateway, and the conversation continues with its result", async () => {
