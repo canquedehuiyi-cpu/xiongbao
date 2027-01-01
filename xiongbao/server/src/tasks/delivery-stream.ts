@@ -7,8 +7,10 @@
  */
 import type { BaseEvent, Message, RunAgentInput } from "@ag-ui/client";
 import { EventType } from "@ag-ui/client";
+import { REPLY_TO_GO_ON } from "@xiongbao/shared/turn-notices";
 import type { AskedTool } from "@xiongbao/toolkit/run-turn";
 import { askedPerson } from "../agents/ask-end";
+import { textOf } from "../agents/message-text";
 import { answerFailed } from "../learning/tool-outcome";
 import { COMPACTION_SUMMARY_CONTEXT } from "../threads/context-usage";
 import { acceptedDelivery } from "./delivery-end";
@@ -67,11 +69,16 @@ export const SUMMARISED_AWAY = "(summarised away)";
 /** 服务器为一张卡叫起的一轮，和本人在卡上回的话（`card-turns.ts`）：还是那件活。 */
 const SAME_CARD = /^(?:task-nudge|card-user):/;
 
+/** 叫员工接着上一轮做的话：「继续」按钮发的就是这两个字（`app/src/lib/channels/step-limit.ts`），自己打的也这样开头。 */
+const GO_ON =
+  /^(?:请|麻烦你?|你|那就?|好的?[，,]?)*(?:继续|接着|重试|再试|再来|重新)|^(?:go on|continue|retry|try again)\b/i;
+
 /**
  * 请本人来以前，为这件活叫过的工具：接着做的一轮带着整段对话，停下以前做过什么都在里面。
  *
  * 只有新交代的一件活才从头算。下面这些都不是新交代的，再往前看：员工问了一句、本人答的那句；催办和卡上的话；上一轮没说完
- * 就断了，再来一遍或者「继续」。分不清的多算一段：说成动过手，顶多请本人多看一眼。
+ * 就断了，或者服务器替它收了尾（重启、到点、次数用完），再说一句；「继续」「再试一次」，和同样的话再发一遍。分不清的多算一段：
+ * 说成动过手，顶多请本人多看一眼。
  */
 export function askedBeforeWait(
   messages: readonly Message[],
@@ -84,16 +91,24 @@ export function askedBeforeWait(
   /** 上一段说完了：最后是员工的一段话，不是工具，也没有在问本人。 */
   let finished = false;
   let questioned = false;
+  /** 本人为这件活说过的话。 */
+  let said = new Set<string>();
   for (const message of messages)
     if (message.role === "user") {
-      if (finished && !questioned && !SAME_CARD.test(message.id)) {
+      const words = textOf(message.content);
+      const goesOn =
+        SAME_CARD.test(message.id) || GO_ON.test(words) || said.has(words);
+      if (finished && !questioned && !goesOn) {
         asked = new Map();
+        said = new Set();
         begins = true;
       }
+      said.add(words);
       finished = questioned = false;
     } else if (message.role === "assistant") {
       const calls = message.toolCalls ?? [];
-      finished = calls.length === 0;
+      finished =
+        calls.length === 0 && !textOf(message.content).endsWith(REPLY_TO_GO_ON);
       for (const call of calls)
         asked.set(call.id, { name: call.function.name });
     } else if (message.role === "tool") {

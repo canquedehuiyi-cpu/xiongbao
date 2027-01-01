@@ -2650,7 +2650,10 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
     const here = [...(onTheirWay.get(threadId) ?? [])].filter(
       (note) => note.tenant === tenant,
     );
-    const runsHere = storeRunning(threadId) || entering(threadId);
+    const mine = new Set<string | undefined>([
+      ...(enteringRuns.get(threadId)?.keys() ?? []),
+      storeOf(threadId)?.currentRunId,
+    ]);
     const running = await this.isRunning({ threadId });
     await whenThreadPersisted(threadId);
     // Both columns hold their JSON as a string (the driver writes it so), or as itself.
@@ -2692,7 +2695,9 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
     ]);
     const seen = new Set([...inRuns, ...inThread].map(({ id }) => id));
     // What a turn of this process was given is known here (`here`); of another's only that it has begun.
-    const begunElsewhere = !runsHere && unrecorded.some(({ live }) => live);
+    const begunElsewhere = unrecorded.some(
+      ({ live, id }) => live && !mine.has(id) && !runIsLive(threadId, id),
+    );
     const arriving = ids.filter(
       (id) =>
         !seen.has(id) &&

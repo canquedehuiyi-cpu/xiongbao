@@ -51,6 +51,7 @@ import {
   groupTaskTemplates,
   intelligenceChannelMappings,
   signInRequests,
+  taskEvents,
   tasks,
   users,
   wakerGroupMembers,
@@ -671,7 +672,8 @@ async function start(
     ({ runId } = await pipeline.start({
       tenantId: id,
       templateId,
-      task: "整条流程",
+      // 整条流程要的，和第一步写的一样。
+      task: ask,
       initiatedBy: id,
     } as Parameters<typeof pipeline.start>[0]));
     await pipeline.advance({ tenantId: id, runId });
@@ -1243,6 +1245,15 @@ describe("活早就接下了、卡还在跟，他来了以后员工还没动手�
       expect(await followed({}, true, at(1))).toBe(true);
       expect(await followed({}, true, at(0))).toBe(false);
       expect(await followed({ threadId: "elsewhere" }, true)).toBe(false);
+      // 接下以后他又说了一句，叫起来的那一轮：卡上记着它，也是这件活的。
+      await database.insert(taskEvents).values({
+        tenantId: id,
+        taskId: first,
+        kind: "run_ended",
+        actor: "system",
+        detail: { runId: "later" },
+      });
+      expect(await followed({ runId: "later" })).toBe(true);
     });
   });
 

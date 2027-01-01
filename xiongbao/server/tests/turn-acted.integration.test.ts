@@ -10,8 +10,18 @@ import {
   ALREADY_WAITING,
   CUT_OFF_BEFORE_START,
   DECLINED_BY_PERSON,
+  NOT_RUN_WHILE_WAITING,
+  notRun,
+  WITHDRAWN_APPROVALS_OFF,
+  WITHDRAWN_RULE_ALLOWS,
 } from "@xiongbao/shared/approval-outcomes";
+import { NO_ANSWER_CAME } from "@xiongbao/shared/bot-prompt";
 import { PUT_TO } from "@xiongbao/shared/handoff-markers";
+import {
+  INTERRUPTED_NOTICE,
+  SEGMENTS_NOTICE,
+  timeUpNotice,
+} from "@xiongbao/shared/turn-notices";
 import { Glob } from "bun";
 import { eq } from "drizzle-orm";
 import { DEFERRED_TOOLS, TOOL_BRIEFS } from "../src/agents/prompt-slim";
@@ -200,8 +210,8 @@ test.each([
 );
 
 /**
- * 请本人来以前的对话：`人` 是一句交代或回答，`人:` 后面是这句话的编号开头；`说` 是员工把话说完了；别的是员工叫过的工具，
- * 冒号后面是它的答复，`没轮到` 是还没有答复。
+ * 请本人来以前的对话：`人` 是一句交代或回答，`人:` 后面是这句话的编号开头，`人说:` 后面是他的原话；`说` 是员工把话说完了，
+ * `说:` 后面是他的原话；别的是员工叫过的工具，冒号后面是它的答复，`没轮到` 是还没有答复。
  */
 const talked = (...turns: string[]): Message[] =>
   turns.flatMap((turn, at): Message[] => {
@@ -212,11 +222,18 @@ const talked = (...turns: string[]): Message[] =>
         {
           id: rest.length > 0 ? `${content}:${at}` : `${at}`,
           role: "user",
-          content: "说的话",
+          content: `第 ${at} 句话`,
         },
       ];
+    if (name === "人说") return [{ id: `${at}`, role: "user", content }];
     if (name === "说")
-      return [{ id: `${at}`, role: "assistant", content: "做好了" }];
+      return [
+        {
+          id: `${at}`,
+          role: "assistant",
+          content: rest.length > 0 ? content : "做好了。",
+        },
+      ];
     const call = {
       id: `${at}`,
       role: "assistant" as const,
@@ -249,6 +266,51 @@ test.each([
     "发过以后没说完就断了，再来一遍：还是同一件活",
     ["人", "mail_send", "人", "look"],
     true,
+  ],
+  ...[INTERRUPTED_NOTICE, SEGMENTS_NOTICE, timeUpNotice(25)].map(
+    (notice): [string, string[], boolean] => [
+      `发过以后这一轮停了，写着「${notice.slice(0, 12)}…」，他又说了一句`,
+      ["人", "mail_send", `说:${notice}`, "人", "look"],
+      true,
+    ],
+  ),
+  ...["继续", "继续。", "请继续", "接着做", "接着发完", "再试一次", "重试"].map(
+    (words): [string, string[], boolean] => [
+      `发过以后话说到一半就断了，他说「${words}」`,
+      [
+        "人",
+        "mail_send",
+        "说:已经发给华东三家了，接着",
+        `人说:${words}`,
+        "look",
+      ],
+      true,
+    ],
+  ),
+  [
+    "发过以后话说到一半就断了，同样的话再发一遍",
+    [
+      "人说:把报价发给三家客户",
+      "mail_send",
+      "说:已经发给华东三家了，接着",
+      "人说: 把报价发给三家客户 ",
+      "look",
+    ],
+    true,
+  ],
+  [
+    "说完了又另外交代一件，和更早那一件的话一样",
+    [
+      "人说:查一下天气",
+      "mail_send",
+      "说",
+      "人说:看看订单",
+      "look",
+      "说",
+      "人说:查一下天气",
+      "look",
+    ],
+    false,
   ],
   [
     "发过以后问了他一句，他答了：还是同一件活",
@@ -299,10 +361,21 @@ test.each([
   ["本人不批准，再来一遍会再问他一次", DECLINED_BY_PERSON, "not begun"],
   ["一样的还在等他批准", ALREADY_WAITING, "not begun"],
   ["停下时还没开始", CUT_OFF_BEFORE_START, "same again"],
-  ["还没轮到", "Not run: an earlier step is waiting", "same again"],
+  ["还没轮到", NOT_RUN_WHILE_WAITING, "same again"],
+  ["不用再问，撤回了", WITHDRAWN_APPROVALS_OFF, "same again"],
+  ["有规则允许了，撤回了", WITHDRAWN_RULE_ALLOWS, "same again"],
+  ["没等到答复，说不准", NO_ANSWER_CAME, "unclear"],
+  [
+    "话接着往下说了，它的答复一直没来，说不准",
+    // 网页补上的那一句（`app/src/lib/copilot/repair-history.ts` 的 `UNANSWERED`）。
+    notRun(
+      "no result came back for this call before the conversation moved on.",
+    ),
+    "unclear",
+  ],
   ["被规则挡下", "Refused. Not allowed here.", "same again"],
 ] as [string, string, GotTo][])(
-  "答复写明没有做的，不算动过手：%s",
+  "答复写明没有做的，不算动过手；说不准的算：%s",
   async (_, result, then) => {
     expect(await gotTo(database, [{ name: app("send"), result }])).toBe(then);
   },

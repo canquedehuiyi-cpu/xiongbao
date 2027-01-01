@@ -385,6 +385,37 @@ test("别的服务器上刚开跑、还没记下收到了什么：说它在路�
   expect(await ask(who, ["m"])).toEqual({ ...nothing, unclear: true });
 });
 
+test("这边正跑着一轮，别的服务器又刚收下一句：那一句说在路上，不说没收到", async () => {
+  const who = await person();
+  const first = said("查一下订单");
+  const turn = send(who, [first]);
+  await turn.agent.began.promise;
+  // 只有这边的一轮：没到的就是没到。
+  expect(await ask(who, ["m"])).toMatchObject({ running: true, arriving: [] });
+  const runId = randomUUID();
+  await runAsTenant(who.id, async () => {
+    await until(async () => {
+      const rows = await database
+        .select({ id: threads.id })
+        .from(threads)
+        .where(eq(threads.id, who.threadId));
+      return rows.length > 0;
+    });
+    await database
+      .insert(threadRuns)
+      .values({ id: runId, threadId: who.threadId, agentId: who.agentId });
+    await database.insert(threadRunLiveness).values({ runId });
+  });
+  expect(await ask(who, ["m"])).toMatchObject({
+    running: true,
+    unclear: false,
+    arriving: ["m"],
+  });
+  turn.agent.finish();
+  await turn.ended;
+  expect(await ask(who, ["m"])).toEqual(onItsWay("m"));
+});
+
 /** 真的走 `/api/runtime/agent/:id/run`，员工是一个真的地址，记下它被叫到的话。 */
 function page(who: Person) {
   const called: string[] = [];

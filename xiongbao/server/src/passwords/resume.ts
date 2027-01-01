@@ -157,11 +157,16 @@ export type WaitAnswer = {
   lastTry?: boolean;
 };
 
+/** The card had this run as one of its rounds: its own history says so, after the run has let go of it too. */
+const wasRoundOf = (runId: string) =>
+  sql`exists (select 1 from ${taskEvents} where ${taskEvents.taskId} = ${tasks.id} and ${taskEvents.detail}->>'runId' = ${runId})`;
+
 /**
  * The card of this work goes on by itself: its person is not to hand the work out anew. Only a card that is
  * nudged (`running`, `delivery-checker.ts`) and only this work's own, as the conversation may have others
- * that are followed: the one its run stands for, the one a round was started for, or the one it took on
- * (`tookOn`), which is the last that was taken on here before `until`.
+ * that are followed: the one its run stands for or was a round of (the card's own history has it), the one a
+ * round was started for, or the one it took on (`tookOn`), which is the last that was taken on here before
+ * `until`.
  */
 export async function stillFollowed(
   database: Database,
@@ -203,6 +208,7 @@ export async function stillFollowed(
               (ref) => ref !== undefined,
             ),
           ),
+          wasRoundOf(snapshot.runId),
           ...(round ? [sql`${tasks.id}::text = ${round}`] : []),
           ...(tookOn ? [inArray(tasks.id, lastTakenOn)] : []),
         ),
@@ -707,10 +713,7 @@ async function followedCard(
         eq(tasks.threadRef, threadId),
         eq(tasks.tracked, true),
         ne(tasks.status, "cancelled"),
-        or(
-          inArray(tasks.runRef, [runId, cardRef ?? runId]),
-          sql`exists (select 1 from ${taskEvents} where ${taskEvents.taskId} = ${tasks.id} and ${taskEvents.detail}->>'runId' = ${runId})`,
-        ),
+        or(inArray(tasks.runRef, [runId, cardRef ?? runId]), wasRoundOf(runId)),
       ),
     )
     .limit(1);

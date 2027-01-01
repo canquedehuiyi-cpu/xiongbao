@@ -3,6 +3,9 @@ import {
   ALREADY_WAITING,
   CUT_OFF_BEFORE_START,
   DECLINED_BY_PERSON,
+  NOT_RUN_WHILE_WAITING,
+  WITHDRAWN_APPROVALS_OFF,
+  WITHDRAWN_RULE_ALLOWS,
 } from "@xiongbao/shared/approval-outcomes";
 import { resultText } from "@xiongbao/shared/tool-result";
 import type { AskedTool } from "@xiongbao/toolkit/run-turn";
@@ -128,13 +131,18 @@ const opensWith =
 /** 没有做，可是已经问过本人：他不批准，或者一样的还在等他。再来一遍会再问他一次。 */
 const onlyPutToPerson = opensWith(DECLINED_BY_PERSON, ALREADY_WAITING);
 
-/** 答复写明一定没有做的：被拒的，问过本人没有做的，还没轮到、没有开始的。 */
+/**
+ * 答复写明一定没有做的：被拒的，问过本人没有做的，还没轮到、没有开始的，没问成就撤回的。一句一句列出来，不认「Not run:」这个
+ * 开头：网页替没等到答复的一步补的那句也这样开头，那一步可能已经做了。
+ */
 const surelyNotDone = opensWith(
   REFUSAL_MARKER,
   DECLINED_BY_PERSON,
   ALREADY_WAITING,
   CUT_OFF_BEFORE_START,
-  "Not run:",
+  NOT_RUN_WHILE_WAITING,
+  WITHDRAWN_APPROVALS_OFF,
+  WITHDRAWN_RULE_ALLOWS,
 );
 
 /**
