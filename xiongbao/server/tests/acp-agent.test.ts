@@ -1182,8 +1182,12 @@ describe("device_acp in the runtime", () => {
       context: async () => [],
     });
     try {
+      // Asked by its hirer, in whose tenant the runs below are.
       const employee = registeredAgentFromRow(
-        row({ deviceId: "laptop", harness: "codex", workdirRef: "fld_work" }),
+        row(
+          { deviceId: "laptop", harness: "codex", workdirRef: "fld_work" },
+          "tenant-a",
+        ),
       ) as RegisteredAgent;
       const model = { provider: "openai" as const, defaultModel: "gpt-5.5" };
       // Built where nobody's run marks itself asked for: the transport itself.

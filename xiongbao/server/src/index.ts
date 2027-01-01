@@ -45,6 +45,7 @@ import {
   externalTurnWaiting,
 } from "./agents/acp/delivery";
 import {
+  dropTurnsOutOfReach,
   externalEmployeesAmong,
   externalHirerOf,
   isExternalEmployee,
@@ -58,7 +59,7 @@ import {
 } from "./agents/acp/permissions";
 import { createAcpRelay } from "./agents/acp/relay";
 import { createExternalAgentRoutes } from "./agents/acp/routes";
-import { createAcpTurnStore } from "./agents/acp/turns";
+import { acpPromptOf, createAcpTurnStore } from "./agents/acp/turns";
 import {
   CoworkerUnavailableError,
   createActorAgentResolver,
@@ -107,6 +108,7 @@ import { isUnattended, runModeOf } from "./agents/run-mode";
 import { createRunSigner } from "./agents/run-signing";
 import {
   createRuntimeAgentLoader,
+  externalEmployeeOf,
   loadDeviceAcpEmployee,
 } from "./agents/runtime-agents";
 import { slimComputerGuidance } from "./agents/slim-guidance";
@@ -4122,6 +4124,30 @@ await startupLifecycle.run(async (startup) => {
 
   const routineAgentRunner: RunnerLike = localThreadRunner;
 
+  // Queued under a teammate's own name before that was refused: no computer ever takes these.
+  void dropTurnsOutOfReach(
+    database,
+    async ({ tenantId, agentId, threadId, turnId, prompt, text }) => {
+      const { runRef } = acpPromptOf({ prompt });
+      if (runRef)
+        await taskProjector.finished({
+          tenantId,
+          runRef,
+          failed: true,
+          onlyUnsettled: true,
+        });
+      return sayAsBot({
+        tenantId,
+        agentId,
+        threadId,
+        id: `acp-dropped-${turnId}`,
+        text,
+      });
+    },
+  ).catch((error: unknown) =>
+    console.error("work no computer takes could not be ended", error),
+  );
+
   /*
    * The computer tools a turn the server runs holds. One function for a group's turn and for a chat the
    * server carries on for the browser, so the two cannot drift: the tool list, the Bot's and the owner's
@@ -6261,12 +6287,8 @@ await startupLifecycle.run(async (startup) => {
    * A group's external employee, read in its hirer's frame whoever asked: a group member's own frame
    * need not see a private employee's row. Whose it is comes from `ownerTenantOfBot`.
    */
-  const externalEmployee = async (agentId: string) => {
-    const owner = await ownerTenantOfBot(database, agentId);
-    return owner
-      ? runAsTenant(owner, () => loadDeviceAcpEmployee(database, agentId))
-      : null;
-  };
+  const externalEmployee = (agentId: string) =>
+    externalEmployeeOf(database, agentId);
   const groupTurnRunner = routeExternalTurns({
     isExternal: async (agentId) => (await externalEmployee(agentId)) !== null,
     normal: createGroupTurnRunner(groupTurnOptions),

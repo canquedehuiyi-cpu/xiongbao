@@ -18,6 +18,7 @@
 import { createHash } from "node:crypto";
 import { type AuditStore, recordAuditEvent } from "../audit";
 import type { WorkQueue } from "../work/queue";
+import { outOfReach } from "./acp/external";
 import type { RunAssertion } from "./callback-token";
 import { BOT_PAUSED_REASON, botPauseReason } from "./lifecycle";
 import type { AgentProfileStore } from "./profile-store";
@@ -416,6 +417,18 @@ export function createHandoffDesk(options: {
           `You have not been given ${found.name} to hand work to. An administrator grants that.`,
         );
       }
+      // On its hirer's own computer, which this person's work never reaches: it would wait there for ever.
+      const unreachable =
+        found.externalRun &&
+        outOfReach(
+          {
+            name: found.name,
+            ownerUserId: found.ownerUserId,
+            runtime: found.externalRun.runtime,
+          },
+          from.actorId,
+        );
+      if (unreachable) return refuse(from, target, "out_of_reach", unreachable);
       // Paused by this person: say so now rather than queue a hop that will be dropped.
       const paused = await botPauseReason(from.actorId, found.id);
       if (paused) {
