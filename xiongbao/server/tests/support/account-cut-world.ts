@@ -119,7 +119,7 @@ export async function tearDown() {
     await database.delete(workItems).where(inArray(workItems.tenantId, made));
     await database.delete(users).where(inArray(users.id, made));
   });
-  // Left open, as in `parked-world.ts`: files that use this world may share one process on a CI shard.
+  // 连接不关：在同一个进程里跑的别的测试文件用的是同一份，关了它们就连不上。
 }
 
 export type Person = Awaited<ReturnType<typeof person>>;
