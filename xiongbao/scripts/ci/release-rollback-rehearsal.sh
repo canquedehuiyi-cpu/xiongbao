@@ -302,10 +302,12 @@ stop
 start "$R" "$NEW_IMAGE" "this tree starts on the restored volume"
 expect "every migration has run there too" "$FOLDER_LEDGER" "$(ledger)"
 expect "and the group is there" before-upgrade "$(person list "$EMAIL")"
-expect "revoked code reports unavailable via HTTP" unavailable "$(person pair-status "$EMAIL" TESTWXYZ)"
-expect "backup-live code invalidated by restore reports unavailable via HTTP" unavailable "$(person pair-status "$EMAIL" TESTKEEP)"
-expect "spent code reports used via HTTP" used "$(person pair-status "$EMAIL" TESTSPNT)"
-expect "live mint, status, cancel and replay cancel work on upgraded restored DB" revoked "$(person pair-check "$EMAIL")"
+# One sign-in for all four: the server takes three from one address in ten seconds.
+mapfile -t PAIRS < <(person pair-check "$EMAIL" TESTWXYZ TESTKEEP TESTSPNT)
+expect "revoked code reports unavailable via HTTP" unavailable "${PAIRS[0]-}"
+expect "backup-live code invalidated by restore reports unavailable via HTTP" unavailable "${PAIRS[1]-}"
+expect "spent code reports used via HTTP" used "${PAIRS[2]-}"
+expect "live mint, status, cancel and replay cancel work on upgraded restored DB" revoked "${PAIRS[3]-}"
 stop
 
 if [ "$FAILS" -ne 0 ]; then

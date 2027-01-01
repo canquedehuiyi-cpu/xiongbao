@@ -4,14 +4,16 @@
 //   bun scripts/ci/release-rollback-data.mjs sign-up <email>
 //   bun scripts/ci/release-rollback-data.mjs add <email> <group name>
 //   bun scripts/ci/release-rollback-data.mjs list <email>      # this person's group names, sorted, joined by a comma
-//   bun scripts/ci/release-rollback-data.mjs pair-status <email> <code>
-//   bun scripts/ci/release-rollback-data.mjs pair-check <email>
+//   bun scripts/ci/release-rollback-data.mjs pair-check <email> <code>...
+//       # the state of each code, then "revoked" for one made, looked at and cancelled here; a line for each
+//
+// Every run signs in, and the server takes three sign-ins from one address in ten seconds.
 //
 // The password comes from REHEARSAL_PASSWORD.
 import { agreedTerms } from "./sign-up-terms.mjs";
 
 const origin = "http://127.0.0.1:3772";
-const [verb, email, name] = process.argv.slice(2);
+const [verb, email, name, ...more] = process.argv.slice(2);
 const password = process.env.REHEARSAL_PASSWORD;
 if (!password || !email) throw new Error("an e-mail and REHEARSAL_PASSWORD");
 
@@ -77,15 +79,15 @@ if (verb === "sign-up") {
         .sort()
         .join(","),
     );
-  } else if (verb === "pair-status") {
-    if (!name) throw new Error("pair-status requires a code");
-    const { response, value } = await call("/api/devices/pair/status", {
-      cookie,
-      body: { code: name },
-    });
-    requireNoStore(response, "/api/devices/pair/status");
-    console.log(value.state);
   } else if (verb === "pair-check") {
+    for (const code of name ? [name, ...more] : []) {
+      const { response, value } = await call("/api/devices/pair/status", {
+        cookie,
+        body: { code },
+      });
+      requireNoStore(response, "/api/devices/pair/status");
+      console.log(value.state);
+    }
     await agreeIfNeeded();
     const minted = await call("/api/devices/pair", { cookie, body: {} });
     requireNoStore(minted.response, "/api/devices/pair");
