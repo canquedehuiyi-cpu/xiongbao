@@ -499,7 +499,7 @@ function Runs({
                 </ItemActions>
                 {run.waiting || run.error || run.replyText ? (
                   <ItemFooter className="min-w-0 flex-col items-stretch">
-                    {run.waiting && (
+                    {run.status === "waiting" && run.waiting && (
                       <p>
                         在等你
                         {run.waiting.kind === "question" ? "回答问题" : "批准"}
