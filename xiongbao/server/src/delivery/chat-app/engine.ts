@@ -1219,6 +1219,7 @@ export function createChatAppEngine<TCreds>(deps: ChatAppEngineDeps<TCreds>) {
               threadId: cancelled.threadRef,
               agentId: cancelled.agentId,
               runId: cancelled.runId,
+              runRef: cancelled.runRef,
             });
           }
           return {

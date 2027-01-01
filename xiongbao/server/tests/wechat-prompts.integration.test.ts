@@ -115,7 +115,11 @@ const router = createDeliveryRouter({
 
 /** 卡片对话里说的话（退回的原因、延期的答复）和停下的那一轮。 */
 const said: { tenantId: string; threadId: string; text: string }[] = [];
-const stopped: { threadId: string; runId: string | null }[] = [];
+const stopped: {
+  threadId: string;
+  runId: string | null;
+  runRef: string | null | undefined;
+}[] = [];
 const notices: { threadId: string; text: string }[] = [];
 const turns: CardTurns = {
   sendAsUser: async (tenantId, to, text) => {
@@ -123,7 +127,8 @@ const turns: CardTurns = {
     return { runId: `run-${randomUUID()}`, groupMessageId: null };
   },
   stopRound: async (_tenantId, round) => {
-    stopped.push({ threadId: round.threadId, runId: round.runId });
+    const { threadId, runId, runRef } = round;
+    stopped.push({ threadId, runId, runRef });
   },
   say: async (_tenantId, where, _event, groupText) => {
     notices.push({ threadId: where.threadId, text: groupText });
@@ -996,10 +1001,18 @@ describe("交付闭环：验收、退回、再催、延期、换人、取消", (
   test("逾期卡回「取消」：卡片取消", async () => {
     const t = await person("t1");
     const coder = await bot(t, "代码熊");
-    const { taskId } = await card(t, coder);
+    const { taskId, threadRef } = await card(t, coder);
+    const runRef = `run-${randomUUID()}`;
+    await asPerson(t, () =>
+      database.update(tasks).set({ runRef }).where(eq(tasks.id, taskId)),
+    );
     await asPerson(t, () => decisions.openOverduePrompt(t.userId, taskId));
     await deliver(t, "取消");
     expect((await cardRow(t, taskId))?.status).toBe("cancelled");
+    // 卡上没有挂着哪一轮，这件活开头的那一轮也一起停。
+    expect(stopped.filter((round) => round.threadId === threadRef)).toEqual([
+      { threadId: threadRef, runId: null, runRef },
+    ]);
     expect((await history(t, taskId)).map((e) => e.kind)).toContain(
       "cancelled",
     );

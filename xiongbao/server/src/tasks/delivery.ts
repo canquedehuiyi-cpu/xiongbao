@@ -424,6 +424,8 @@ export type Delivery = {
     threadRef: string | null;
     agentId: string | null;
     runId: string | null;
+    /** The run the work began with: an external employee may be at it still, with no round on the card. */
+    runRef: string | null;
   } | null>;
   /**
    * The person's answer to the coworker's 延期申请 (`POST /api/tasks/:id/extension`), only while the
@@ -518,6 +520,8 @@ export type Delivery = {
           agentId: string | null;
           threadRef: string | null;
           runId: string | null;
+          /** As in `cancelTask`. */
+          runRef: string | null;
         };
         title: string;
         criteria: string | null;
@@ -1385,6 +1389,7 @@ export function createDelivery(database: Database): Delivery {
               threadRef: tasks.threadRef,
               agentId: tasks.executorAgentId,
               runId: tasks.activeRunRef,
+              runRef: tasks.runRef,
             })
             .from(tasks)
             .where(openTracked(tenantId, taskId))
@@ -1582,6 +1587,7 @@ export function createDelivery(database: Database): Delivery {
               threadRef: tasks.threadRef,
               channelRef: tasks.channelRef,
               runId: tasks.activeRunRef,
+              runRef: tasks.runRef,
               status: tasks.status,
               title: tasks.title,
               criteria: tasks.criteria,
@@ -1683,6 +1689,7 @@ export function createDelivery(database: Database): Delivery {
               agentId: card.agentId,
               threadRef: card.threadRef,
               runId: card.runId,
+              runRef: card.runRef,
             },
             title: card.title,
             criteria: card.criteria,

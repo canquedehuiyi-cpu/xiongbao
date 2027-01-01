@@ -1275,7 +1275,7 @@ class AcpRun {
       if (this.ending) return this.finish([this.finished()]);
       if (this.left || this.config.claimed) return this.makeWay();
     }
-    this.cutShort(this.note("这件活已停止。"));
+    this.cutShort(this.workDone ? [] : this.note("这件活已停止。"));
   }
 
   /**

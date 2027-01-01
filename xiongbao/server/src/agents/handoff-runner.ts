@@ -157,6 +157,17 @@ const REAP_OLDER_THAN_MS = 24 * 60 * 60 * 1_000;
 /** When a hop is looked at again whose work ended only just now, and is being brought home (`alreadyAtIt`). */
 const SOON_MS = 15_000;
 
+/** Why work an external employee had from an earlier try goes no further, its person having paused it since. */
+const PAUSED_SINCE = "这件活停了，不会自己接着做。做没做完请先核对。";
+
+/** How a hop is given up on, for the work it was for (`givenUpAfter`). */
+export type GivenUp = {
+  /** The last of its tries was at that work here, as the hop was given up. */
+  atWork: boolean;
+  /** Work that is not over goes on, and is not said to have stopped. */
+  keepsOpen?: boolean;
+};
+
 /**
  * The queue's key of a hop's answer going home. Outside the run's fan-out prefix and keyed on the hop, for
  * the same two reasons as the notice of one that failed: a relay is not a Bot this run asked for, and one
@@ -226,17 +237,17 @@ export function createHandoffRunner(options: {
   }) => Promise<boolean>;
   /**
    * The same of a hop (`key`) that is given up (`why`), for the work of its tries (the runs `runIds`), which
-   * another server may have seen end too. `atWork`: the last of them was at it here as the hop was given up.
-   * `done`: that work was done all the same. `soon`: as for `alreadyAtIt`. False: nobody but the hop says what
-   * became of it.
+   * another server may have seen end too. `done`: that work was done all the same. `soon`: as for
+   * `alreadyAtIt`. `open`: it is not over, where that is to be left (`keepsOpen`). False: nobody but the hop says
+   * what became of it.
    */
   givenUpAfter?: (
     work: HandoffWork,
     runIds: string[],
     key: string,
     why: string,
-    at: { atWork: boolean },
-  ) => Promise<"said" | "done" | "soon" | false>;
+    how: GivenUp,
+  ) => Promise<"said" | "done" | "soon" | "open" | false>;
   /** The first wait after a busy conversation, doubled each time up to `BUSY_RETRY_MAX_MS`. */
   busyRetryFirstMs?: number;
   /**
@@ -356,14 +367,12 @@ export function createHandoffRunner(options: {
     key: string,
     tries: number,
     why: string,
-    atWork: boolean,
+    how: GivenUp,
   ) => {
     if (work.answerIn || tries === 0) return false;
     try {
       return (
-        (await givenUpAfter?.(work, runsOf(key, tries), key, why, {
-          atWork,
-        })) ?? false
+        (await givenUpAfter?.(work, runsOf(key, tries), key, why, how)) ?? false
       );
     } catch (failure) {
       console.warn("Could not bring home that a hop was stopped.", failure);
@@ -408,6 +417,29 @@ export function createHandoffRunner(options: {
         ms: Date.now() - startedAt,
       },
     });
+  };
+
+  /** Ends a hop that is given up (`why`) as what became of its work has it (`goesHome`). */
+  const givenUp = async (
+    report: HandoffRunReport,
+    work: HandoffWork,
+    item: { key: string; attempts: number },
+    why: string,
+    home: Awaited<ReturnType<typeof goesHome>>,
+    startedAt?: number,
+  ) => {
+    if (home === "soon") return lookedAtSoon(report, item);
+    if (home !== "done")
+      return notDelivered(report, work, item, why, startedAt);
+    // Nothing of it was stopped: it reads as the work it is.
+    await queue.finish({
+      kind: HANDOFF_KIND,
+      key: item.key,
+      owner,
+      reason: null,
+    });
+    report.delivered.push(work.toBotId);
+    await wasDelivered(work, startedAt ?? Date.now());
   };
 
   /**
@@ -461,23 +493,10 @@ export function createHandoffRunner(options: {
       item.key,
       atWork ? item.attempts : item.attempts - 1,
       why,
-      atWork,
+      { atWork },
     );
     if (home) {
-      if (home === "soon") await lookedAtSoon(report, item);
-      else if (home === "said")
-        await notDelivered(report, work, item, why, startedAt);
-      else {
-        // Nothing of it was stopped: it reads as the work it is.
-        await queue.finish({
-          kind: HANDOFF_KIND,
-          key: item.key,
-          owner,
-          reason: null,
-        });
-        report.delivered.push(work.toBotId);
-        await wasDelivered(work, startedAt ?? Date.now());
-      }
+      await givenUp(report, work, item, why, home, startedAt);
       return true;
     }
     const said = await sayStopped?.({
@@ -756,9 +775,20 @@ export function createHandoffRunner(options: {
               return;
             }
             if (paused) {
-              ours.delete(item.key);
-              await notDelivered(report, work, item, paused);
-              return;
+              // An external employee may have had it from an earlier try, whose server went: done or not, that
+              // is said. Waiting for its computer, it stays there, as all that waits does over a pause.
+              const home = await goesHome(
+                work,
+                item.key,
+                item.attempts - 1,
+                PAUSED_SINCE,
+                { atWork: false, keepsOpen: true },
+              );
+              if (home !== "open") {
+                ours.delete(item.key);
+                await givenUp(report, work, item, paused, home);
+                return;
+              }
             }
             // Queued before the person's 熊宝 account was cut, or its computer changed: it starts nothing,
             // now or later.

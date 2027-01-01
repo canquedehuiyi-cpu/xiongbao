@@ -1544,6 +1544,7 @@ describe("飞书入站派活、幂等去重、跨租户隔离、卡片审批与�
       threadId: string;
       agentId: string | null;
       runId: string | null;
+      runRef: string | null | undefined;
     }[] = [];
     const signer = createCardActionSigner("feishu-overdue-test-key");
     const taskRow = {
@@ -1647,6 +1648,7 @@ describe("飞书入站派活、幂等去重、跨租户隔离、卡片审批与�
           threadRef: "th_active_9",
           agentId: "bot-code",
           runId: "run_active_9",
+          runRef: "run_first_9",
         }),
       },
       turns: {
@@ -1658,6 +1660,7 @@ describe("飞书入站派活、幂等去重、跨租户隔离、卡片审批与�
             threadId: target.threadId,
             agentId: target.agentId,
             runId: target.runId,
+            runRef: target.runRef,
           });
         },
       },
@@ -1698,6 +1701,7 @@ describe("飞书入站派活、幂等去重、跨租户隔离、卡片审批与�
         threadId: "th_active_9",
         agentId: "bot-code",
         runId: "run_active_9",
+        runRef: "run_first_9",
       },
     ]);
     expect(cancelResp.card).toBeDefined();
