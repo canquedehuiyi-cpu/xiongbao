@@ -126,6 +126,7 @@ import {
   wakeUpTools,
 } from "./agents/wake-up";
 import { createApp } from "./app";
+import { answersInGroup } from "./approvals/answer";
 import { createDecisionWaits } from "./approvals/decision-waits";
 import { createApprovedActionExecutor } from "./approvals/execute";
 import { LEAVE_WITHIN_MS } from "./approvals/lines";
@@ -4241,9 +4242,14 @@ await startupLifecycle.run(async (startup) => {
   const routineIntelligence: ThreadPlatform = {
     ...createLocalThreadPlatform(localThreadRunner),
     // 问过本人的一步，结果没进对话的，不开页面的轮次从审批上补（`approvals/answer.ts`）。
-    stepAnswers: async ({ threadId, userId, calls }) =>
-      (await storedApprovals.stepAnswers?.(userId, threadId, calls)) ??
-      new Map(),
+    stepAnswers: async ({ threadId, userId, calls }) => {
+      const answers =
+        (await storedApprovals.stepAnswers?.(userId, threadId, calls)) ??
+        new Map<string, string | null>();
+      return answers.size && (await groupStore.isGroupThread?.(threadId))
+        ? answersInGroup(answers)
+        : answers;
+    },
   };
 
   const routineAgentRunner: RunnerLike = localThreadRunner;

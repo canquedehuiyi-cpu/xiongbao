@@ -9,7 +9,8 @@ import {
   WITHDRAWN_APPROVALS_OFF,
   WITHDRAWN_RULE_ALLOWS,
 } from "@xiongbao/shared/approval-outcomes";
-import { answerOf } from "../src/approvals/answer";
+import { VOIDED_REASON, VOIDED_STEP } from "@xiongbao/shared/voided-work";
+import { answerOf, answersInGroup } from "../src/approvals/answer";
 import type { ApprovalRecord } from "../src/approvals/types";
 import { PRIVATE_SHARE_EFFECT } from "../src/proactive/private-share";
 
@@ -107,4 +108,26 @@ test("a step turned away before it began says so, also where only the reason was
 test("a step that ended with nothing kept may have been done", () => {
   expect(answer({})).toBe(OUTCOME_UNKNOWN);
   expect(answer(failed(OUTCOME_UNKNOWN))).toBe(OUTCOME_UNKNOWN);
+});
+
+test("in a group nobody reads from an employee whose account was disabled", () => {
+  const said = [
+    VOIDED_REASON,
+    VOIDED_STEP,
+    "这个账号的访问权限已被收回，这一步没有执行。",
+  ].map((reason) => answer(failed(reason, null)) ?? "");
+  const told = answersInGroup(
+    new Map<string, string | null>([
+      ...said.map((text, n) => [`step-${n}`, text] as const),
+      ["sent", "Sent to a@example.com."],
+      ["open", null],
+    ]),
+  );
+  for (const [n, text] of said.entries()) {
+    expect(text).toMatch(/账号停用过|账号的访问权限/);
+    expect(told.get(`step-${n}`)).toStartWith("Not done: ");
+    expect(told.get(`step-${n}`)).not.toContain("账号");
+  }
+  expect(told.get("sent")).toBe("Sent to a@example.com.");
+  expect(told.get("open")).toBeNull();
 });

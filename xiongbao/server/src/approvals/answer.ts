@@ -8,6 +8,7 @@ import {
   WITHDRAWN_RULE_ALLOWS,
 } from "@xiongbao/shared/approval-outcomes";
 import { PRIVATE_SHARE_EFFECT } from "../proactive/private-share";
+import { forEveryone } from "../xiongbao-account/sign-in";
 import type { ApprovalRecord } from "./types";
 
 /** 叫员工再做一次的答案。 */
@@ -50,3 +51,14 @@ export function answerOf({
     return notDoneOnRecheck(content);
   return content;
 }
+
+/** 群里的一轮读到的答案：员工照着它回话，大家都看得见，所以不说谁的账号停用了。 */
+export const answersInGroup = (
+  answers: ReadonlyMap<string, string | null>,
+): Map<string, string | null> =>
+  new Map(
+    [...answers].map(([call, answer]) => [
+      call,
+      answer === null ? null : forEveryone(answer),
+    ]),
+  );
