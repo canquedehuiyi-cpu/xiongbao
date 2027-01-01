@@ -8,12 +8,22 @@ const LEAD = "In response to your question: ";
 export const answerToQuestion = (question: string, response: string) =>
   `${LEAD}${question.trim().replace(/\s*\n\s*\n/g, "\n")}\n\n${response}`;
 
-/** 分开 {@link answerToQuestion} 写的那一条；不是它写的就是 null。 */
+/**
+ * 分开 {@link answerToQuestion} 写的那一条；不是它写的就是 null。以前存下的那些，抄的问题里还留着空行：`asked` 是员工在这段
+ * 对话里问过的原话，对得上就照它分，不然问题的后半截会算成本人说的。
+ */
 export function splitAnswer(
   text: string,
+  asked: readonly string[] = [],
 ): { question: string; answer: string } | null {
-  const end = text.startsWith(LEAD) ? text.indexOf("\n\n") : -1;
+  if (!text.startsWith(LEAD)) return null;
+  const rest = text.slice(LEAD.length);
+  const lengths = asked
+    .map((question) => question.trim())
+    .filter((question) => question && rest.startsWith(`${question}\n\n`))
+    .map(({ length }) => length);
+  const end = lengths.length ? Math.max(...lengths) : rest.indexOf("\n\n");
   return end < 0
     ? null
-    : { question: text.slice(LEAD.length, end), answer: text.slice(end + 2) };
+    : { question: rest.slice(0, end), answer: rest.slice(end + 2) };
 }

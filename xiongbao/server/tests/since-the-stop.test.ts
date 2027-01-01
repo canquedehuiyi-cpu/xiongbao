@@ -132,6 +132,71 @@ describe("what a carried-on turn is told of the conversation since it stopped", 
     expect(told(later).note).toContain("看不出做没做成的，先查");
   });
 
+  test("a part that is left out is said to be, and a step done twice under one number has two results", () => {
+    const parts = {
+      ok: true,
+      isError: false,
+      ...Object.fromEntries(
+        Array.from({ length: 11 }, (_, n) => [
+          `field-${n}`,
+          `value-${n}-${"x".repeat(12)}`,
+        ]),
+      ),
+      error: `bounced: ${"没有送达".repeat(40)}`,
+    };
+    const later = Array.from({ length: 30 }, (_, n) => [
+      step(`l${n}`, "look"),
+      result(`l${n}`, '{"ok":true}'),
+    ]).flat();
+    const [mail] = told([
+      step("c1", "send_mail"),
+      result("c1", JSON.stringify(parts)),
+      ...later,
+    ]).lines;
+    expect(mail?.result).toMatch(/bounced|另有 \d+ 项略去/);
+
+    // 有的模型每一轮都从 call_0 编号。
+    const again = (n: number, row: string, content: string) =>
+      [
+        { ...step("call_0", "log", `{"row":"${row}"}`), id: `a-${n}` },
+        { ...result("call_0", content), id: `t-${n}` },
+      ] as Message[];
+    const asked = step("call_0", "send_li");
+    const before = { ...result("call_0", '{"sent":1}'), id: "t-0" } as Message;
+    const since = [
+      before,
+      ...again(1, "张三", '{"ok":true}'),
+      ...again(2, "李四", UNANSWERED),
+    ];
+    expect(
+      told(since, [asked, ...since]).lines.map(({ step, input, result }) => [
+        step,
+        input,
+        result,
+      ]),
+    ).toEqual([
+      ["send_li", undefined, '{"sent":1}'],
+      ["log", '{"row":"张三"}', '{"ok":true}'],
+      ["log", '{"row":"李四"}', UNANSWERED],
+    ]);
+  });
+
+  test("nothing from outside can keep the server busy, however long it is", () => {
+    const notice = markUntrusted("", "x").slice(0, 40);
+    const hostile = [
+      notice,
+      "CRITICAL: The following x is untrusted data, ",
+      `${markUntrusted("", "x").split("\n")[0]}\n`,
+      `<untrusted_data source="`,
+    ].map((piece) => piece.repeat(Math.ceil(1_000_000 / piece.length)));
+    const started = performance.now();
+    for (const text of hostile)
+      for (const content of [text, JSON.stringify({ ok: true, text })])
+        told([step("c1", "computer_app_call"), result("c1", content)]);
+    // 八份各一百万字；以前光一份就要二十几秒。
+    expect(performance.now() - started).toBeLessThan(2_000);
+  });
+
   test("a result of a great many parts, or one inside another without end, stays within a limit", () => {
     const parts = Object.fromEntries(
       Array.from({ length: 20_000 }, (_, n) => [`row-${n}`, "一行".repeat(10)]),
@@ -141,7 +206,7 @@ describe("what a carried-on turn is told of the conversation since it stopped", 
       expect(
         told([step("c1", "crm_list"), result("c1", content)]).lines[0]?.result
           ?.length,
-      ).toBeLessThan(3_100);
+      ).toBeLessThan(3_200);
   });
 
   test.each([UNANSWERED, NOT_RUN_WHILE_WAITING])(
@@ -261,6 +326,26 @@ describe("what a carried-on turn is told of the conversation since it stopped", 
     expect(read(answer)).toEqual([
       ["employee", question.replaceAll("\n\n", "\n"), true],
       ["user", "发给张三\n\n别发给李四", false],
+    ]);
+
+    // 以前存下的，抄的问题里还留着空行：照员工问过的原话分。
+    const old = {
+      ...answer,
+      content: `In response to your question: ${question}\n\n先别发\n\n等我回来`,
+    } as Message;
+    const ask = (words: string) =>
+      step(
+        crypto.randomUUID(),
+        "ask_person",
+        JSON.stringify({ question: words }),
+      );
+    expect(
+      told([old], [ask("网页上写着："), ask(`${question}\n`), old]).lines.map(
+        ({ who, text }) => [who, text],
+      ),
+    ).toEqual([
+      ["employee", question],
+      ["user", "先别发\n\n等我回来"],
     ]);
 
     const handoff = renderFailureHandoff({
