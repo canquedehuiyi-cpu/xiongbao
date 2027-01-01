@@ -1,3 +1,4 @@
+import { answerToQuestion } from "@xiongbao/shared/question-answer";
 import { and, desc, eq, isNull, sql } from "drizzle-orm";
 import { z } from "zod";
 import { questionPartSchema } from "../agents/escalation";
@@ -101,7 +102,7 @@ export const questionResponseMessage = (
 ) => ({
   id,
   role: "user" as const,
-  content: `In response to your question: ${question.question}\n\n${response}`,
+  content: answerToQuestion(question.question, response),
 });
 /** Answered once, and given back when the person's 熊宝 account was cut (`reopen.ts`). */
 const wasReopened = (payload: unknown): boolean =>

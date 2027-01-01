@@ -252,6 +252,9 @@ function harness(options: {
   const builtFor: { initiator: { kind: string; id?: string } }[] = [];
   const runTurn = createTurnRunner({
     admission: options.admission ?? serverTurnAdmission,
+    // 怎么写成一段话是服务器的事（since-the-stop.test.ts），这里只看交给它的是哪些。
+    sinceTheStop: ({ stoppedAt, since }) =>
+      JSON.stringify({ stoppedAt, since }),
     // biome-ignore lint/suspicious/noExplicitAny: narrow structural fakes, on purpose.
     intelligence: intelligence as any,
     // biome-ignore lint/suspicious/noExplicitAny: narrow structural fakes, on purpose.
@@ -1758,6 +1761,141 @@ describe("a turn picked up after the person decides one of several steps", () =>
       ["call_name", DECLINED_BY_PERSON],
       ["call_plant", NOT_RUN_WHILE_WAITING],
     ]);
+  });
+
+  describe("what happened in the conversation since the turn stopped", () => {
+    const before: HistoryRow[] = [
+      { id: "u1", role: "user", content: "Sign me up on this form." },
+      {
+        id: "a1",
+        role: "assistant",
+        content: "Let me fill them in.",
+        toolCalls: asked.map((id) => ({
+          id,
+          name: "computer_type",
+          args: "{}",
+        })),
+      },
+    ];
+    const since: HistoryRow[] = [
+      { id: "u2", role: "user", content: "Send the letter first." },
+      {
+        id: "a2",
+        role: "assistant",
+        toolCalls: [{ id: "call_letter", name: "send_letter", args: "{}" }],
+      },
+      {
+        id: "t2",
+        role: "tool",
+        toolCallId: "call_letter",
+        content: '{"sent":true}',
+      },
+    ];
+    const contextOf = async (
+      history: HistoryRow[],
+      snapshot: Partial<typeof continuation.snapshot> = {},
+      stepAnswers?: Parameters<typeof harness>[0]["stepAnswers"],
+    ) => {
+      const { run, calls } = harness({
+        continuation: {
+          ...continuation,
+          snapshot: { ...continuation.snapshot, ...snapshot },
+        },
+        history,
+        ...(stepAnswers ? { stepAnswers } : {}),
+      });
+      await run();
+      const { input } = calls.runs[0] as unknown as {
+        input: {
+          context: { description: string; value: string }[];
+          messages: { id: string; role: string }[];
+        };
+      };
+      return input;
+    };
+
+    test("is told to the turn beside its messages, which stay as they were", async () => {
+      const { context, messages } = await contextOf([...before, ...since]);
+      expect(context).toHaveLength(1);
+      expect(context[0]?.value).toContain("computer_type");
+      expect(context[0]?.value).toContain("Send the letter first.");
+      expect(context[0]?.value).toContain("send_letter");
+      expect(context[0]?.value).not.toContain("Sign me up on this form.");
+      expect(messages.map(({ id }) => id).slice(0, 2)).toEqual(["u1", "a1"]);
+      expect(messages.some(({ id }) => id === "u2" || id === "a2")).toBe(false);
+      expect(messages.at(-1)?.role).toBe("tool");
+    });
+
+    test("is not told when nothing did, and the answers of the steps beside it are not it", async () => {
+      const { context } = await contextOf([
+        ...before,
+        {
+          id: "t-email",
+          role: "tool",
+          toolCallId: "call_email",
+          content: '{"ok":true}',
+        },
+        { id: "t-name", role: "tool", toolCallId: "call_name", content: "" },
+      ]);
+      expect(context).toEqual([]);
+    });
+
+    test("is told anew from the first stop when the turn has stopped again, in place of what it was told then", async () => {
+      const later: HistoryRow[] = [
+        { id: "u3", role: "user", content: "And post it." },
+      ];
+      const first = {
+        id: "a0",
+        role: "assistant",
+        toolCalls: [{ id: "call_first", name: "computer_click", args: "{}" }],
+      } as HistoryRow;
+      const other = { description: "Something else", value: "kept" };
+      const { context } = await contextOf(
+        // 头一次停在 call_first；那以后本人说过话；接着说的那一轮又停在 call_email。
+        [
+          ...before.slice(0, 1),
+          first,
+          ...since.slice(0, 2),
+          ...before.slice(1),
+          ...since.slice(2),
+          ...later,
+        ],
+        {
+          context: [
+            other,
+            {
+              description:
+                "Said and done in this conversation since the step that waited (call_first)",
+              value: "the letter still waits",
+            },
+          ] as never,
+        },
+      );
+      expect(context).toHaveLength(2);
+      expect(context[0]).toEqual(other);
+      expect(context[1]?.description).toEndWith("(call_first)");
+      const { since: told } = JSON.parse(context[1]?.value ?? "") as {
+        since: { id: string; content?: string }[];
+      };
+      expect(told.map(({ id }) => id)).toEqual(["u2", "a2", "t2", "u3"]);
+      expect(told[2]?.content).toContain("sent");
+    });
+
+    test("a step of it that still waits is told as waiting", async () => {
+      const { context } = await contextOf(
+        [...before, ...since.slice(0, 2)],
+        {},
+        (calls) => new Map(calls.map((id) => [id, null])),
+      );
+      expect(context[0]?.value).toContain(NO_ANSWER_YET);
+    });
+
+    test("the stopped step is found by the last message both know when the conversation does not hold it", async () => {
+      const { context } = await contextOf([...before.slice(0, 1), ...since]);
+      expect(context[0]?.value).toContain("send_letter");
+      const unknown = await contextOf(since);
+      expect(unknown.context).toEqual([]);
+    });
   });
 
   test("a step answered before the turn stopped keeps its own answer", async () => {
