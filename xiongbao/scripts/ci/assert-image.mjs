@@ -113,6 +113,11 @@ async function scheduleRoutine() {
   return ok ? made.json.routine : null;
 }
 
+/** When the server last looked for due routines. */
+async function lastLook() {
+  return (await call("/api/routines")).json?.sweep?.lastSweptAt;
+}
+
 /**
  * The image runs it when it is due, with nothing outside the container to start it. No model is connected
  * here, so the run is usually recorded as skipped for that reason: what counts is that it was begun, on
@@ -127,8 +132,24 @@ async function firesByItself({ id, nextRunAt }) {
     if (runs.length && runs[0].status !== "running") break;
     await new Promise((resolve) => setTimeout(resolve, 1_000));
   }
+  // Once is only known when it has looked again and left it alone. A look is noted as it begins, so the
+  // second one after the run says that the first is over.
+  let looks = 0;
+  if (runs.length) {
+    let last = await lastLook();
+    const end = Date.now() + 120_000;
+    while (looks < 2 && Date.now() < end) {
+      await new Promise((resolve) => setTimeout(resolve, 1_000));
+      const now = await lastLook();
+      if (now && now !== last) {
+        looks += 1;
+        last = now;
+      }
+    }
+    runs = (await call(`/api/routines/${id}/runs`)).json?.runs ?? [];
+  }
   const { json } = await call("/api/routines");
-  const ok = runs.length === 1 && runs[0].source === "schedule";
+  const ok = looks === 2 && runs.length === 1 && runs[0].source === "schedule";
   const said = runs.map(({ source, status, error }) => ({
     source,
     status,
@@ -136,7 +157,7 @@ async function firesByItself({ id, nextRunAt }) {
   }));
   check(
     ok,
-    `the image ran the routine due at ${nextRunAt} by itself, once (${JSON.stringify(said)})`,
+    `the image ran the routine due at ${nextRunAt} by itself, once (after ${looks} more looks: ${JSON.stringify(said)})`,
   );
   check(
     json?.sweep?.working === true,

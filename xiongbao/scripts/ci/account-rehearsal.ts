@@ -770,13 +770,22 @@ async function rehearse() {
     newColumns.map((name) => name.split(".")[1] ?? ""),
   );
   say(`老用户有数据的表：${Object.keys(before).join("、")}`);
+  // routine_sweeps 不算老用户的：只有一行，记服务端上次看有没有到点的定时任务是什么时候。v0.2.28 从来不看，
+  // 新版一启动就看一遍。
   same(
-    "升级前后，老用户在每张表里的行一个字没变（不算新加的空列）",
+    "升级前后，老用户在每张表里的行一个字没变（不算新加的空列，和服务端自己记的 routine_sweeps）",
     [...new Set([...Object.keys(before), ...Object.keys(after)])].filter(
-      (name) => before[name] !== after[name],
+      (name) => name !== "routine_sweeps" && before[name] !== after[name],
     ),
     [],
   );
+  await until(
+    "没有人催，新版自己看过有没有到点的定时任务",
+    60,
+    async () => sql("SELECT count(*) FROM routine_sweeps;"),
+    (rows) => rows === "1",
+  );
+  say("ok - 没有人催，新版自己看过有没有到点的定时任务");
   same(
     "应用身份仍受行级隔离",
     sql(
