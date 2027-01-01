@@ -228,6 +228,12 @@ import { newId } from "../../lib/new-id";
 const JOIN_DEADLINE_MS = 1500;
 
 /**
+ * The same, for a turn known to be over that is joined for what it left. What was drawn stays on screen
+ * meanwhile, so a slow connection is waited for rather than taken for one that brought everything.
+ */
+const CATCH_UP_DEADLINE_MS = 8_000;
+
+/**
  * Whether the roster says a turn is running in this conversation now: one this tab started from a
  * chat it has since left, or work the server runs with no browser attached.
  */
@@ -296,6 +302,12 @@ const FOLLOW_SOON_MS = [1_000, 2_000];
  * says so before it sends it.
  */
 const LOOK_AFTER_MS = [0, 1_000, 2_000, 4_000];
+
+/**
+ * How long after the end of a turn begun elsewhere the server is asked once more. A message waiting behind it
+ * on the page that began it goes out first, and what waits here waits for that one too.
+ */
+const ONCE_MORE_AFTER_MS = 1_000;
 
 /**
  * How many times to join a turn begun elsewhere that the joining does not bring here. The server says it is
@@ -988,8 +1000,10 @@ export function ChannelChat({
   const followingRef = useRef<Following | null>(null);
   /** How many were followed so far. One may begin before the end of the last has been rendered. */
   const [timesFollowed, setTimesFollowed] = useState(0);
-  /** The connection went while the turn was being heard here, and the server has not answered since. */
+  /** The connection went while the turn was being heard here, or looked for, and the server has not answered since. */
   const [cutOff, setCutOff] = useState(false);
+  /** All of the turn followed is here, and it is only made sure that no other has begun behind it. */
+  const [ended, setEnded] = useState(false);
   /**
    * The messages that are waited for, and when each was sent. Once none is left that may have arrived, what
    * runs there is another turn.
@@ -1167,14 +1181,75 @@ export function ChannelChat({
   );
 
   /*
+   * A CONNECTION CAN GO WITHOUT A WORD: nothing more comes over it and nothing says so, and this screen would
+   * wait on it for good, with the turn long over. So while a run is on the wire and nothing is heard of it, the
+   * server is asked as it is for a turn lost sight of (`following`), and at once when the network is back. Told
+   * twice in a row that nothing is going on there, this screen lets the connection go: what was missed then
+   * comes as it does for any other connection that was lost.
+   *
+   * Only while it is quiet: a person's asking is limited, and a reply that streams needs none. Subscribed before
+   * the thread is joined, as the ones above are.
+   */
+  const letGo = useRef(false);
+  useEffect(() => {
+    let heardAt = 0;
+    /** The run has got to the server. Before that a message of this screen's own is only on its way there. */
+    let begun = false;
+    let asking = false;
+    let saidOver = 0;
+    const heard = () => {
+      heardAt = Date.now();
+      saidOver = 0;
+    };
+    const subscription = agent.subscribe?.({
+      onRunInitialized: () => {
+        begun = false;
+        heard();
+      },
+      onRunStartedEvent: () => {
+        begun = true;
+      },
+      onEvent: heard,
+    });
+    const ask = async () => {
+      if (asking || !agent.isRunning || (turnsRef.current > 0 && !begun))
+        return;
+      asking = true;
+      const answer = await askAfter(channel.id, new Map()).catch(
+        () => undefined,
+      );
+      asking = false;
+      if (!answer || !agent.isRunning) return;
+      saidOver = answer.idle ? saidOver + 1 : 0;
+      if (saidOver < 2) return;
+      letGo.current = true;
+      void agent.detachActiveRun();
+    };
+    const timer = setInterval(() => {
+      if (Date.now() - heardAt >= FOLLOW_EVERY_MS) void ask();
+    }, FOLLOW_EVERY_MS);
+    window.addEventListener("online", ask);
+    return () => {
+      subscription?.unsubscribe();
+      clearInterval(timer);
+      window.removeEventListener("online", ask);
+    };
+  }, [agent, channel.id]);
+
+  /*
    * Join the thread: its history is replayed onto the agent, and a turn still going there is streamed in
    * until it is over. What opening the conversation does, and what a screen that lost a turn does again, so
    * that both come to show the same.
    */
   const joinThread = useCallback(
-    async (answering: () => boolean, onAnswering = () => {}) => {
+    async (
+      answering: () => boolean,
+      onAnswering = () => {},
+      deadline = JOIN_DEADLINE_MS,
+    ) => {
       // Before the connect: it is handed the subscribers the agent has when it starts.
       const lastRun = followLastRun(agent);
+      letGo.current = false;
       streamActivity.replaying();
       let joined: "connected" | "deadline" = "deadline";
       try {
@@ -1184,7 +1259,7 @@ export function ChannelChat({
           connect: whileObserved(agent, () =>
             copilotCore.connectAgent({ agent }),
           ),
-          deadline: afterMs(JOIN_DEADLINE_MS),
+          deadline: afterMs(deadline),
           detach: () => agent.detachActiveRun(),
           /*
            * A Bot still answering keeps the join, which streams the rest of its reply in. Heard from
@@ -1219,14 +1294,16 @@ export function ChannelChat({
         stageTracker.lost();
         setCutOff(true);
       }
+      /** It did not come to its end, by itself or because it was ended here: what it brought may stop anywhere. */
+      const broken = joined === "deadline" || letGo.current || lastRun.broken();
       return {
         lost,
-        broken: lastRun.broken(),
+        broken,
         /*
          * The last run failed, so say so again, as the turn did when it failed. Only from a replay
          * that finished: one ended at the deadline may stop short of the run that answered.
          */
-        failure: joined === "connected" ? lastRun.failure() : null,
+        failure: broken ? null : lastRun.failure(),
       };
     },
     [copilotCore, agent, streamActivity, stageTracker],
@@ -1633,12 +1710,21 @@ export function ChannelChat({
         const going = () =>
           onScreen.current && !occupied() && rosterTurns(channel.id).length > 0;
         if (!going()) return;
+        let cut = false;
         const running = await askAfter(channel.id, new Map()).then(
           ({ idle }) => !idle,
-          () => undefined,
+          // Cut off, or asked too often for now: no answer, so the roster is believed until there is one, and
+          // what is said meanwhile waits for it. Turned down is an answer: there is nothing here to follow.
+          (error) => {
+            cut = isUnheard(error);
+            return cut || httpStatusOfError(error) === 429;
+          },
         );
         if (!going()) return;
-        if (running) return follow("elsewhere");
+        if (running) {
+          follow("elsewhere");
+          return setCutOff(cut);
+        }
       }
     } finally {
       looking.current = false;
@@ -1798,16 +1884,18 @@ export function ChannelChat({
       joiningAgain.current = true;
       setHeld(drawn);
       const from = Date.now();
+      const deadline = running ? JOIN_DEADLINE_MS : CATCH_UP_DEADLINE_MS;
       try {
-        const joined = await joinThread(() => running);
+        const joined = await joinThread(() => running, undefined, deadline);
         // Left alone past the deadline, it was carrying the turn.
-        const carried = Date.now() - from >= JOIN_DEADLINE_MS;
+        const carried = Date.now() - from >= deadline;
         const { messages } = agentRef.current;
+        const brought = bringsMore(messages, drawn);
         const asked = drawn.findLast(({ role }) => role === "user")?.id;
         // Cut short, or brought only the turns before this one: what was drawn stays.
         if (
           running || joined.broken
-            ? !bringsMore(messages, drawn)
+            ? !brought
             : asked !== undefined && !messages.some(({ id }) => id === asked)
         )
           agentRef.current.setMessages(drawn);
@@ -1826,7 +1914,7 @@ export function ChannelChat({
           runErrored.current =
             failure !== null || unheardError.current !== null;
         }
-        return { ...joined, carried };
+        return { ...joined, carried, brought };
       } finally {
         joiningAgain.current = false;
         setHeld(null);
@@ -1840,6 +1928,8 @@ export function ChannelChat({
       let behind = true;
       /** How many times it would not be joined, with the turn over. */
       let unread = 0;
+      /** The server has been asked once more since the turn was over: see `ONCE_MORE_AFTER_MS`. */
+      let askedOnceMore = false;
       for (let tries = 0; !over; tries += 1) {
         // A turn of this screen's own is on its way out, or the thread is being joined already.
         const busy = turnsRef.current > 0 || agentRef.current.isRunning;
@@ -1853,6 +1943,7 @@ export function ChannelChat({
             );
         if (over) return;
         if (answer) {
+          setCutOff(false);
           onSettled(answer);
           if (followingRef.current === null) return;
         }
@@ -1861,11 +1952,23 @@ export function ChannelChat({
             behind = (await joinAgain(false)).broken;
             if (over) return;
           }
+          if (
+            !behind &&
+            !askedOnceMore &&
+            followingRef.current === "elsewhere"
+          ) {
+            askedOnceMore = true;
+            setEnded(true);
+            await pause(ONCE_MORE_AFTER_MS);
+            continue;
+          }
           // Not to be joined twice over, though the server answers: it is read then, not waited for.
           if (!behind || answer === CONVERSATION_GONE || ++unread > 1)
             return caughtUpRef.current(!behind);
         } else if (answer) {
           behind = true;
+          askedOnceMore = false;
+          setEnded(false);
           const elsewhere = followingRef.current === "elsewhere";
           // One that is still on its way has nothing to join yet.
           if (
@@ -1874,13 +1977,13 @@ export function ChannelChat({
           ) {
             const joined = await joinAgain(true);
             if (over) return;
-            if (joined.carried) {
-              misses = 0;
-              tries = 0;
-            }
+            if (joined.carried) tries = 0;
+            // A turn over in a moment is brought whole, and nothing is carried.
+            if (joined.carried || joined.brought) misses = 0;
             if (!joined.broken && !joined.lost) {
               behind = !joined.carried;
-              if (!joined.carried) misses += 1;
+              setEnded(joined.carried);
+              if (!joined.carried && !joined.brought) misses += 1;
               // Over by now, most likely.
               if (misses < 2) continue;
             }
@@ -1892,6 +1995,7 @@ export function ChannelChat({
     return () => {
       over = true;
       wake();
+      setEnded(false);
       window.removeEventListener("online", now);
     };
   }, [isFollowing, timesFollowed, channel.id, onSettled, joinThread]);
@@ -2815,8 +2919,11 @@ export function ChannelChat({
     carryingOn ||
     following !== null;
   /** Whether the server speaks of a turn now. Until it has, or while it cannot, there is none to draw or stop. */
-  const followed = following !== null && following !== "lost" && !cutOff;
-  const followedNote = followingWords(following, cutOff, botName);
+  const followed =
+    following !== null && following !== "lost" && !cutOff && !ended;
+  const followedNote = ended
+    ? null
+    : followingWords(following, cutOff, botName);
   const openStep = leftOn === null ? undefined : openStepOf(agent.messages);
   const left =
     !openStep ||

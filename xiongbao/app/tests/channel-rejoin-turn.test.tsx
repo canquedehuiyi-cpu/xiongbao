@@ -17,6 +17,7 @@ import { GlobalRegistrator } from "@happy-dom/global-registrator";
 import { type InfiniteData, QueryClientProvider } from "@tanstack/react-query";
 import { act, cleanup, render, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { RUN_ENDED_EARLY } from "@xiongbao/shared/run-stop";
 import { z } from "zod";
 import { ChannelChat } from "@/components/channels/channel-chat";
 import { authKeys } from "@/lib/auth/queries";
@@ -71,6 +72,10 @@ let runs: RunAgentInput[] = [];
 let connects = 0;
 let stops = 0;
 let asks = 0;
+/** 问的次数，没问到的也算；问了不给答案，只给这个状态；答过「没有在跑」以后服务器上接着发生的事。 */
+let tried = 0;
+let turnsDown: number | null = null;
+let onIdle: (() => void) | null = null;
 /** 这一轮在另一台服务器上跑：接过去只有它以前的历史，一放完就关。 */
 let elsewhereServer = false;
 /** 服务器不收这一句：前一件还在做。 */
@@ -87,6 +92,12 @@ let joinFails = false;
 let stored: Message[] = [];
 /** 接过来以后历史要等一会儿才到：给了就等它。 */
 let historyAfter: Promise<void> | undefined;
+/** 接过去的请求，等它放行才有回音，按次序一次一个：没有的就马上答。 */
+let connectAfter: (Promise<void> | undefined)[] = [];
+/** 网慢：每一次接过去都晚这么久才有回音。 */
+let connectTakesMs = 0;
+/** 发一句，请求还在路上。 */
+let runAfter: Promise<void> | undefined;
 let originalFetch: typeof fetch;
 
 function stream(open: (stream: Stream) => unknown): Response {
@@ -136,6 +147,8 @@ const goOnline = () => {
   online = true;
   window.dispatchEvent(new Event("online"));
 };
+/** 正在放的流不再来东西，也不报错、不关上；别的请求都通。 */
+const goQuiet = () => streams.clear();
 /** 一段话，或者一段话的开头、后面的。 */
 const say = (messageId: string, text: string, part: "all" | "open" | "more") =>
   emit(
@@ -203,6 +216,7 @@ beforeAll(() => {
         "http://localhost",
       );
       const { pathname } = url;
+      if (pathname.endsWith("/taken")) tried += 1;
       if (!online) throw new TypeError("Failed to fetch");
       if (pathname === "/api/agents")
         return NativeResponse.json({ agents: [] });
@@ -230,6 +244,8 @@ beforeAll(() => {
       if (pathname.endsWith("/connect")) {
         connects += 1;
         if (joinFails) throw new TypeError("Failed to fetch");
+        await connectAfter.shift();
+        await new Promise((resolve) => setTimeout(resolve, connectTakesMs));
         return stream(async (one) => {
           one.send({ type: "MESSAGES_SNAPSHOT", messages: [] });
           await historyAfter;
@@ -245,6 +261,7 @@ beforeAll(() => {
           input instanceof Request ? input : new Request(url, init);
         const body = RunAgentInputSchema.parse(await request.json());
         runs.push(body);
+        await runAfter;
         if (losesIt) {
           losesIt();
           throw new TypeError("Failed to fetch");
@@ -265,6 +282,11 @@ beforeAll(() => {
       }
       if (pathname.endsWith("/taken")) {
         asks += 1;
+        if (turnsDown !== null)
+          return NativeResponse.json(
+            { error: "核对过于频繁，请稍后再试。" },
+            { status: turnsDown },
+          );
         const { ids } = JSON.parse(String(init?.body)) as { ids: string[] };
         const known = log.flatMap(
           (event) =>
@@ -277,8 +299,10 @@ beforeAll(() => {
             !known.includes(id) &&
             onItsWay?.messages.some((message) => message.id === id),
         );
+        const going = running !== null || preparing || arriving.length > 0;
+        if (!going) queueMicrotask(() => onIdle?.());
         return NativeResponse.json({
-          running: running !== null || preparing || arriving.length > 0,
+          running: going,
           taken: ids.filter((id) => known.includes(id)),
           arriving,
           unclear: false,
@@ -327,6 +351,12 @@ beforeEach(() => {
   online = true;
   elsewhereServer = false;
   historyAfter = undefined;
+  connectAfter = [];
+  connectTakesMs = 0;
+  runAfter = undefined;
+  tried = 0;
+  turnsDown = null;
+  onIdle = null;
   refuses = null;
   onItsWay = null;
   preparing = false;
@@ -968,7 +998,8 @@ test("别处开的一轮还在准备，接过去是空的：过一会儿再接�
     endRun();
     rosterSays(false);
   });
-  await waitFor(() => expect(stopButton(page)).toBeNull(), { timeout: 4_000 });
+  // 接上以后一下子就做完了：听完了就放开，不当作又没接到，再等 4 秒。
+  await waitFor(() => expect(stopButton(page)).toBeNull(), { timeout: 2_500 });
 }, 25_000);
 
 test("一句没送到，这时别处正好开着一轮：这一句列成没发出去，那一轮照样跟上", async () => {
@@ -1032,4 +1063,285 @@ test("话没送到就断了：服务器上没有这一轮，列成没发出去�
   expect(page.queryByText(/小熊还在做/)).toBeNull();
   await settleReactWork();
   expect(runs).toHaveLength(0);
+}, 20_000);
+
+/** 浏览器说网络好了，这一页马上问了一次：不等到下一次该问的时候（4 秒）。 */
+async function asksAtOnce() {
+  const before = tried;
+  window.dispatchEvent(new Event("online"));
+  await waitFor(() => expect(tried).toBeGreaterThan(before), {
+    timeout: 2_500,
+  });
+  // 答案也到了。
+  await settleReactWork();
+}
+/** 接上以后过了 1.5 秒的时限，这条连接就一直留着，听到那一轮完。 */
+const pastTheDeadline = () =>
+  new Promise((resolve) => setTimeout(resolve, 1_700));
+
+test("接回来的连接悄悄没声了：问到它做完就放开，缺的补上，排队的话发出去", async () => {
+  const page = await halfway();
+  await act(async () => goOffline());
+  await rejoined(page);
+  await type(page, "做完告诉我", "排队发送");
+  goQuiet();
+  finish();
+  await page.findByText("两封都写好了。", undefined, { timeout: 25_000 });
+  expect(page.queryByRole("alert")).toBeNull();
+  await waitFor(() => expect(runs).toHaveLength(2), { timeout: 10_000 });
+  expect(asked(runs[1])?.slice(-2)).toEqual(["写两封信", "做完告诉我"]);
+  await act(async () => endRun());
+}, 60_000);
+
+test("没断过线，连接悄悄没声了：一样放开、补上，不说没发出去，也不再发一遍", async () => {
+  const page = await halfway();
+  goQuiet();
+  // 还在做的时候问几次都不动它：一步要做很久，本来就没有新东西。
+  for (let times = 0; times < 3; times += 1) await asksAtOnce();
+  expect(connects).toBe(1);
+  expect(stopButton(page)).toBeTruthy();
+  finish();
+  // 只说一次做完了还不算，可能最后几个字还在路上。
+  await asksAtOnce();
+  expect(connects).toBe(1);
+  await asksAtOnce();
+  await page.findByText("两封都写好了。", undefined, { timeout: 15_000 });
+  await page.findByText(/第二封\.txt/);
+  await waitFor(() => expect(stopButton(page)).toBeNull(), { timeout: 5_000 });
+  expect(seen(page)).not.toMatch(/没等到|没有发出去|网络断了/);
+  expect(page.getAllByText("写两封信")).toHaveLength(1);
+  expect(runs).toHaveLength(1);
+}, 40_000);
+
+test("早就开着的页面接上别处的一轮，连接悄悄没声了：也放开，排队的话发出去", async () => {
+  const page = await open();
+  begunElsewhere();
+  await act(async () => rosterSays(true));
+  await waitFor(() => expect(streams.size).toBe(1), { timeout: 4_000 });
+  await page.findByText("电脑上派的活");
+  await type(page, "手机上加的一句", "排队发送");
+  goQuiet();
+  await act(async () => {
+    say("pc-1", "做完了。", "all");
+    endRun();
+    rosterSays(false);
+  });
+  await asksAtOnce();
+  await asksAtOnce();
+  await page.findByText("做完了。", undefined, { timeout: 15_000 });
+  await waitFor(() => expect(runs).toHaveLength(1), { timeout: 10_000 });
+  expect(asked(runs[0])?.slice(-2)).toEqual(["电脑上派的活", "手机上加的一句"]);
+  await act(async () => endRun());
+}, 40_000);
+
+test("接过去的请求一直没有回音，那一轮做完了：不当作都接到了，再接一次补上", async () => {
+  const page = await halfway();
+  await act(async () => goOffline());
+  connectAfter = [new Promise(() => {})];
+  await act(async () => goOnline());
+  await waitFor(() => expect(connects).toBe(2), { timeout: 4_000 });
+  await pastTheDeadline();
+  finish();
+  await asksAtOnce();
+  await asksAtOnce();
+  await page.findByText("两封都写好了。", undefined, { timeout: 15_000 });
+  await page.findByText(/第二封\.txt/);
+  expect(runs).toHaveLength(1);
+}, 40_000);
+
+test("自己的一句还在去服务器的路上：服务器说没有在跑，不当成做完了", async () => {
+  const page = await open();
+  let arrive = () => {};
+  runAfter = new Promise((resolve) => {
+    arrive = resolve;
+  });
+  await type(page, "写两封信");
+  await waitFor(() => expect(runs).toHaveLength(1));
+  for (let times = 0; times < 3; times += 1) {
+    window.dispatchEvent(new Event("online"));
+    await settleReactWork();
+  }
+  arrive();
+  await waitFor(() => expect(streams.size).toBe(1));
+  await act(async () => {
+    say("step-1", "两封都写好了。", "all");
+    endRun();
+  });
+  await page.findByText("两封都写好了。");
+  expect(connects).toBe(1);
+}, 20_000);
+
+test("字一直在来的时候不去问服务器：问得多了，别的对话就问不到了", async () => {
+  const page = await halfway();
+  const before = tried;
+  const until = Date.now() + 5_000;
+  while (Date.now() < until) {
+    await act(async () =>
+      emit({ type: "TEXT_MESSAGE_CONTENT", messageId: "step-2", delta: "写" }),
+    );
+    await new Promise((resolve) => setTimeout(resolve, 200));
+  }
+  expect(tried).toBe(before);
+  await act(async () => finish());
+  await page.findByText("两封都写好了。");
+}, 30_000);
+
+test("网慢，断着的时候它限流停下了：接过去的请求晚 2.5 秒才有回音，原因和本轮产物照样出来", async () => {
+  const page = await halfway();
+  await act(async () => goOffline());
+  await page.findByText(CUT);
+  produced("/workspace/第一封.txt");
+  emit({ type: "RUN_ERROR", message: "模型限流了，请稍后再试。" });
+  running = null;
+  connectTakesMs = 2_500;
+  await act(async () => goOnline());
+  await page.findByText(
+    /模型限流了，请稍后再试。这一轮员工已经开始了/,
+    undefined,
+    { timeout: 20_000 },
+  );
+  await page.findByText(/第一封\.txt/);
+  expect(runs).toHaveLength(1);
+}, 40_000);
+
+test("断着的时候它做完了，第一次接过去没有回音：不当作接全了，再接一次", async () => {
+  const page = await halfway();
+  await act(async () => goOffline());
+  await page.findByText(CUT);
+  finish();
+  connectAfter = [new Promise(() => {})];
+  await act(async () => goOnline());
+  await page.findByText("两封都写好了。", undefined, { timeout: 25_000 });
+  await page.findByText(/第二封\.txt/);
+  expect(connects).toBe(3);
+  expect(runs).toHaveLength(1);
+}, 50_000);
+
+test("断得久，问得稀了：浏览器说网络好了就马上问，不等下一次", async () => {
+  const page = await open();
+  begunElsewhere();
+  await act(async () => rosterSays(true));
+  await waitFor(() => expect(streams.size).toBe(1), { timeout: 4_000 });
+  await act(async () => goOffline());
+  // 马上、1 秒、2 秒，再往后每 4 秒一次。
+  const before = tried;
+  await waitFor(() => expect(tried).toBe(before + 4), { timeout: 20_000 });
+  await act(async () => goOnline());
+  await waitFor(() => expect(streams.size).toBe(1), { timeout: 2_500 });
+  await act(async () => {
+    endRun();
+    rosterSays(false);
+  });
+  await waitFor(() => expect(stopButton(page)).toBeNull(), { timeout: 5_000 });
+}, 40_000);
+
+test("刚听说别处开工就断了网：说明白，这时说的话排队；连上就跟上那一轮，不掐断它", async () => {
+  const page = await open();
+  online = false;
+  await act(async () => rosterSays(true));
+  await page.findByText(CUT);
+  expect(stopButton(page)).toBeNull();
+  await type(page, "手机上加的一句", "排队发送");
+  // 连上的时候那一轮还在准备：问到了，就不再说网络断了。
+  preparing = true;
+  await act(async () => goOnline());
+  await page.findByText("小熊正在忙，做完会出现在这里。", undefined, {
+    timeout: 4_000,
+  });
+  expect(stopButton(page)).toBeTruthy();
+  begunElsewhere();
+  preparing = false;
+  await page.findByText("电脑上派的活", undefined, { timeout: 8_000 });
+  expect(runs).toHaveLength(0);
+  await act(async () => {
+    endRun();
+    rosterSays(false);
+  });
+  await waitFor(() => expect(runs).toHaveLength(1), { timeout: 10_000 });
+  expect(asked(runs[0])?.slice(-2)).toEqual(["电脑上派的活", "手机上加的一句"]);
+  await act(async () => endRun());
+}, 40_000);
+
+test("刚听说别处开工，服务器嫌问得太多、暂时不答：话也先排着，不说网络断了；答了没有在跑就发出去", async () => {
+  const page = await open();
+  turnsDown = 429;
+  await act(async () => rosterSays(true));
+  await page.findByText("小熊正在忙，做完会出现在这里。");
+  await type(page, "手机上加的一句", "排队发送");
+  await settleReactWork();
+  expect(runs).toHaveLength(0);
+  expect(page.queryByText(CUT)).toBeNull();
+  turnsDown = null;
+  await act(async () => rosterSays(false));
+  await waitFor(() => expect(runs).toHaveLength(1), { timeout: 10_000 });
+  await act(async () => endRun());
+}, 30_000);
+
+test("听说别处在忙，服务器却不让看这段对话：不锁住这一页", async () => {
+  const page = await open();
+  turnsDown = 403;
+  await act(async () => rosterSays(true));
+  await waitFor(() => expect(tried).toBe(1));
+  await settleReactWork();
+  expect(page.queryByText(/正在忙|网络断了/)).toBeNull();
+  await type(page, "在吗");
+  await waitFor(() => expect(runs).toHaveLength(1));
+  await act(async () => endRun());
+}, 20_000);
+
+test("两个页面都在别处那一轮后面排了一句：那边先发，这边接着等它，不掐断；中间不说它正在忙", async () => {
+  const page = await open();
+  begunElsewhere();
+  await act(async () => rosterSays(true));
+  await waitFor(() => expect(streams.size).toBe(1), { timeout: 4_000 });
+  await type(page, "手机上加的一句", "排队发送");
+  await pastTheDeadline();
+  // 这一页问到「做完了」的那一刻，电脑上排着的那句到了服务器。
+  let saidBusy = false;
+  const watching = new MutationObserver(() => {
+    saidBusy ||= /正在忙/.test(seen(page));
+  });
+  onIdle = () => {
+    onIdle = null;
+    startRun("elsewhere-2", {
+      threadId: channel.threadId,
+      runId: "elsewhere-2",
+      messages: [{ id: "from-pc-2", role: "user", content: "电脑上加的一句" }],
+    });
+  };
+  await act(async () => {
+    say("pc-1", "两封都写好了。", "all");
+    endRun();
+    watching.observe(page.container, { childList: true, subtree: true });
+  });
+  await page.findByText("电脑上加的一句", undefined, { timeout: 8_000 });
+  watching.disconnect();
+  expect(saidBusy).toBe(false);
+  await waitFor(() => expect(stopButton(page)).toBeTruthy());
+  expect(runs).toHaveLength(0);
+  await act(async () => {
+    say("pc-2", "加好了。", "all");
+    endRun();
+    rosterSays(false);
+  });
+  await page.findByText("加好了。");
+  await waitFor(() => expect(runs).toHaveLength(1), { timeout: 10_000 });
+  expect(asked(runs[0])?.slice(-2)).toEqual([
+    "电脑上加的一句",
+    "手机上加的一句",
+  ]);
+  await act(async () => endRun());
+}, 40_000);
+
+test("原因里已经叫人先核对了：不再接一句意思一样的", async () => {
+  const page = await halfway();
+  await act(async () => goOffline());
+  await rejoined(page);
+  await act(async () => {
+    emit({ type: "RUN_ERROR", message: RUN_ENDED_EARLY });
+    running = null;
+    for (const one of streams) one.end();
+  });
+  await page.findByText(RUN_ENDED_EARLY, undefined, { timeout: 4_000 });
+  expect(seen(page)).not.toMatch(/这一轮员工已经开始了/);
 }, 20_000);
