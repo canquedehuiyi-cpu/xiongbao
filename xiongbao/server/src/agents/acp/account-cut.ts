@@ -1,7 +1,8 @@
-import { and, eq, notInArray, sql } from "drizzle-orm";
+import { and, eq, isNotNull, ne, notInArray, or, sql } from "drizzle-orm";
 import type { Database } from "../../db/client";
-import { acpTurns } from "../../db/schema";
-import { runAsTenant } from "../../tenant/context";
+import { acpTurns, agentProfiles, agents, tasks } from "../../db/schema";
+import type { Delivery } from "../../tasks/delivery";
+import { asPlatform, runAsTenant } from "../../tenant/context";
 import {
   acpPromptOf,
   CUT_MARKS,
@@ -71,6 +72,56 @@ export async function dropAcpTurnsOf(
     );
 }
 
+export const TURN_OF_ANOTHERS_EMPLOYEE =
+  "之前排队的这件活一直没有开始，已经作废：外部员工只归招它的人用，现在不再公开给团队。";
+
+/**
+ * 外部员工以前能公开给团队，同事找它的活排在同事名下，谁的电脑都不会来接（`team-bots/return-members-bots.ts`）：作废，答
+ * 哪些人要听一声，上次没说完的也算。
+ */
+export async function dropTurnsOfOthers(database: Database): Promise<string[]> {
+  const notTheirs = sql`'{"notTheirs": true}'::jsonb`;
+  const waiting = await asPlatform(() =>
+    database
+      .selectDistinct({
+        tenantId: acpTurns.tenantId,
+        agentId: acpTurns.agentId,
+      })
+      .from(acpTurns)
+      .innerJoin(agents, eq(agents.id, acpTurns.agentId))
+      .innerJoin(agentProfiles, eq(agentProfiles.agentId, acpTurns.agentId))
+      .where(
+        and(
+          eq(agents.type, "device_acp"),
+          isNotNull(agentProfiles.ownerUserId),
+          ne(agentProfiles.ownerUserId, acpTurns.tenantId),
+          or(
+            eq(acpTurns.status, "queued"),
+            and(eq(cutMark, untold), sql`${acpTurns.prompt} @> ${notTheirs}`),
+          ),
+        ),
+      ),
+  );
+  for (const { tenantId, agentId } of waiting)
+    await runAsTenant(tenantId, () =>
+      database
+        .update(acpTurns)
+        .set({
+          status: "cancelled",
+          prompt: sql`${promptMarked(untold)} || ${notTheirs}`,
+          updatedAt: sql`now()`,
+        })
+        .where(
+          and(
+            eq(acpTurns.tenantId, tenantId),
+            eq(acpTurns.agentId, agentId),
+            eq(acpTurns.status, "queued"),
+          ),
+        ),
+    );
+  return [...new Set(waiting.map(({ tenantId }) => tenantId))];
+}
+
 /** 转交给他的活，第一次没做成、等着再试时电脑变了：可能已经做了一部分，先请本人核对。 */
 export const HOP_OF_CHANGED_COMPUTER =
   "转交出去的这件活还没做完，它用的那台电脑就被移除或换了账号，停在这里，不会自己接着做。可能已经做了一部分，请先核对，需要的话再重新交代。";
@@ -86,6 +137,36 @@ export type DroppedTurn = {
   text: string;
 };
 
+/** `createDroppedTurnNotices` 的 `giveUpCard`。已经换人接手的卡不动。 */
+export const endFollowedCard =
+  (database: Database, delivery: Pick<Delivery, "runEnded" | "cancelTask">) =>
+  async (
+    { tenantId, agentId, runRef }: DroppedTurn & { runRef: string },
+    why: string,
+  ): Promise<void> => {
+    const [card] = await runAsTenant(tenantId, () =>
+      database
+        .select({ id: tasks.id })
+        .from(tasks)
+        .where(
+          and(
+            eq(tasks.tenantId, tenantId),
+            eq(tasks.tracked, true),
+            eq(tasks.executorAgentId, agentId),
+            or(eq(tasks.runRef, runRef), eq(tasks.activeRunRef, runRef)),
+          ),
+        )
+        .limit(1),
+    );
+    if (!card) return;
+    await delivery.runEnded(tenantId, card.id, {
+      runId: runRef,
+      failed: true,
+      error: why,
+    });
+    await delivery.cancelTask(tenantId, card.id, "system");
+  };
+
 /** 没说成的隔多久再说、最多再试几次。 */
 const TELL_AGAIN_MS = 60_000;
 const TELL_AGAIN_TIMES = 30;
@@ -96,6 +177,11 @@ const TELL_AGAIN_TIMES = 30;
 export function createDroppedTurnNotices(deps: {
   database: Database;
   closeCard: (tenantId: string, runRef: string) => Promise<void>;
+  /** 这位员工不再归他用了：在跟的那张卡（`closeCard` 不动它）也写明原因，结束。 */
+  giveUpCard?: (
+    turn: DroppedTurn & { runRef: string },
+    why: string,
+  ) => Promise<void>;
   /** 答说没说成。 */
   tell: (turn: DroppedTurn) => Promise<boolean>;
   tellAgainMs?: number;
@@ -135,10 +221,16 @@ export function createDroppedTurnNotices(deps: {
   const tellAll = async (tenantId: string, times: number) => {
     let left = false;
     for (const row of await move(tenantId, untold, told)) {
-      const { runRef, computerRemoved } = acpPromptOf(row);
-      const text = computerRemoved ? TURN_OF_REMOVED_COMPUTER : DROPPED_TURN;
+      const { runRef, computerRemoved, notTheirs } = acpPromptOf(row);
+      const text = notTheirs
+        ? TURN_OF_ANOTHERS_EMPLOYEE
+        : computerRemoved
+          ? TURN_OF_REMOVED_COMPUTER
+          : DROPPED_TURN;
       try {
         if (runRef) await deps.closeCard(tenantId, runRef);
+        if (runRef && notTheirs)
+          await deps.giveUpCard?.({ ...row, runRef, text }, text);
         if (await deps.tell({ ...row, runRef, text })) continue;
       } catch (error) {
         console.error(

@@ -21,7 +21,7 @@ import {
 } from "../db/schema";
 import type { QuotaService } from "../quota/limits";
 import type { TaskProjector } from "../tasks/projector";
-import { runAsTenant } from "../tenant/context";
+import { asPlatform, runAsTenant } from "../tenant/context";
 import { computerChangedSince } from "../threads/called-off";
 import { type HoldConversation, heldLock } from "../threads/one-at-a-time";
 import { repeatAfterEach } from "../work/loop";
@@ -32,6 +32,7 @@ import {
 } from "../work/queue";
 import { QUEUED_CUT_REASON } from "../xiongbao-account/sign-in";
 import {
+  DROPPED_TURN,
   type DroppedTurn,
   HOP_OF_CHANGED_COMPUTER,
   TURN_OF_REMOVED_COMPUTER,
@@ -114,8 +115,12 @@ export const sayWhereHopWasAsked =
         .from(threads)
         .where(eq(threads.id, line.threadId))
         .limit(1);
-      const names = handedTo && (await botNamesFrom(database)([handedTo]));
-      return { thread, name: names ? names.get(handedTo) : undefined };
+      // In its own conversation the employee speaks of itself.
+      const other = thread?.agentId === handedTo ? undefined : handedTo;
+      // Read past the frame: one that is its hirer's alone again was still theirs to hand work to.
+      const names =
+        other && (await asPlatform(() => botNamesFrom(database)([other])));
+      return { thread, name: names ? names.get(other) : undefined };
     });
     return say({
       ...line,
@@ -126,14 +131,15 @@ export const sayWhereHopWasAsked =
     });
   };
 
-/** How `DROPPED_TURN`, `TURN_OF_REMOVED_COMPUTER` and `HOP_OF_CHANGED_COMPUTER` begin. */
+/** How `DROPPED_TURN`, `TURN_OF_*` and `HOP_OF_CHANGED_COMPUTER` begin. */
 const HANDED_OVER = /^(?:之前排队|转交出去)的这件活/;
 
 /**
  * Says that an external employee's waiting turn was given up, where it was asked: for work handed to
  * it, the conversation that handed it on, by the card its hop opened there, and not the scratch thread
- * nobody reads. Its hop, over since the turn was queued, then no longer reads as delivered. Queued by a
- * second try, some of it may be done: it is not said to be unbegun.
+ * nobody reads; for work given with @, the conversation it was given in, whoever's that is. Its hop, over
+ * since the turn was queued, then no longer reads as delivered. Queued by a second try, some of it may be
+ * done: it is not said to be unbegun.
  */
 export const sayWhereTurnWasAsked =
   (database: Database, say: (line: Line) => Promise<boolean>) =>
@@ -184,7 +190,9 @@ export const sayWhereTurnWasAsked =
           ? text
           : text === TURN_OF_REMOVED_COMPUTER
             ? HOP_OF_CHANGED_COMPUTER
-            : QUEUED_CUT_REASON;
+            : text === DROPPED_TURN
+              ? QUEUED_CUT_REASON
+              : text;
         if (hop) {
           const row = (key: string) =>
             and(eq(workItems.kind, HANDOFF_KIND), eq(workItems.key, key));
@@ -206,12 +214,10 @@ export const sayWhereTurnWasAsked =
         }
         return { threadId: card.channelRef, text: why };
       }));
-    return asked
-      ? sayWhereHopWasAsked(
-          database,
-          say,
-        )({ ...line, ...asked, handedTo: agentId })
-      : say({ ...line, threadId });
+    return sayWhereHopWasAsked(
+      database,
+      say,
+    )({ ...line, threadId, ...asked, handedTo: agentId });
   };
 
 /** Whether an earlier try of a card's hop went wrong, by the card it left: the hop's row is gone in a day. */

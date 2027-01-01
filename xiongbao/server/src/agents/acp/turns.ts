@@ -74,6 +74,8 @@ export function acpPromptOf(row: Pick<AcpTurnRow, "prompt">): {
   accountCut?: true;
   /** Cancelled because its computer was removed, and told like a cut ({@link CUT_MARKS}). */
   computerRemoved?: true;
+  /** Cancelled because whoever it was for did not hire the employee, and told the same way. */
+  notTheirs?: true;
 } {
   const { prompt } = row;
   if (Array.isArray(prompt)) return { content: prompt };
@@ -85,6 +87,7 @@ export function acpPromptOf(row: Pick<AcpTurnRow, "prompt">): {
       signedInWith,
       accountCut,
       computerRemoved,
+      notTheirs,
     } = prompt as {
       content?: unknown;
       runRef?: unknown;
@@ -92,6 +95,7 @@ export function acpPromptOf(row: Pick<AcpTurnRow, "prompt">): {
       signedInWith?: unknown;
       accountCut?: unknown;
       computerRemoved?: unknown;
+      notTheirs?: unknown;
     };
     return {
       content: Array.isArray(content) ? content : [],
@@ -102,6 +106,7 @@ export function acpPromptOf(row: Pick<AcpTurnRow, "prompt">): {
         : {}),
       ...(accountCut ? { accountCut: true as const } : {}),
       ...(computerRemoved ? { computerRemoved: true as const } : {}),
+      ...(notTheirs ? { notTheirs: true as const } : {}),
     };
   }
   return { content: [] };

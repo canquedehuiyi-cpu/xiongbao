@@ -157,6 +157,12 @@ const SRC_DOORS: Record<string, Record<string, number>> = {
   // device_acp row named by id leaves, and everything done with it runs in the hirer's own frame.
   // Same shape as bot-owner.ts's `ownerTenantsOfBots`; a SECURITY DEFINER lookup is the follow-up.
   "src/agents/acp/external.ts": { "asPlatform(": 1 },
+  // Which people have work waiting at an external employee somebody else hired (it could once be published
+  // to the team): only their ids leave, and their rows are given up in each one's own frame.
+  "src/agents/acp/account-cut.ts": { "asPlatform(": 1 },
+  // The name of a Bot a person handed work to, which may be its hirer's alone again by the time they are
+  // told it was given up.
+  "src/agents/handoff-wiring.ts": { "asPlatform(": 1 },
   "src/agents/bot-owner.ts": { "asPlatform(": 2 },
   "src/agents/handoff-runner.ts": { 'runAsTenant("platform"': 1 },
   // A Bot's audit trail for an administrator holding the capability (D07): finding another person's

@@ -24,6 +24,8 @@ import {
 import { createEnterpriseStore, fixSettings } from "./admin/settings-store";
 import {
   createDroppedTurnNotices,
+  dropTurnsOfOthers,
+  endFollowedCard,
   takeBackAcpTurns,
 } from "./agents/acp/account-cut";
 import {
@@ -764,7 +766,10 @@ import { createTaskRoutes } from "./tasks/routes";
 import { createTaskRunner } from "./tasks/runner";
 import { createTaskStore } from "./tasks/store";
 import { createTaskTurn } from "./tasks/turn";
-import { returnMembersTeamBots } from "./team-bots/return-members-bots";
+import {
+  returnExternalEmployees,
+  returnMembersTeamBots,
+} from "./team-bots/return-members-bots";
 import { createTeamBots } from "./team-bots/team-bots";
 import { isAccessRevoked } from "./tenant/access";
 import {
@@ -2203,12 +2208,21 @@ await startupLifecycle.run(async (startup) => {
      * 出错只记日志，启动照常；没做完的下次启动再做。个人版唯一的人是管理员，没有可退回的。
      */
     if (currentEdition() !== "personal")
-      void returnMembersTeamBots(database).catch((error: unknown) => {
-        console.warn(
-          "[team-bots] 没能把普通用户发布的员工退回主人，下次启动再试：",
-          error instanceof Error ? error.message : error,
-        );
-      });
+      void returnMembersTeamBots(database)
+        .catch((error: unknown) => {
+          console.warn(
+            "[team-bots] 没能把普通用户发布的员工退回主人，下次启动再试：",
+            error instanceof Error ? error.message : error,
+          );
+        })
+        // 外部员工不再发布给团队，不论是谁发布的。
+        .then(() => returnExternalEmployees(database))
+        .catch((error: unknown) => {
+          console.warn(
+            "[team-bots] 没能把发布过的外部员工退回招它的人，下次启动再试：",
+            error instanceof Error ? error.message : error,
+          );
+        });
     return stored;
   });
   if (!brokerWiring.provider && storedBrokerProvider !== "composio") {
@@ -4110,8 +4124,17 @@ await startupLifecycle.run(async (startup) => {
         failed: true,
         onlyUnsettled: true,
       }),
+    giveUpCard: endFollowedCard(database, deliveryLoop),
     tell: sayWhereTurnWasAsked(database, sayWhereAsked),
   });
+  // What colleagues had queued at an external employee while it could be published: no computer takes it.
+  void dropTurnsOfOthers(database)
+    .then(async (people) => {
+      for (const tenantId of people) await tellDroppedTurns?.(tenantId);
+    })
+    .catch((error: unknown) =>
+      console.error("work no computer takes could not be given up", error),
+    );
 
   /*
    * An external employee's turn that waited for its computer, posted into its own thread through this
