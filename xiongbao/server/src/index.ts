@@ -795,6 +795,7 @@ import {
   loadTenantPackage,
   synchronizeTenantPackage,
 } from "./tenant-package";
+import { lastMove } from "./threads/called-off";
 import { createChatServerTools } from "./threads/chat-server-tools";
 import {
   advisoryThreadLock,
@@ -1209,6 +1210,7 @@ await startupLifecycle.run(async (startup) => {
   const deviceTakeovers = createDeviceTakeovers({
     stillWatching: (target, botId, userId) =>
       deviceScreens.watching(target, botId, userId),
+    isReachable: (target) => deviceChannel.isReachable(target),
     // In the device's own tenant: the handback happened on the owner's machine, to the owner's Bot.
     onReleasedOnDisconnect: ({ target, botId, userId }) =>
       void recordPersonAuditEvent(bootAuditStore, target.tenantId, {
@@ -1902,6 +1904,8 @@ await startupLifecycle.run(async (startup) => {
     // In the owner's own frame (device store), whoever's turn asked.
     devicesOf: (tenantId: string) => deviceStore.list(tenantId),
     isReachable: (target: DispatchTarget) => deviceChannel.isReachable(target),
+    movedTo: (tenantId: string, botId: string) =>
+      runAsTenant(tenantId, () => lastMove(database, tenantId, botId)),
   };
   const deviceSelector = createDeviceSelector(deviceSelection);
   // Cloud mode: the one machine of a person that all their coworkers see (desktop and local apps).

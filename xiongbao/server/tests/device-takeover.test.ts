@@ -18,6 +18,7 @@ import {
   createDeviceChannel,
   type DeviceChannel,
   type DispatchTarget,
+  parseRunnerAddress,
 } from "../src/devices/channel";
 import { createDeviceScreens, TAKE_CONTROL_FIRST } from "../src/devices/screen";
 import { createDeviceComputerProvider } from "../src/devices/selection";
@@ -79,6 +80,16 @@ function answeringSocket(
 function harness(options: { now?: () => number; graceMs?: number } = {}) {
   const channel = createDeviceChannel();
   const frames: Record<string, unknown>[] = [];
+  /** The frames of any machine but the laptop, each apart. */
+  const others = new Map<string, Record<string, unknown>[]>();
+  const framesOf = (deviceId: string) => {
+    if (deviceId === laptop.deviceId) return frames;
+    const own = others.get(deviceId) ?? [];
+    others.set(deviceId, own);
+    return own;
+  };
+  /** Machines that are closed or off the net. */
+  const away = new Set<string>();
   channel.attach(
     laptop,
     answeringSocket(() => channel, laptop, frames),
@@ -89,6 +100,8 @@ function harness(options: { now?: () => number; graceMs?: number } = {}) {
   const takeovers = createDeviceTakeovers({
     ...(options.now ? { now: options.now } : {}),
     releaseGraceMs: options.graceMs ?? 10,
+    isReachable: (target) =>
+      !away.has(target.deviceId) && channel.isReachable(target),
     stillWatching: (target, botId, userId) =>
       screens.watching(target, botId, userId),
     onReleasedOnDisconnect: (release) => released.push(release.requestId),
@@ -111,6 +124,8 @@ function harness(options: { now?: () => number; graceMs?: number } = {}) {
   return {
     channel,
     frames,
+    framesOf,
+    away,
     actions,
     rows,
     released,
@@ -521,4 +536,129 @@ test("takeover requests on an earlier conversation's computer stay visible and c
   expect(
     (await h.gateway.control(seat("bot-1"), requestB)).request?.status,
   ).toBe("cancelled");
+});
+
+/**
+ * Two of the person's computers at work for one Bot, as the page sees it: the page asks by the Bot alone,
+ * with no request named, and everything it shows has to be of one and the same machine.
+ */
+async function twoComputers(options: Parameters<typeof harness>[0] = {}) {
+  const h = harness(options);
+  const desktop = { tenantId: OWNER, deviceId: "desktop-2" };
+  h.channel.attach(
+    desktop,
+    answeringSocket(
+      () => h.channel,
+      desktop,
+      // Each machine's frames apart, so the test can say which one was asked for its screen.
+      h.framesOf("desktop-2"),
+    ),
+  );
+  /** Which machine each thing the page shows is of. */
+  const shown = async (viewer = OWNER) => {
+    const before = h.framesOf("desktop-2").length;
+    await h.gateway.screenshot(seat("bot-1"), undefined, viewer);
+    return {
+      control: (await h.gateway.control(seat("bot-1"), undefined, viewer))
+        .device?.deviceId,
+      stream: parseRunnerAddress(await h.gateway.locate(seat("bot-1"), viewer))
+        ?.deviceId,
+      picture:
+        h.framesOf("desktop-2").length > before ? "desktop-2" : "laptop-1",
+    };
+  };
+  const all = (deviceId: string) => ({
+    control: deviceId,
+    stream: deviceId,
+    picture: deviceId,
+  });
+  const ask = async (on: DispatchTarget, call: string) => {
+    h.moveTo(on);
+    const state = await h.gateway.requestHelp(
+      seat("bot-1"),
+      ACTOR,
+      `在${on.deviceId}上登录`,
+      call,
+    );
+    return state.request?.id ?? "";
+  };
+  return { ...h, desktop, shown, all, ask };
+}
+
+test("the page shows the computer the person is wanted on, and after it the one the Bot is at", async () => {
+  let clock = Date.parse("2026-11-04T08:00:00Z");
+  const h = await twoComputers({ now: () => clock });
+  // The earlier conversation stops on the laptop; the later one goes on with the Bot on the desktop.
+  const onLaptop = await h.ask(laptop, "call-a");
+  h.moveTo(h.desktop);
+  expect(await h.shown()).toEqual(h.all("laptop-1"));
+  expect(
+    (await h.gateway.control(seat("bot-1"), undefined, OWNER)).request?.id,
+  ).toBe(onLaptop);
+  // The later one stops too: the person stays with the one that has waited longest.
+  clock += 1_000;
+  const onDesktop = await h.ask(h.desktop, "call-b");
+  expect(await h.shown()).toEqual(h.all("laptop-1"));
+
+  // Driving the laptop, they see the laptop, and their hands reach only the laptop.
+  await h.gateway.takeControl(seat("bot-1"), ACTOR, onLaptop);
+  expect(await h.shown()).toEqual(h.all("laptop-1"));
+  expect(h.takeovers.holder(h.desktop, "bot-1")).toBeNull();
+
+  // Handed back, the next one is the desktop's; that done too, whatever machine the Bot is at.
+  await h.gateway.releaseControl(seat("bot-1"), ACTOR, onLaptop);
+  expect(await h.shown()).toEqual(h.all("desktop-2"));
+  await h.gateway.takeControl(seat("bot-1"), ACTOR, onDesktop);
+  await h.gateway.releaseControl(seat("bot-1"), ACTOR, onDesktop);
+  expect(await h.shown()).toEqual(h.all("desktop-2"));
+  h.moveTo(laptop);
+  expect(await h.shown()).toEqual(h.all("laptop-1"));
+});
+
+test("a request that ran out, or is on a computer that is away, does not hold the page", async () => {
+  let clock = Date.parse("2026-11-04T08:00:00Z");
+  const h = await twoComputers({ now: () => clock });
+  await h.ask(laptop, "call-a");
+  clock += 5 * 60_000;
+  await h.ask(h.desktop, "call-b");
+  expect(await h.shown()).toEqual(h.all("laptop-1"));
+  // The laptop is closed: nothing can be done there, and the desktop's request is the one to answer.
+  h.away.add("laptop-1");
+  expect(await h.shown()).toEqual(h.all("desktop-2"));
+  h.away.clear();
+  expect(await h.shown()).toEqual(h.all("laptop-1"));
+  clock += 6 * 60_000;
+  expect(await h.shown()).toEqual(h.all("desktop-2"));
+});
+
+test("taking the wheel unasked takes that of the computer on the page; the Bot's own calls stay where its task is", async () => {
+  const h = await twoComputers();
+  const onLaptop = await h.ask(laptop, "call-a");
+  await h.gateway.takeControl(seat("bot-1"), ACTOR, onLaptop);
+  h.moveTo(h.desktop);
+
+  // The Bot goes on with the later conversation on the desktop, and asks for help there, not here.
+  await h.gateway.runCommand(seat("bot-1"), ACTOR, { command: "pwd" });
+  expect(h.framesOf("desktop-2").at(-1)?.action).toBe("exec");
+  const help = await h.gateway.requestHelp(
+    seat("bot-1"),
+    ACTOR,
+    "在台式机上登录",
+    "call-b",
+  );
+  expect(help.device?.deviceId).toBe("desktop-2");
+
+  // Another person of the Bot's is not shown the screen this one is driving, but the one still open.
+  expect(await h.shown("colleague")).toEqual(h.all("desktop-2"));
+
+  await h.gateway.cancelControl(seat("bot-1"), ACTOR, help.request?.id ?? "");
+  const mine = await h.gateway.requestHelp(
+    seat("bot-1"),
+    ACTOR,
+    "我想自己操作浏览器。",
+    undefined,
+    "manual",
+  );
+  expect(mine.device?.deviceId).toBe("laptop-1");
+  expect(mine.request?.id).toBe(onLaptop);
 });

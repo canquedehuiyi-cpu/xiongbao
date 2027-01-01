@@ -16,6 +16,7 @@ import {
   isNull,
   ne,
   notInArray,
+  or,
   type SQL,
   sql,
 } from "drizzle-orm";
@@ -402,11 +403,17 @@ export async function giveUpWaiting(
   of:
     | { botId: string }
     | StoppedConversation
-    | { cardIn: readonly string[]; deviceId?: string | undefined },
+    | {
+        cardIn: readonly string[];
+        deviceId?: string | undefined;
+        /** The employees all of whose work goes to `deviceId` now, whichever conversation it is in. */
+        moved?: readonly string[];
+      },
 ): Promise<DispatchTarget[]> {
   const bot = "botId" in of;
   const card = "cardIn" in of;
   const deviceId = card ? of.deviceId : undefined;
+  const moved = (card && of.moved) || [];
   const why: CalledOff = bot
     ? "paused"
     : card
@@ -418,11 +425,15 @@ export async function giveUpWaiting(
     ? momentAgo(transaction, 0)
     : pressedAt(transaction, of));
   const threadIds = bot ? [] : card ? of.cardIn : [of.threadId];
+  const ofBots = bot ? [of.botId] : moved;
   for (const scope of bot
     ? ([`bot:${of.botId}`] as const)
-    : threadIds.map((id) =>
-        card ? (`computer:${id}` as const) : (`thread:${id}` as const),
-      ))
+    : [
+        ...threadIds.map((id) =>
+          card ? (`computer:${id}` as const) : (`thread:${id}` as const),
+        ),
+        ...moved.map((id) => `moved:${id}` as const),
+      ])
     await writeTakenBack(transaction, tenantId, scope, {
       at,
       why,
@@ -434,12 +445,12 @@ export async function giveUpWaiting(
     transaction,
     tenantId,
     and(
-      bot
-        ? sql`${workItems.payload}->'origin'->>'botId' = ${of.botId}`
-        : inArray(
-            sql`${workItems.payload}->'origin'->>'threadId'`,
-            threadIds as string[],
-          ),
+      or(
+        inArray(sql`${workItems.payload}->'origin'->>'botId'`, [...ofBots]),
+        inArray(sql`${workItems.payload}->'origin'->>'threadId'`, [
+          ...threadIds,
+        ]),
+      ),
       sql`${ROW_ASKED_AT} <= ${at}::text::timestamptz`,
       deviceId
         ? ne(workItems.kind, runnerQueueKind({ tenantId, deviceId }))
@@ -648,7 +659,7 @@ export function createDeviceQueue(
     const owners = await calledOff(
       tx,
       tenantId,
-      { agentId, threadId, cameBackAt },
+      { agentId, threadId, cameBackAt, deviceId },
       since,
       about,
     );

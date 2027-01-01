@@ -1039,15 +1039,14 @@ export function createDeviceStore(
           if (going.choose) await pick(transaction, tenantId, deviceId);
           // It is done on this one now: not on the one it waited for as well, when that comes back.
           const asked = await threadsIn(transaction, tenantId, conversation);
+          const agentIds = [...new Set(asked.map((thread) => thread.agentId))];
           const givenUp = await giveUpWaiting(transaction, tenantId, {
             cardIn: asked.map((thread) => thread.id),
             deviceId,
+            // Where they have one for all, that one is kept (`pick`); else each employee's own is.
+            moved: going.choose ? [] : agentIds,
           });
-          return {
-            answer,
-            givenUp,
-            agentIds: asked.map((thread) => thread.agentId),
-          };
+          return { answer, givenUp, agentIds };
         }),
       );
       if (givenUp.length > 0) options?.onGivenUp?.(givenUp);

@@ -368,5 +368,21 @@ describe("an action on one of the person's own computers says which one", () => 
     expect(computerCalled("pc-4f9a21", list)).toBe("「办公室」（尾号 4f9a21）");
     expect(computerCalled("pc-7777aa", list)).toBe("「家里」");
     expect(computerCalled("pc-gone", list)).toBeUndefined();
+    // One line, and short: it goes into the sentence of a WeChat or Feishu card.
+    const long = (deviceId: string, end: string) => ({
+      deviceId,
+      name: `财务\n  部 ${"很长的名字".repeat(20)}${end}`,
+    });
+    const shown = computerCalled("pc-1", [long("pc-1", "一")]) ?? "";
+    expect(shown).toStartWith("「财务 部 很长的名字");
+    expect(shown).toEndWith("…」");
+    expect([...shown].length).toBeLessThanOrEqual(32);
+    // Two names that are cut to the same one are told apart like namesakes.
+    expect(
+      computerCalled("pc-4f9a21", [
+        long("pc-4f9a21", "一"),
+        long("pc-2", "二"),
+      ]),
+    ).toEndWith("…」（尾号 4f9a21）");
   });
 });

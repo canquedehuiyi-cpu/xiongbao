@@ -69,6 +69,8 @@ export type DeviceTakeoversOptions = {
     botId: string,
     userId: string,
   ) => boolean;
+  /** Whether this machine is connected here. One that is not has no screen to show. */
+  isReachable?: (target: DispatchTarget) => boolean;
   /** The wheel went back because the person's screen closed. For the audit trail. */
   onReleasedOnDisconnect?: (release: TakeoverRelease) => void;
 };
@@ -116,6 +118,17 @@ export type DeviceTakeovers = {
     tenantId: string,
     botId: string,
     requestId: string,
+  ) => DispatchTarget | null;
+  /**
+   * The machine whose screen this person is to be shown for this Bot, where that is not simply the one it
+   * was last at work on: the one they are driving, until they hand it back; else the one where somebody
+   * has been asked for and can be reached, the longest waiting first, so that a request made meanwhile never
+   * takes the screen away from the one before it. Null when nobody is asked for anywhere.
+   */
+  shownTo: (
+    tenantId: string,
+    botId: string,
+    userId: string,
   ) => DispatchTarget | null;
   /** A person's last screen for this Bot on this device closed. */
   viewerGone: (watch: {
@@ -330,6 +343,25 @@ export function createDeviceTakeovers(
         }
       }
       return null;
+    },
+
+    shownTo(tenantId, botId, userId) {
+      let waiting: { target: DispatchTarget; since: string } | undefined;
+      for (const entry of entries.values()) {
+        if (entry.target.tenantId !== tenantId || entry.botId !== botId)
+          continue;
+        expire(entry);
+        if (entry.holder === "human" && entry.userId === userId)
+          return { ...entry.target };
+        const request = current(entry);
+        if (
+          request?.status === "waiting" &&
+          options.isReachable?.(entry.target) !== false &&
+          (!waiting || request.createdAt < waiting.since)
+        )
+          waiting = { target: entry.target, since: request.createdAt };
+      }
+      return waiting ? { ...waiting.target } : null;
     },
 
     viewerGone({ target, botId, userId }) {

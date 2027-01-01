@@ -8,6 +8,7 @@ import type { TurnRunner } from "@xiongbao/toolkit/run-turn";
 import { and, eq, isNull, sql } from "drizzle-orm";
 import { z } from "zod";
 import { headlessTurnRefusal } from "../admin/controls";
+import { ownerTenantOfBot } from "../agents/bot-owner";
 import type { AgentActor } from "../agents/profile-types";
 import { type AuditInitiator, carriedOnBy, goesOn } from "../audit";
 import { firingOfInitiator } from "../automations/initiator";
@@ -60,7 +61,7 @@ import {
   VOIDED_REASON,
 } from "../tenant/voided";
 import { workingFrom } from "../tenant/working-since";
-import { arrangementOf, calledOff } from "../threads/called-off";
+import { arrangementOf, calledOff, movedOff } from "../threads/called-off";
 import { ASK_AGAIN_MS, conversationBusy } from "../threads/one-at-a-time";
 import { untilRecorded } from "../threads/stopped-runs";
 import { holdWhileWorking } from "../work/loop";
@@ -83,7 +84,7 @@ import {
   type ApprovalResumeDependencies,
   type ApprovalService,
 } from "./service";
-import type { ApprovalAction } from "./types";
+import { type ApprovalAction, ApprovalRefusedError } from "./types";
 
 /** What the person reads on the run that waited on such an action. */
 export const WAITING_ACCESS_REVOKED =
@@ -1186,10 +1187,36 @@ export function createApprovalResumeTick(deps: {
                   threadId: action.threadId,
                 });
               },
-              validate: (action) =>
-                approvalService.validateReentry(action, () =>
+              validate: async (action, askedAt) => {
+                /*
+                 * Asked about one of their computers before they had the employee go on with another: the
+                 * one it names does nothing of that any more, whatever they answer. The Bot is told that
+                 * it changed, and asks again where it is now. Which computer that is, is not asked here:
+                 * the server may have started again since and know of no task's computer but this one.
+                 */
+                const { machine, botId } = action;
+                // Whose computers they are, also where a colleague had asked the employee.
+                const owner =
+                  machine && (await ownerTenantOfBot(database, botId));
+                if (
+                  machine &&
+                  owner &&
+                  (await runAsTenant(owner, () =>
+                    movedOff(
+                      database,
+                      owner,
+                      { agentId: botId, deviceId: machine },
+                      askedAt,
+                    ),
+                  ))
+                )
+                  throw new ApprovalRefusedError(
+                    "The approved action or resolved target has changed.",
+                  );
+                return approvalService.validateReentry(action, () =>
                   executeApprovedAction(action),
-                ),
+                );
+              },
               execute: executeApprovedAction,
               /*
                * ONCE THE CARRIED-ON TURN HAS STARTED, NOTHING HERE RUNS IT AGAIN. Its tools ran as it
