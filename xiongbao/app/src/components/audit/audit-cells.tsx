@@ -326,8 +326,8 @@ function signInSubject(payload: Record<string, unknown>): string {
 
 /** Why a sign-in was refused, for the refusals that whoever finds the sign-in page can cause. */
 const SIGN_IN_REFUSALS: Record<string, string> = {
-  wrong_password: "密码不对，或者没有这个账号。",
-  too_many_tries: "密码连续输错太多次，要过一会儿才能再试。",
+  wrong_password: "登录信息不对，或者没有这个账号。",
+  too_many_tries: "连续输错太多次，要过一会儿才能再试。",
   more_not_listed: "这一小时里被拒绝的登录太多，后面的不再逐条记录。",
 };
 

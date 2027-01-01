@@ -237,7 +237,7 @@ test("a refused sign-in says whose address, from where, and why", () => {
   });
   expect(subjectText(guessed)).toBe("wang@example.test · 来自 203.0.113.9");
   expect(decisionDetails(guessed, false)).toEqual([
-    "密码不对，或者没有这个账号。",
+    "登录信息不对，或者没有这个账号。",
   ]);
 
   // Behind a proxy nobody named, the address is the proxy's: nobody should go looking for a person at it.
@@ -251,7 +251,7 @@ test("a refused sign-in says whose address, from where, and why", () => {
     "wang@example.test · 经 172.18.0.1 转来，看不到真实地址",
   );
   expect(decisionDetails(proxied, false)).toEqual([
-    "密码连续输错太多次，要过一会儿才能再试。",
+    "连续输错太多次，要过一会儿才能再试。",
   ]);
 
   const rest = refused({ refusal: "more_not_listed" });
