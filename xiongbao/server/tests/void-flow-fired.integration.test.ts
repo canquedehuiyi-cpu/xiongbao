@@ -14,7 +14,7 @@ import {
   wakerflowAutomationTarget,
 } from "../src/automations/waker-executor";
 import { configureTurnArtifacts } from "../src/computer/turn-artifacts";
-import { automationFirings } from "../src/db/schema";
+import { automationFirings, groupTaskRuns } from "../src/db/schema";
 import { createPipelineStore } from "../src/pipeline/store";
 import { createPipelineStepRunner } from "../src/pipeline/turn-channel";
 import { createTurnRunner } from "../src/routines/run-turn";
@@ -323,3 +323,48 @@ for (const [when, became] of [
       half.goOn();
     }
   }, 30_000);
+
+test("流程的最后一步正好在恢复的那一刻写完：这一次记成做完，不算作废", async () => {
+  const w = await world("mail");
+  const half = new SaysHalf({ agentId: w.bot });
+  try {
+    const flow = await scheduled(w, half, {});
+    await flow.fire();
+    await half.half;
+    await w.ban();
+    const written = Promise.withResolvers<void>();
+    const commit = Promise.withResolvers<void>();
+    // 和 `writeRun` 一样在一笔事务里写完，还没提交，恢复就进来了：它等的正是这一行。
+    const last = runAsTenant(w.id, () =>
+      database.transaction(async (tx) => {
+        await tx
+          .update(groupTaskRuns)
+          .set({ status: "done", updatedAt: new Date() })
+          .where(eq(groupTaskRuns.tenantId, w.id));
+        written.resolve();
+        await commit.promise;
+      }),
+    );
+    await written.promise;
+    const back = w.back();
+    await Bun.sleep(300);
+    commit.resolve();
+    await last;
+    await back;
+    const store = createAutomationStore(database);
+    const only: Partial<Executor> = { store };
+    await createWakerAutomationExecutor(only as Executor).settleFlows();
+    const firings = await runAsTenant(w.id, () =>
+      database
+        .select({
+          status: automationFirings.status,
+          why: automationFirings.error,
+        })
+        .from(automationFirings)
+        .where(eq(automationFirings.tenantId, w.id)),
+    );
+    expect(firings).toEqual([{ status: "succeeded", why: null }]);
+  } finally {
+    half.goOn();
+  }
+}, 30_000);
