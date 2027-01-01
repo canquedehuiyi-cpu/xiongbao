@@ -278,7 +278,9 @@ export function createComputerRoutes(
           ...(status.reason ? { reason: status.reason } : {}),
         });
       }
-      return context.json(await gateway.screenshot(seat));
+      return context.json(
+        await gateway.screenshot(seat, undefined, context.var.actor.id),
+      );
     } catch (error) {
       return context.json(errorBody(error), statusFor(error));
     }
@@ -423,6 +425,7 @@ export function createComputerRoutes(
         await gateway.control(
           await seatOf(context),
           context.req.query("requestId"),
+          context.var.actor.id,
         ),
       );
     } catch (error) {

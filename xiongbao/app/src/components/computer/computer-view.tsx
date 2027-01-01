@@ -1,6 +1,7 @@
 import { IconLock, IconWorld, IconX } from "@tabler/icons-react";
 import { useQuery } from "@tanstack/react-query";
 import type { BotBrowserApiState } from "@xiongbao/shared/bot-browser";
+import { computerCalled } from "@xiongbao/shared/device-name";
 import {
   type ReactNode,
   useCallback,
@@ -26,6 +27,7 @@ import {
   type Screenshot,
 } from "@/lib/computers/screen";
 import { useComputerControl } from "@/lib/computers/use-control";
+import { devicesSummaryQueryOptions } from "@/lib/devices/queries";
 import { queryClient } from "@/query-client";
 import { ChannelAvatar } from "../channels/avatar";
 import { BotBrowserBar } from "./bot-browser";
@@ -419,12 +421,31 @@ export function ComputerView({
    * it can be watched live without anybody taking the wheel, before the browser has even opened.
    */
   const onDevice = control?.device;
+  /**
+   * Which of the person's machines the live screen is of. With two at work the server shows the one the
+   * person is wanted on, so it can change under an open view, and a screen of the other machine must not
+   * stay up beside this one's buttons. Kept while the control state cannot be read, which is no move.
+   */
+  const lastMachine = useRef<string | undefined>(undefined);
+  if (onDevice) lastMachine.current = onDevice.deviceId;
+  const shownMachine = lastMachine.current;
+  const devices = useQuery({
+    ...devicesSummaryQueryOptions(),
+    enabled: expanded && Boolean(onDevice),
+  });
   /** The device said the coworker has no page open yet; cleared when the cast starts. */
   const [screenIdle, setScreenIdle] = useState(false);
   const onScreenStatus = useCallback(
     (state: "idle" | "casting") => setScreenIdle(state === "idle"),
     [],
   );
+  // What the other machine's screen last said of itself goes with it.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: run again for another machine.
+  useEffect(() => {
+    setScreenIdle(false);
+    setStreamProblem(null);
+    setReconnecting(false);
+  }, [shownMachine]);
   /** Read by the polling loop without restarting it on control changes. */
   const drivingRef = useRef(false);
   drivingRef.current = driving;
@@ -1077,6 +1098,7 @@ export function ComputerView({
                     ) : showLiveScreen ? (
                       <div className="relative w-full" style={{ aspectRatio }}>
                         <LiveScreen
+                          key={shownMachine}
                           // The person opened this view to drive: taking control puts the keyboard on the screen.
                           autoFocus
                           ref={screen}
@@ -1191,7 +1213,11 @@ export function ComputerView({
                         ) : null}
                         {onDevice ? (
                           <span className="shrink-0 text-xs text-muted-foreground">
-                            实时画面来自你的设备 {onDevice.deviceId}
+                            实时画面来自你的设备
+                            {computerCalled(
+                              onDevice.deviceId,
+                              devices.data ?? [],
+                            ) ?? ` ${onDevice.deviceId}`}
                           </span>
                         ) : null}
                       </span>
