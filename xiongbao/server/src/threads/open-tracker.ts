@@ -63,11 +63,13 @@ export function openTracker() {
     },
     /**
      * The events that close what is open, then answer every call nobody answered. `unwrittenText`
-     * answers one the Bot was still writing: nothing had been asked of anything yet.
+     * answers one the Bot was still writing: nothing had been asked of anything yet. `said` is what the
+     * Bot itself said of a call as it was stopped, and stands.
      */
     closing(
       unansweredText: string,
       unwrittenText = unansweredText,
+      said?: ReadonlyMap<string, string>,
     ): BaseEvent[] {
       const timestamp = Date.now();
       const events: unknown[] = [];
@@ -91,10 +93,12 @@ export function openTracker() {
           messageId: crypto.randomUUID(),
           toolCallId,
           role: "tool",
-          content: JSON.stringify({
-            ok: false,
-            error: calls.has(toolCallId) ? unwrittenText : unansweredText,
-          }),
+          content:
+            said?.get(toolCallId) ??
+            JSON.stringify({
+              ok: false,
+              error: calls.has(toolCallId) ? unwrittenText : unansweredText,
+            }),
           timestamp,
         });
       texts.clear();

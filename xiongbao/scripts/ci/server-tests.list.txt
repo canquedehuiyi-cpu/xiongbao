@@ -915,6 +915,7 @@ tests/stall-guard.test.ts
 tests/starter-tour-routes.test.ts
 tests/step-hints.test.ts
 tests/stop-revoked-manual.integration.test.ts
+tests/stop-while-waiting.integration.test.ts
 tests/stopped-turns-real-agents.integration.test.ts
 tests/stopped-turns.integration.test.ts
 tests/stream-keep-alive.test.ts
