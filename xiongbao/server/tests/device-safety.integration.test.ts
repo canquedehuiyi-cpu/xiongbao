@@ -5,6 +5,7 @@ import { mkdir, mkdtemp, readFile, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { and, eq, sql } from "drizzle-orm";
+import { createRunnerDispatcher } from "../../runner/src/dispatch";
 import { createRunnerExecutor } from "../../runner/src/execute";
 import { createActionJournal } from "../../runner/src/journal";
 import { createRootRegistry } from "../../runner/src/roots";
@@ -575,6 +576,7 @@ test("a computer not allowed on any more is told what to stop before its connect
           expect(channel.isReachable(left)).toBeTrue();
           seen.push("leaving");
           if (answer !== "no") throw new Error("database away");
+          return true;
         },
         validationIntervalMs: 60_000,
       });
@@ -593,6 +595,174 @@ test("a computer not allowed on any more is told what to stop before its connect
     }
 });
 
+test("a command the computer is at is stopped when its owner takes the computer away or is disabled; one paired again goes on with it", async () => {
+  const ways = {
+    removed: async ({ store, target }: AtWork) => {
+      const [device] = await store.list(target.tenantId);
+      expect(
+        await store.remove(target.tenantId, String(device?.id)),
+      ).toBeTrue();
+    },
+    disabled: async ({ channel, target }: AtWork) => {
+      await runAsTenant("platform", () =>
+        database.insert(revokedAccess).values({
+          email: `${target.tenantId}@example.test`,
+          revokedBy: suite,
+        }),
+      );
+      await channel.validateConnections();
+    },
+    "paired again": async ({ pair }: AtWork) => {
+      await pair();
+    },
+  };
+  type AtWork = Awaited<ReturnType<typeof atWork>>;
+  /** The computer's own dispatcher and shell, at a command that writes a file when it is through. */
+  const atWork = async () => {
+    const { root, target, execute } = await fixture();
+    await runAsTenant(target.tenantId, () =>
+      database.insert(users).values({
+        id: target.tenantId,
+        email: `${target.tenantId}@example.test`,
+        name: "Owner",
+      }),
+    );
+    const store = createDeviceStore(database, {
+      onRevoked: (left) => channel.revoke(left),
+      onRemoved: (left) => channel.letGo(left),
+    });
+    const channel = createDeviceChannel({
+      queue: createDeviceQueue(database),
+      authorize: (left, version) => store.isRegistered(left, version),
+      // What the relay answers: whether its person is disabled, or the computer is gone.
+      leaving: async (left) => !(await store.isRegistered(left)),
+      validationIntervalMs: 60_000,
+    });
+    const pair = async () => {
+      const { code } = await store.mintPairCode(
+        target.tenantId,
+        target.tenantId,
+      );
+      const paired = await store.redeemPairCode({
+        code,
+        deviceId: target.deviceId,
+        name: "Studio",
+        platform: null,
+      });
+      const owner = paired && (await store.deviceForToken(paired.token));
+      if (!owner) throw new Error("Pairing failed.");
+      return owner.credentialVersion;
+    };
+    const journal = createActionJournal(join(root, "journal.sqlite"));
+    const handle = createRunnerDispatcher(journal, execute);
+    const scope = `${target.tenantId}/${target.deviceId}`;
+    let open = true;
+    const connection = channel.attach(
+      target,
+      {
+        send: (value) =>
+          void handle(scope, JSON.parse(value), (answer) => {
+            if (open) channel.settle(target, answer, connection);
+          }),
+        close: () => {
+          open = false;
+        },
+      },
+      await pair(),
+    );
+    const answer = channel
+      .dispatch(target, "exec", {
+        command: "echo started > started.txt; sleep 1; echo done > done.txt",
+      })
+      .then(
+        () => "answered",
+        () => "not answered",
+      );
+    const there = (file: string) =>
+      stat(join(root, file)).then(
+        () => true,
+        () => false,
+      );
+    while (!(await there("started.txt"))) await Bun.sleep(10);
+    return { store, channel, target, pair, answer, there, journal };
+  };
+  for (const [way, stop] of Object.entries(ways)) {
+    const work = await atWork();
+    await stop(work);
+    expect({ way, answer: await work.answer }).toEqual({
+      way,
+      answer: "not answered",
+    });
+    expect(work.channel.isReachable(work.target)).toBeFalse();
+    await Bun.sleep(1_500);
+    expect({ way, done: await work.there("done.txt") }).toEqual({
+      way,
+      done: way === "paired again",
+    });
+    work.journal.close();
+  }
+}, 30_000);
+
+test("the command on a computer taken away stops at once, also when nobody can say what else to stop", async () => {
+  const target = { tenantId: "leaving", deviceId: "laptop" };
+  const sent: string[] = [];
+  let answer = (_stop: boolean) => {};
+  const channel = createDeviceChannel({
+    leaving: () =>
+      new Promise<boolean>((resolve) => {
+        answer = resolve;
+      }),
+  });
+  channel.attach(target, {
+    send: (value) => sent.push(JSON.parse(value).type),
+    close: () => sent.push("close"),
+  });
+  const command = channel.dispatch(target, "exec", { command: "sleep 9" }).then(
+    () => "answered",
+    () => "not answered",
+  );
+  const left = channel.letGo(target);
+  expect(sent.at(-1)).toContain("cancel");
+  answer(false);
+  await left;
+  expect(sent.at(-1)).toBe("close");
+  expect(await command).toBe("not answered");
+});
+
+test("a command that is about to be sent as the computer is taken away is stopped too", async () => {
+  const target = { tenantId: "leaving", deviceId: "laptop" };
+  const sent: string[] = [];
+  const asked = Promise.withResolvers<boolean>();
+  const others = Promise.withResolvers<boolean>();
+  const channel = createDeviceChannel({
+    authorize: () => asked.promise,
+    leaving: () => others.promise,
+    validationIntervalMs: 60_000,
+  });
+  channel.attach(
+    target,
+    {
+      send: (value) => sent.push(JSON.parse(value).type),
+      close: () => sent.push("close"),
+    },
+    "v1",
+  );
+  const command = channel.dispatch(target, "exec", { command: "sleep 9" }).then(
+    () => "answered",
+    () => "not answered",
+  );
+  const left = channel.letGo(target);
+  // Asked before the removal, answered after it: it is still sent.
+  asked.resolve(true);
+  await Bun.sleep(5);
+  expect(sent.filter((type) => type !== "action")).toEqual([]);
+  expect(sent).toHaveLength(1);
+  others.resolve(true);
+  await left;
+  expect(sent.slice(1)).toEqual(["cancel", "close"]);
+  expect(await command).toBe("not answered");
+});
+
 test("a computer that is slow to go does not keep the others in", async () => {
   const closed: string[] = [];
   let letGo = () => {};
@@ -600,10 +770,10 @@ test("a computer that is slow to go does not keep the others in", async () => {
     authorize: async () => false,
     leaving: ({ deviceId }) =>
       deviceId === "slow"
-        ? new Promise<void>((resolve) => {
-            letGo = resolve;
+        ? new Promise<boolean>((resolve) => {
+            letGo = () => resolve(true);
           })
-        : Promise.resolve(),
+        : Promise.resolve(true),
     validationIntervalMs: 60_000,
   });
   for (const deviceId of ["slow", "quick"])

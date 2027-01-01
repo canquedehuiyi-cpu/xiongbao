@@ -339,7 +339,13 @@ const withTrust = (
 export function createDeviceStore(
   database: Database,
   options?: {
+    /** Paired again: its old connection is closed, and what it is doing goes on. */
     onRevoked?: (target: { tenantId: string; deviceId: string }) => void;
+    /** Taken away by its owner: what it is doing is stopped, then its connection is closed. */
+    onRemoved?: (target: {
+      tenantId: string;
+      deviceId: string;
+    }) => Promise<void>;
   },
 ): DeviceStore {
   const revoke = (target: { tenantId: string; deviceId: string }) =>
@@ -662,7 +668,8 @@ export function createDeviceStore(
             deviceId: registeredDevices.deviceId,
           }),
       );
-      if (removed) revoke({ tenantId, deviceId: removed.deviceId });
+      if (removed)
+        await options?.onRemoved?.({ tenantId, deviceId: removed.deviceId });
       return Boolean(removed);
     },
   };

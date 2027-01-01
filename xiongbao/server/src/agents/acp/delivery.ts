@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { type BaseEvent, EventType } from "@ag-ui/client";
+import { RUN_ENDED_EARLY } from "@xiongbao/shared/run-stop";
 import type { Delivery } from "../../tasks/delivery";
 import {
   DEFAULT_TIME_ZONE,
@@ -14,7 +15,8 @@ import {
   type DeliveryItem,
   type EvidenceGate,
 } from "../../tasks/evidence-gate";
-import { roundOnCard } from "../../tasks/turn-cards";
+import { roundOnCard, turnInFlight } from "../../tasks/turn-cards";
+import { workGoesOn } from "../../threads/making-way";
 import { emitRunEvent } from "../../threads/run-side-events";
 import type { AcpRelay } from "./relay";
 import type { AcpTurnStore } from "./turns";
@@ -329,6 +331,7 @@ export function createAcpDelivery(options: {
     ),
 
     started: guarded("started", undefined, async (turn: AcpDeliveryTurn) => {
+      const running = turnInFlight(turn.runId);
       const card = await cardOf(turn);
       if (!card?.tracked) return;
       if (card.acceptedAt === null) {
@@ -351,6 +354,13 @@ export function createAcpDelivery(options: {
       } else await delivery.attachRun(turn.tenantId, card.id, turn.runId);
       // This round is the card's: its end is written there when the turn ends (`endTurn`).
       roundOnCard(turn.runId, turn.tenantId, card.id);
+      // Stopped while the lines above were written: it ended without knowing of this card.
+      if (running && !turnInFlight(turn.runId) && !workGoesOn(turn.runId))
+        await delivery.runEnded(turn.tenantId, card.id, {
+          runId: turn.runId,
+          failed: true,
+          error: RUN_ENDED_EARLY,
+        });
     }),
 
     reported: guarded(
