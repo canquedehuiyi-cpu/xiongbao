@@ -991,8 +991,10 @@ export function ChannelChat({
     historyWasRead.current = false;
     const subscription = agent.subscribe?.({
       onRunErrorEvent: ({ event }) => {
-        if (event.message === HISTORY_UNREAD)
-          historyMissing.current = "refused";
+        if (event.message !== HISTORY_UNREAD) return;
+        historyMissing.current = "refused";
+        // Said on coming back to a turn: what that went on to do was never brought here.
+        if (joiningAgain.current) historyWasRead.current = false;
       },
     });
     return () => subscription?.unsubscribe();

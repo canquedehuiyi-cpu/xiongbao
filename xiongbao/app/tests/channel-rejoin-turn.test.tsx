@@ -17,6 +17,7 @@ import { GlobalRegistrator } from "@happy-dom/global-registrator";
 import { type InfiniteData, QueryClientProvider } from "@tanstack/react-query";
 import { act, cleanup, render, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { HISTORY_UNREAD } from "@xiongbao/shared/history-unread";
 import { RUN_ENDED_EARLY } from "@xiongbao/shared/run-stop";
 import { z } from "zod";
 import { ChannelChat } from "@/components/channels/channel-chat";
@@ -96,6 +97,8 @@ let historyAfter: Promise<void> | undefined;
 let connectAfter: (Promise<void> | undefined)[] = [];
 /** 网慢：每一次接过去都晚这么久才有回音。 */
 let connectTakesMs = 0;
+/** 服务器这会儿读不出以前的内容（`history-unread.ts`）。 */
+let historyDown = false;
 /** 发一句，请求还在路上。 */
 let runAfter: Promise<void> | undefined;
 let originalFetch: typeof fetch;
@@ -247,6 +250,10 @@ beforeAll(() => {
         await connectAfter.shift();
         await new Promise((resolve) => setTimeout(resolve, connectTakesMs));
         return stream(async (one) => {
+          if (historyDown) {
+            one.send({ type: "RUN_ERROR", message: HISTORY_UNREAD });
+            return one.end();
+          }
           one.send({ type: "MESSAGES_SNAPSHOT", messages: [] });
           await historyAfter;
           const begun = log.findLastIndex((e) => e.type === "RUN_STARTED");
@@ -310,7 +317,9 @@ beforeAll(() => {
         });
       }
       if (/\/threads\/[^/]+\/messages$/.test(pathname))
-        return NativeResponse.json({ messages: stored });
+        return historyDown
+          ? NativeResponse.json({ error: "down" }, { status: 503 })
+          : NativeResponse.json({ messages: stored });
       return NativeResponse.json(
         { error: "not in the fixture" },
         { status: 404 },
@@ -353,6 +362,7 @@ beforeEach(() => {
   historyAfter = undefined;
   connectAfter = [];
   connectTakesMs = 0;
+  historyDown = false;
   runAfter = undefined;
   tried = 0;
   turnsDown = null;
@@ -1435,3 +1445,20 @@ test("十步同时在做，连接悄悄关上又接回来：十步都还写着�
   await passing(1_000);
   expect(going()).toBe(10);
 }, 40_000);
+
+test("断着的时候它做完了，接回来时服务器读不出以前的内容：排着的一句留着，不带着少了一截的对话发出去", async () => {
+  const page = await halfway();
+  await act(async () => goOffline());
+  await type(page, "做完告诉我", "排队发送");
+  finish();
+  historyDown = true;
+  await act(async () => goOnline());
+  await waitFor(
+    () =>
+      expect(unsentAt(place).map(({ status, text }) => [status, text])).toEqual(
+        [["unsent", "做完告诉我"]],
+      ),
+    { timeout: 9_000 },
+  );
+  expect(runs).toHaveLength(1);
+}, 20_000);
