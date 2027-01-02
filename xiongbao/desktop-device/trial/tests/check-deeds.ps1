@@ -51,6 +51,9 @@ Try-It 'the number goes from the trial to the installed app: not the trial''s' @
     (Starts 900 100 104 'xiongbao-trial-runner.exe'), (Ends 990 104), (Starts 1000 200 104 'xiongbao-runner.exe'), (Reads 1010 104 'xiongbao-runner.exe' $roots), (Ends 1100 104))
 Try-It 'the same, and Windows did not say that the trial''s had ended: not the trial''s' @() @(
     (Starts 900 100 104 'xiongbao-trial-runner.exe'), (Starts 1000 200 104 'xiongbao-runner.exe'), (Reads 1010 104 'xiongbao-runner.exe' $roots), (Ends 1100 104))
+Try-It 'what Windows itself does carries no program name: not the trial''s, and no error' @() @(
+    (Starts 1000 100 104 'xiongbao-trial-runner.exe'), (At 1010 4663 4 @{ ProcessName = ''; ObjectName = "$formal\$roots"; AccessMask = '0x1' })
+    (At 1011 5156 4 @{ DestAddress = '10.0.0.9'; DestPort = '443'; Protocol = '6' }), (Ends 1100 104))
 function Other([double]$Ms, [string]$Name, [string]$Address) {
     At $Ms 4663 104 @{ ProcessName = "C:\$Name"; ObjectName = "C:\Users\a\AppData\$Name.txt"; AccessMask = '0x2' }
     At ($Ms + 1) 5156 104 @{ Application = "\device\c\$Name"; SourceAddress = '127.0.0.1'; SourcePort = '5000'; DestAddress = $Address; DestPort = '443'; Protocol = '6' }

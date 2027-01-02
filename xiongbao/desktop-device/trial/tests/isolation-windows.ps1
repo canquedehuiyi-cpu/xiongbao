@@ -250,7 +250,8 @@ function Get-Deeds([string]$Program, [int[]]$Roots, [datetime]$From, [int[]]$Run
     $runs = 0
     foreach ($event in Read-Audit 4656, 4657, 4663 $From) {
         $seen++
-        $by = Split-Path -Leaf "$($event.ProcessName)"
+        # Not `Split-Path`, which throws on no name: what Windows itself does to a file has none.
+        $by = "$($event.ProcessName)" -replace '^.*\\'
         $theirs = & $its $event $by
         if ($null -eq $theirs) { continue }
         $mask = [long]"$($event.AccessMask ?? 0)"
@@ -266,7 +267,7 @@ function Get-Deeds([string]$Program, [int[]]$Roots, [datetime]$From, [int[]]$Run
     $taken = [Collections.Generic.HashSet[string]]::new()
     $talk = [Collections.Generic.HashSet[string]]::new()
     foreach ($event in Read-Audit 5154, 5156, 5157, 5158 $From) {
-        $by = Split-Path -Leaf "$($event.Application)"
+        $by = "$($event.Application)" -replace '^.*\\'
         $theirs = & $its $event $by
         if ($null -eq $theirs) { continue }
         if (-not $theirs) { $null = $former.Add("$by $($event.Id) $($event.SourceAddress):$($event.SourcePort) $($event.DestAddress):$($event.DestPort)") }
@@ -616,7 +617,7 @@ try {
     $deeds = Get-Deeds 'xiongbao-trial.exe' $trials $from $running
     Say "INFO 审计：甲乙两轮里试用版打开 $($trials.Count) 次，一共启动了 $($deeds.Programs.Count) 个进程，这段时间 Windows 记下 $($deeds.Seen) 条文件和注册表访问"
     $deeds.Programs | Group-Object { Split-Path -Leaf $_.Path } | ForEach-Object { Say "       $($_.Count) 个 $($_.Name)" }
-    Say "INFO 审计：进程号在前一个程序结束后又给了别的程序 $($deeds.Gaps.Count) 回，其中 50 毫秒内的 $(@($deeds.Gaps -lt 50).Count) 回$(if ($deeds.Gaps) { '，最快隔 {0:0.0} 毫秒' -f $deeds.Gaps[0] })"
+    Say "INFO 审计：进程号在前一个程序结束后又给了别的程序 $($deeds.Gaps.Count) 回，其中 50 毫秒内的 $(@($deeds.Gaps -lt 50).Count) 回$(if ($deeds.Gaps) { "，最快的几回隔 $(($deeds.Gaps | Select-Object -First 5 | ForEach-Object { '{0:0.0}' -f $_ }) -join '、') 毫秒" })"
     Test-That (-not $deeds.Objects) '审计：试用版的所有进程没有打开过正式版的任何文件、文件夹和注册表项；开机启动那一项，客户端和 runner 没有碰过' $deeds.Objects
     $parts = 'xiongbao-trial.exe', 'xiongbao-trial-runner.exe', 'msedgewebview2.exe'
     $names = @($deeds.Programs | ForEach-Object { Split-Path -Leaf $_.Path })
