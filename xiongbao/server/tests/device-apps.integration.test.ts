@@ -797,7 +797,7 @@ test("computer_app_call write_note waits for approval, runs once after approve, 
   await expect(device.call("computer_app_call", wipe)).rejects.toThrow();
   expect(device.sent("apps.call")).toHaveLength(1);
 
-  // Long arguments: the card shows at most 2 KB of them; the request itself keeps them whole.
+  // Long arguments: the card shows all of them, as the request itself keeps them.
   const long = {
     app: "Notes",
     tool: "write_note",
@@ -812,8 +812,7 @@ test("computer_app_call write_note waits for approval, runs once after approve, 
   const shown = String(
     (card?.action.args as { args?: string } | undefined)?.args,
   );
-  expect(new TextEncoder().encode(shown).length).toBeLessThanOrEqual(2048);
-  expect(shown.endsWith("…")).toBeTrue();
+  expect(JSON.parse(shown)).toEqual(long.args);
   const stored = (await device.requests()).find(
     (candidate) => candidate.action.toolCallId === "long-args",
   );

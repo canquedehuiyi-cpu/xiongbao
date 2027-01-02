@@ -1,3 +1,12 @@
+import {
+  amountOf,
+  CARD_ROOM,
+  type Folded,
+  type FoldRoom,
+  foldList,
+  foldText,
+  listText,
+} from "./approval-shown";
 import { OFFER_CHECK_IN_TOOL } from "./check-in-offer";
 import { SHOW_APP_ACCESS_TOOL } from "./connect-prompt";
 import {
@@ -391,19 +400,45 @@ const INTERNAL_ARGS = new Set([
 ]);
 
 /**
+ * An action's arguments without those handles, for its card. Only a computer's or a folder's own actions
+ * carry them: to an app, `ref` is an argument like any other, such as the branch it writes to.
+ */
+export function listedArgs(action: {
+  toolRef: string;
+  args: unknown;
+}): unknown {
+  const { args } = action;
+  if (!/^(?:computer_|host\/)/.test(action.toolRef)) return args;
+  if (!args || typeof args !== "object" || Array.isArray(args)) return args;
+  return Object.fromEntries(
+    Object.entries(args).filter(([key]) => !INTERNAL_ARGS.has(key)),
+  );
+}
+
+/**
  * What an approval would send, as labelled lines for its card: "Text: hello", "To: sam@example.test".
  * 标签由参数名生成（`wordsOf`），和应用工具名一样保持英文，不翻；值里的是/否写成中文。
  * The card showed the arguments as JSON, and a click read `{ "ref": "f3e43", "snapshotId": 4 }`, two
- * handles to a page snapshot nobody can see. Those are left out, so a click has nothing to add to its
- * title and shows no lines at all. Everything else stays whole: nobody allows what they were not shown.
+ * handles to a page snapshot nobody can see. Those are left out before it comes here (`listedArgs`), so
+ * a click has nothing to add to its title and shows no lines at all. Everything else stays whole: nobody
+ * allows what they were not shown. An argument that is null is one too, as that can take away what was
+ * there (a link's end date): those are named in one line of their own, for a model also writes null where
+ * it has nothing to say.
+ * A line too long to lay out at once also carries what to show first and how much that leaves out
+ * (`folded`, by `room`), for the surface to draw with a way to the rest.
  */
 export function approvalDetails(
   args: unknown,
-): { label: string; value: string }[] {
+  room: FoldRoom = CARD_ROOM,
+): ApprovalLine[] {
   if (!args || typeof args !== "object" || Array.isArray(args)) return [];
-  return Object.entries(args).flatMap(([key, value]) => {
-    if (INTERNAL_ARGS.has(key) || value === undefined || value === null)
+  const empty: string[] = [];
+  const lines: ApprovalLine[] = Object.entries(args).flatMap(([key, value]) => {
+    if (value === undefined) return [];
+    if (value === null) {
+      empty.push(labelOf(key));
       return [];
+    }
     const text =
       typeof value === "string"
         ? value
@@ -413,16 +448,100 @@ export function approvalDetails(
             : "否"
           : typeof value === "number"
             ? String(value)
-            : Array.isArray(value) &&
-                value.every((entry) => typeof entry === "string")
-              ? value.join(", ")
+            : Array.isArray(value)
+              ? listText(value)
               : JSON.stringify(value, null, 2);
-    const words = wordsOf(key)
-      .map((word) => ACRONYMS[word] ?? word)
-      .join(" ");
-    const label = words ? words.charAt(0).toUpperCase() + words.slice(1) : key;
-    return [{ label, value: text }];
+    const folded = Array.isArray(value)
+      ? foldList(value, room)
+      : foldText(text, room);
+    return [
+      { label: labelOf(key), value: text, ...(folded ? { folded } : {}) },
+    ];
   });
+  if (empty.length === 0) return lines;
+  const value = empty.join("、");
+  const folded = foldText(value, room);
+  return [
+    ...lines,
+    { label: "写明为空", value, ...(folded ? { folded } : {}) },
+  ];
+}
+
+/** An argument's name as a card's label: "expires_at" reads "Expires at". */
+function labelOf(key: string): string {
+  const words = wordsOf(key)
+    .map((word) => ACRONYMS[word] ?? word)
+    .join(" ");
+  return words ? words.charAt(0).toUpperCase() + words.slice(1) : key;
+}
+
+export type ApprovalLine = { label: string; value: string; folded?: Folded };
+
+/** How many of an action's lines a surface that does not show them names one by one. */
+const NAMED_LINES = 6;
+/** Words in the name of an argument that says who or where an action goes to. */
+const RECIPIENT_WORDS = new Set([
+  "to",
+  "cc",
+  "bcc",
+  "recipient",
+  "recipients",
+  "receiver",
+  "receivers",
+  "channel",
+  "channels",
+  "chat",
+  "conversation",
+]);
+
+/**
+ * What an action carries, by name and amount and not what it says: 「To 25 人、Subject 7 字、Body 1320 字」,
+ * 「命令 2240 字」. For a surface that asks with no room for the content, a chat app's card or a phone's
+ * notification, to say what it leaves out. Who it goes to comes first, whatever order the arguments are
+ * in: past the sixth they are only counted. Undefined where there is nothing to leave out, as for a click.
+ * `args` is the same masked copy `approvalContent` takes.
+ */
+export function approvalAmounts(action: {
+  toolRef: string;
+  args: unknown;
+}): string | undefined {
+  const args = listedArgs(action);
+  if (!args || typeof args !== "object" || Array.isArray(args))
+    return undefined;
+  const command = (args as { command?: unknown }).command;
+  if (COMMAND_TOOLS.has(action.toolRef) && typeof command === "string")
+    return `命令 ${amountOf(command)}`;
+  const named = Object.entries(args).flatMap(([key, value]) => {
+    if (action.toolRef.startsWith("host/") && FOLDER_HANDLES.has(key))
+      return [];
+    if (value === undefined) return [];
+    const recipient = wordsOf(key).some((word) => RECIPIENT_WORDS.has(word));
+    // An empty Bcc goes to nobody.
+    if (
+      recipient &&
+      (Array.isArray(value)
+        ? value.length === 0
+        : value === "" || value === null)
+    )
+      return [];
+    const label = labelOf(key);
+    const name = label.length > 24 ? `${label.slice(0, 23)}…` : label;
+    if (value === null) return [{ rank: 2, said: `${name} 为空` }];
+    const counted = typeof value === "string" || typeof value === "object";
+    return [
+      {
+        rank: recipient ? 0 : 1,
+        said: counted ? `${name} ${amountOf(value)}` : name,
+      },
+    ];
+  });
+  if (named.length === 0) return undefined;
+  const said = named
+    .sort((a, b) => a.rank - b.rank)
+    .slice(0, NAMED_LINES)
+    .map((line) => line.said)
+    .join("、");
+  return named.length > NAMED_LINES ? `${said}等 ${named.length} 项` : said;
 }
 
 /**
@@ -445,7 +564,7 @@ export type ApprovalContent =
       access?: string;
       timeout?: string;
     }
-  | { kind: "fields"; fields: { label: string; value: string }[] };
+  | { kind: "fields"; fields: ApprovalLine[] };
 
 const COMMAND_TOOLS = new Set(["computer_run_command", "host/run_command"]);
 const FOLDER_HANDLES = new Set(["grantId", "actorId", "botId"]);
@@ -456,11 +575,10 @@ export function approvalContent(action: {
   args: unknown;
   target?: unknown;
 }): ApprovalContent | null {
+  const listed = listedArgs(action);
   const args =
-    action.args &&
-    typeof action.args === "object" &&
-    !Array.isArray(action.args)
-      ? (action.args as Record<string, unknown>)
+    listed && typeof listed === "object" && !Array.isArray(listed)
+      ? (listed as Record<string, unknown>)
       : undefined;
   const folder = action.toolRef.startsWith("host/");
   if (

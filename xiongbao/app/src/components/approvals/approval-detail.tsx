@@ -23,6 +23,7 @@ import {
 import { currentUserQueryOptions } from "@/lib/auth/queries";
 import { cn } from "@/lib/utils";
 import { ApprovalContent } from "./approval-content";
+import { FoldedText } from "./folded";
 
 /*
  * 审批详情（`/approvals?id=<审批 id>`）：手机网页上批一条「等你确认」，设计稿第 5 屏（外部员工 Task 12）。
@@ -176,7 +177,7 @@ function OneApproval({ id }: { id: string }) {
 
             {raw ? (
               <pre className="m-0 whitespace-pre-wrap break-all rounded-[10px] bg-[color:var(--wb-rail,var(--muted))] p-3 font-mono text-[13px]">
-                {raw}
+                <FoldedText text={raw} />
               </pre>
             ) : null}
 

@@ -1,6 +1,12 @@
 import { createHash } from "node:crypto";
 import { RunAgentInputSchema } from "@ag-ui/core/schemas";
-import { approvalPhrase } from "@xiongbao/shared/tool-name";
+import {
+  listAmount,
+  listCutNote,
+  textAmount,
+  textCutNote,
+} from "@xiongbao/shared/approval-shown";
+import { approvalAmounts, approvalPhrase } from "@xiongbao/shared/tool-name";
 import {
   type ApprovalContinuation,
   currentApprovalContext,
@@ -9,6 +15,7 @@ import {
 } from "@xiongbao/toolkit/continuation";
 import type { ApprovalVia } from "../../../shared/approval-via";
 import type { AuditEventInput, AuditInitiator } from "../audit";
+import { shortName } from "../brand";
 import { cutAtCodeUnits } from "../channels/text";
 import { entryCardRefOf } from "../tasks/turn-cards";
 import type { ContinuationReceipt } from "./continuation-protocol";
@@ -309,6 +316,12 @@ export type ApprovalCandidate = {
   scope: string;
   args: unknown;
   target?: unknown;
+  /**
+   * What the card shows in place of `args`, where those are not for reading: a private-share check's
+   * name the content by a digest and its first line, and this is the whole of it and who it goes to.
+   * Saved with the request and, as `display`, never part of the action.
+   */
+  shown?: unknown;
   /**
    * What the card shows besides the action and is not part of it: saved with the request, never in
    * its digest or its equivalence. A local app tool's description lives here, because the device
@@ -959,7 +972,18 @@ const BARE = String.raw`(?:[^\s;&|<>()\`'"\\]|\\.)+`;
  * operator, so `-phunter2&&rm -rf ./reports` keeps the `&&rm ...`. A quote that is never closed takes
  * the bare text after it.
  */
-const SECRET = String.raw`((?:${DOUBLE_QUOTED}|${SINGLE_QUOTED}|${BARE})+|["'](?:[^\s;&|<>()\`'"\\]|\\.)*)`;
+const secretWord = (double: string, single: string) =>
+  String.raw`((?:${double}|${single}|${BARE})+|["'](?:[^\s;&|<>()\`'"\\]|\\.)*)`;
+const SECRET = secretWord(DOUBLE_QUOTED, SINGLE_QUOTED);
+/**
+ * The same in a text that is only the start of a longer one, where a quote may close after the cut: a
+ * quote still open there runs up to it. Read as never closed it would end at its first space, and the
+ * rest of a password of several words would stay in sight.
+ */
+const SECRET_TO_CUT = secretWord(
+  String.raw`"(?:[^"\\\n]|\\.)*(?:"|\\?$)`,
+  String.raw`'[^'\n]*(?:'|$)`,
+);
 
 const ONE_QUOTED = new RegExp(`^(?:${DOUBLE_QUOTED}|${SINGLE_QUOTED})$`);
 
@@ -1007,18 +1031,25 @@ function runsCode(value: string, open = ""): boolean {
   return false;
 }
 
-/** The quote that is open at `at` in `text` (`"`, `'`), or "" outside quotes; escapes count as the shell reads them. */
-function openQuoteAt(text: string, at: number): string {
+/**
+ * Reads which quote is open (`"`, `'`, or "" outside quotes) at each place asked for, in order, as the
+ * shell counts escapes. It reads on from the last place, so a long text full of secrets is read once
+ * and not once for every secret in it.
+ */
+function quotesOf(text: string): (at: number) => string {
   let open = "";
-  for (let index = 0; index < at; index++) {
-    const char = text[index];
-    if (open === "'") {
-      if (char === "'") open = "";
-    } else if (char === "\\") index++;
-    else if (char === '"') open = open ? "" : '"';
-    else if (char === "'" && !open) open = "'";
-  }
-  return open;
+  let index = 0;
+  return (at) => {
+    for (; index < at; index++) {
+      const char = text[index];
+      if (open === "'") {
+        if (char === "'") open = "";
+      } else if (char === "\\") index++;
+      else if (char === '"') open = open ? "" : '"';
+      else if (char === "'" && !open) open = "'";
+    }
+    return open;
+  };
 }
 
 /** Where `quote` closes in `value` (escapes skipped inside double quotes), or -1. */
@@ -1042,9 +1073,12 @@ type Mask = (
  * A masker that knows the quotes around it. A password inside an outer quoted command, such as
  * `sh -c "mysql --password hunter2"; rm -rf ./reports`, ends where that outer quote closes; read
  * alone, the outer closing quote would open another piece of the password and swallow the commands
- * after it, hiding them from the person approving.
+ * after it, hiding them from the person approving. One text's matches, in the order they stand in it.
+ * Where the text was `cut`, a value that runs to the cut goes whole, whatever is in it: where it ends, and
+ * what comes after it, is not known.
  */
-function inQuotes(mask: Mask) {
+function inQuotes(mask: Mask, cut: boolean) {
+  let quoteAt: ((at: number) => string) | undefined;
   return (
     match: string,
     before: string,
@@ -1052,7 +1086,10 @@ function inQuotes(mask: Mask) {
     offset: number,
     whole: string,
   ): string => {
-    const quote = openQuoteAt(whole, offset + before.length);
+    if (cut && offset + match.length === whole.length)
+      return `${before}[private value]`;
+    quoteAt ??= quotesOf(whole);
+    const quote = quoteAt(offset + before.length);
     const end = quote ? closingQuote(value, quote) : -1;
     if (end < 0) return mask(match, before, value, quote);
     const inner = value.slice(0, end);
@@ -1078,82 +1115,211 @@ function maskedUser(
   return `${before}${quoted}${inner.slice(0, colon + 1)}[private value]${quoted}`;
 }
 
-export function approvalPreview(args: unknown, depth = 0): unknown {
-  if (depth > 4) return "…";
-  if (Array.isArray(args))
-    return args.slice(0, 20).map((value) => approvalPreview(value, depth + 1));
-  if (args && typeof args === "object")
-    return Object.fromEntries(
-      Object.entries(args)
-        .slice(0, 20)
-        .map(([key, value]) => [
-          key,
-          // Secrets by name. Not `text` or `content`: what is typed, written or sent is exactly
-          // what the person is approving, and hiding it let a Bot get "Allow once" on a payload
-          // nobody could see. Secret-looking values inside it are still masked below.
-          /pass|secret|token|authorization|cookie|credential/i.test(key)
-            ? "[private value]"
-            : approvalPreview(value, depth + 1),
-        ]),
-    );
-  if (typeof args === "string")
-    return (
-      (args.length > 2000 ? `${cutAtCodeUnits(args, 1999)}…` : args)
-        .replace(
-          new RegExp(
-            String.raw`((?:password|token|secret|api[_-]?key)\s*[=:]\s*)${SECRET}`,
-            "gi",
-          ),
-          inQuotes(masked),
-        )
-        // A command's own ways of passing one: `--password hunter2`, mysql's `-phunter2`,
-        // `curl -u admin:hunter2` and a Basic header. The command around them stays readable, and
-        // each secret ends at a shell operator: `-phunter2&&rm -rf ./reports` keeps the `&&rm ...`.
-        .replace(
-          new RegExp(String.raw`(--pass(?:word|wd)\s+)(?!-)${SECRET}`, "gi"),
-          inQuotes(masked),
-        )
-        .replace(
-          new RegExp(
-            String.raw`(\b(?:mysql|mysqldump|mysqladmin|mariadb)\b[^;&|\n]*?\s-p)(?!\s)${SECRET}`,
-            "gi",
-          ),
-          inQuotes(masked),
-        )
-        .replace(
-          // Only curl and wget take user:password after -u / --user: `sed -u` and `sort -u` are flags,
-          // and what follows them is the script or the data the person is approving.
-          new RegExp(
-            String.raw`(\b(?:curl|wget)\b[^;&|\n]*?\s(?:-u|--user)\s+)(?!-)${SECRET}`,
-            "gi",
-          ),
-          inQuotes(maskedUser),
-        )
-        .replace(
-          /(Authorization:\s*Basic\s+)[A-Za-z0-9+/=._~-]+/gi,
-          "$1[private value]",
-        )
-        .replace(/Bearer\s+[^\s;&|<>()`'"]+/gi, "Bearer [private value]")
-    );
-  return args;
+/**
+ * Masks the secret after a flag that only some commands take it after (mysql's `-p`, curl's `-u`), in
+ * the same command: up to the next `;`, `&`, `|` or line. Read in one pass, the command and then its
+ * flag, because a single pattern for both starts over at every further "curl" in a text that has no
+ * flag, and a long text written that way would hold the server up for seconds.
+ */
+function maskAfterFlag(
+  text: string,
+  commands: string,
+  flag: string,
+  mask: Mask,
+  cut: boolean,
+): string {
+  const command = new RegExp(String.raw`\b(?:${commands})\b`, "gi");
+  const secret = cut ? SECRET_TO_CUT : SECRET;
+  const next = new RegExp(`(${flag})${secret}|[;&|\\n]`, "gi");
+  const replace = inQuotes(mask, cut);
+  let said = "";
+  let done = 0;
+  for (;;) {
+    const named = command.exec(text);
+    if (!named) break;
+    next.lastIndex = command.lastIndex;
+    const found = next.exec(text);
+    if (!found) break;
+    command.lastIndex = next.lastIndex;
+    const [match, before, value] = found;
+    if (before === undefined || value === undefined) continue;
+    said += text.slice(done, found.index);
+    said += replace(match, before, value, found.index, text);
+    done = next.lastIndex;
+  }
+  return said + text.slice(done);
 }
 
-/** How much of a local app call's arguments its card shows (device MCP bridge §4.5). */
-const APP_ARGS_PREVIEW_BYTES = 2048;
+/**
+ * A text as it may be shown: whole, with the secret-looking values in it masked. `cut` says it is only
+ * the start of a longer one.
+ */
+function maskedText(text: string, cut: boolean): string {
+  const secret = cut ? SECRET_TO_CUT : SECRET;
+  const named = text
+    .replace(
+      new RegExp(
+        String.raw`((?:password|token|secret|api[_-]?key)\s*[=:]\s*)${secret}`,
+        "gi",
+      ),
+      inQuotes(masked, cut),
+    )
+    // A command's own ways of passing one: `--password hunter2`, mysql's `-phunter2`,
+    // `curl -u admin:hunter2` and a Basic header. The command around them stays readable, and
+    // each secret ends at a shell operator: `-phunter2&&rm -rf ./reports` keeps the `&&rm ...`.
+    .replace(
+      new RegExp(String.raw`(--pass(?:word|wd)\s+)(?!-)${secret}`, "gi"),
+      inQuotes(masked, cut),
+    );
+  return maskAfterFlag(
+    maskAfterFlag(
+      named,
+      "mysql|mysqldump|mysqladmin|mariadb",
+      String.raw`\s-p(?!\s)`,
+      masked,
+      cut,
+    ),
+    // Only curl and wget take user:password after -u / --user: `sed -u` and `sort -u` are flags,
+    // and what follows them is the script or the data the person is approving.
+    "curl|wget",
+    String.raw`\s(?:-u|--user)\s+(?!-)`,
+    maskedUser,
+    cut,
+  )
+    .replace(
+      /(Authorization:\s*Basic\s+)[A-Za-z0-9+/=._~-]+/gi,
+      "$1[private value]",
+    )
+    .replace(/Bearer\s+[^\s;&|<>()`'"]+/gi, "Bearer [private value]");
+}
 
 /**
- * An action's arguments as a card shows them: {@link approvalPreview}, except for a local app's
- * call, which shows the app and tool (the gateway's own names), the tool's description from the
- * device's list (`display`), and the tool's arguments masked by `approvalPreview` first and then as
- * JSON cut to 2 KB. Display only: what is approved and run is the whole call, bound by the action
- * digest.
+ * The most of one action's arguments a page is given, in characters. Far more than a person reads on
+ * a card, and a limit all the same: one action must not be able to hold up the page that shows it.
  */
-export function approvalArgsPreview(action: {
-  toolRef: string;
-  args: unknown;
-  target?: unknown;
-  display?: unknown;
-}): unknown {
+export const APPROVAL_SHOWN_CHARS = 100_000;
+/**
+ * The most of one text that is read for secrets, and so the most of it that can be shown. In a secret of
+ * about half a million characters a pattern gives up without a word, and that secret and every one after
+ * it in the text would be shown as they are.
+ */
+const MASKED_CHARS = 2 * APPROVAL_SHOWN_CHARS;
+/** How deep arguments are followed: deeper than anything an app takes, and an end to what is not. */
+const SHOWN_DEPTH = 32;
+
+/**
+ * An action's arguments as the person approving may see them: all of them, with the secrets masked.
+ *
+ * Nothing is left out without saying so. Past `limit` characters a text, a list or a set of arguments
+ * ends with how much there is and how much is not shown, and the short arguments are kept before the
+ * long ones: a body of any length does not push out who it goes to.
+ */
+export function approvalPreview(
+  args: unknown,
+  limit = APPROVAL_SHOWN_CHARS,
+): unknown {
+  return fitted(args, limit, maskedText);
+}
+
+function fitted(
+  value: unknown,
+  limit: number,
+  said: (text: string, cut: boolean) => string,
+): unknown {
+  const size = JSON.stringify(value)?.length ?? 0;
+  const left = size > limit ? limit : Number.POSITIVE_INFINITY;
+  return shownWithin({ left, said }, value, 0);
+}
+
+function shownWithin(
+  room: { left: number; said: (text: string, cut: boolean) => string },
+  value: unknown,
+  depth: number,
+): unknown {
+  if (typeof value === "string") {
+    const read = cutAtCodeUnits(value, MASKED_CHARS);
+    // Masked before it is cut, so a cut never leaves the first half of a secret behind.
+    const text = room.said(read, read !== value);
+    const shown =
+      text.length > room.left
+        ? cutAtCodeUnits(text, Math.max(0, room.left))
+        : text;
+    room.left -= shown.length;
+    if (shown === text && read === value) return text;
+    // Counted as the text was written, and not by how little is left of it with a long secret masked.
+    const total = Math.max(
+      textAmount(value).total,
+      text.length + value.length - read.length,
+    );
+    return shown + textCutNote(total, total - shown.length);
+  }
+  if (!value || typeof value !== "object") return value;
+  if (depth > SHOWN_DEPTH) return "（这里套了太多层，没有显示）";
+  if (Array.isArray(value)) {
+    const shown: unknown[] = [];
+    for (const entry of value) {
+      if (room.left <= 0) break;
+      // A few characters for the entry itself, so a long list of nothing has an end too.
+      room.left -= 4;
+      shown.push(shownWithin(room, entry, depth + 1));
+    }
+    if (shown.length === value.length) return shown;
+    const { total } = listAmount(value);
+    return [...shown, listCutNote(total, total - shown.length)];
+  }
+  const entries = Object.entries(value);
+  const turns = entries.map((_, index) => index);
+  if (Number.isFinite(room.left)) {
+    const sizes = entries.map(
+      ([, entry]) => JSON.stringify(entry)?.length ?? 0,
+    );
+    turns.sort((a, b) => (sizes[a] ?? 0) - (sizes[b] ?? 0));
+  }
+  const shown = new Map<number, unknown>();
+  for (const index of turns) {
+    if (room.left <= 0) break;
+    const [key, entry] = entries[index] as [string, unknown];
+    room.left -= key.length + 4;
+    shown.set(
+      index,
+      // Secrets by name. Not `text` or `content`: what is typed, written or sent is exactly
+      // what the person is approving, and hiding it let a Bot get "Allow once" on a payload
+      // nobody could see. Secret-looking values inside it are still masked (`maskedText`).
+      /pass|secret|token|authorization|cookie|credential/i.test(key)
+        ? "[private value]"
+        : shownWithin(room, entry, depth + 1),
+    );
+  }
+  const left = entries.length - shown.size;
+  return Object.fromEntries([
+    ...entries.flatMap(([key], index) =>
+      shown.has(index) ? [[key, shown.get(index)]] : [],
+    ),
+    ...(left > 0
+      ? [["没有显示的参数", listCutNote(entries.length, left)]]
+      : []),
+  ]);
+}
+
+/**
+ * An action's arguments as a card shows them: {@link approvalPreview}, except for a private-share check,
+ * which shows what it kept for its card (`shown`), and a local app's call, which shows the app and tool
+ * (the gateway's own names), the tool's description from the device's list (`display`), and the tool's
+ * arguments as JSON (device MCP bridge §4.5).
+ *
+ * Display only: what is approved and run is the whole call, bound by the action digest.
+ */
+export function approvalArgsPreview(
+  action: {
+    toolRef: string;
+    args: unknown;
+    target?: unknown;
+    display?: unknown;
+    shown?: unknown;
+    effect?: string;
+  },
+  limit = APPROVAL_SHOWN_CHARS,
+): unknown {
   const field = (value: unknown, key: string) =>
     value && typeof value === "object" && !Array.isArray(value)
       ? (value as Record<string, unknown>)[key]
@@ -1161,36 +1327,69 @@ export function approvalArgsPreview(action: {
   // --- app discovery (sub-project 3) ---
   if (action.toolRef === "computer_app_enable")
     return {
-      app: approvalPreview(field(action.target, "name")),
-      source: approvalPreview(field(action.display, "description")),
+      app: approvalPreview(field(action.target, "name"), limit),
+      source: approvalPreview(field(action.display, "description"), limit),
     };
   // --- end app discovery ---
-  if (action.toolRef !== APP_CALL_TOOL) return approvalPreview(action.args);
-  // Masked as an object, so secrets by name are hidden before the JSON is cut.
-  const json =
-    JSON.stringify(approvalPreview(field(action.args, "args") ?? {})) ?? "{}";
-  const bytes = new TextEncoder().encode(json);
-  const shown =
-    bytes.length > APP_ARGS_PREVIEW_BYTES
-      ? `${new TextDecoder()
-          .decode(bytes.slice(0, APP_ARGS_PREVIEW_BYTES - 3))
-          .replace(/\uFFFD+$/, "")}…`
-      : json;
+  if (action.effect === SHARE_EFFECT) {
+    if (action.shown === undefined) return shareKeptBefore(action.args, limit);
+    // Masked and fitted when it was kept (proactive/private-share.ts). Masking a masked text again
+    // would take its "[private value]" for a secret.
+    return limit < APPROVAL_SHOWN_CHARS
+      ? fitted(action.shown, limit, (text) => text)
+      : action.shown;
+  }
+  if (action.toolRef !== APP_CALL_TOOL)
+    return approvalPreview(action.args, limit);
   const description =
     field(action.display, "description") ?? field(action.target, "description");
   return {
     app: approvalPreview(
       field(action.target, "app") ?? field(action.args, "app"),
+      limit,
     ),
     tool: approvalPreview(
       field(action.target, "tool") ?? field(action.args, "tool"),
+      limit,
     ),
     ...(typeof description === "string"
-      ? { description: approvalPreview(description) }
+      ? { description: approvalPreview(description, limit) }
       : {}),
-    args: shown,
+    // Masked as an object, so secrets by name are hidden in the JSON too.
+    args:
+      JSON.stringify(
+        approvalPreview(field(action.args, "args") ?? {}, limit),
+      ) ?? "{}",
   };
 }
+
+/** The effect of a private-share check (`PRIVATE_SHARE_EFFECT`, proactive/private-share.ts). */
+const SHARE_EFFECT = "share_private";
+
+/**
+ * A share asked about before its card kept what it shows (`shown`): only the first 280 characters of
+ * the content and the first 200 of who it goes to were saved, with no word that there was more. The
+ * rest cannot be shown any more, and the card says so. It says "may": a short text with a secret in it
+ * was saved masked, so its digest does not match either, although all of it is there.
+ */
+function shareKeptBefore(args: unknown, limit: number): unknown {
+  const kept = approvalPreview(args, limit);
+  if (!args || typeof args !== "object" || Array.isArray(args)) return kept;
+  const { audience, preview, contentDigest } = args as Record<string, unknown>;
+  const { contentDigest: _digest, ...lines } = kept as Record<string, unknown>;
+  // Nobody in XiongBao, which is what an app's recipients counted as: 0 beside the people it goes to.
+  if (lines.recipients === 0) delete lines.recipients;
+  const whole =
+    typeof preview === "string" &&
+    createHash("sha256").update(preview).digest("hex") === contentDigest;
+  if (typeof audience === "string" && audience.length >= 200)
+    lines.audience = `${lines.audience}${startOnly(200)}`;
+  if (typeof preview === "string" && !whole)
+    lines.preview = `${lines.preview}${startOnly(280)}`;
+  return lines;
+}
+const startOnly = (chars: number) =>
+  `…（这条请求可能只存了开头 ${chars} 个字，后面要是还有，这里没有显示）`;
 
 /** Database parent columns, not HTTP claims or an owner-derived tenant. */
 export type ApprovalRecoveryContext = {
@@ -1303,6 +1502,23 @@ export function wantsTo(
   action: Parameters<typeof approvalPhrase>[0],
 ): string {
   return `${botName} 想要${afterChinese(approvalPhrase(action))}`;
+}
+
+/**
+ * 聊天软件的卡片和手机通知里不列要批准的内容（收件人、命令、正文），只说动作。没列出来的有哪些、各有多少、去哪里
+ * 看全，都写在这一句里，不让人以为看到的就是全部。去哪里看全写在前面：放不下的地方断掉的是后面。点击这类没有
+ * 别的内容的动作是 null。
+ */
+export function unshownWords(
+  action: Parameters<typeof approvalArgsPreview>[0],
+): string | null {
+  const amounts = approvalAmounts({
+    toolRef: action.toolRef,
+    args: approvalArgsPreview(action),
+  });
+  return amounts
+    ? `请到${shortName()}的「待审批」里看全再决定，这里没列出：${amounts}。`
+    : null;
 }
 
 /** 接在中文后面的一段说法：以英文、数字或路径开头时，前面留一个半角空格。 */

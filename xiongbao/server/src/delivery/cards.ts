@@ -72,6 +72,8 @@ export type ApprovalCard = {
   handedOff: boolean;
   offerConversation: boolean;
   conversationTitle: string | null;
+  /** 卡片上没列出来的内容有多少、去哪里看全（`unshownWords`）；没有别的内容时不写。 */
+  unshown?: string | null;
   detailUrl: string | null;
   actions: {
     primaryToken: string;
@@ -177,8 +179,9 @@ export function formatCardFallbackText(card: InteractiveCard): string {
       const head = card.handedOff
         ? `【${card.botName}】需要你亲自做：${card.phrase}`
         : `【${card.botName}】想要 ${card.phrase}`;
+      const unshown = card.unshown ? `\n${card.unshown}` : "";
       const tail = card.detailUrl ? `\n详情：${card.detailUrl}` : "";
-      return `${head}${where}${tail}`;
+      return `${head}${where}${unshown}${tail}`;
     }
     case "handin": {
       const summary = card.summary ? `\n${card.summary}` : "";
