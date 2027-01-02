@@ -11,6 +11,7 @@ import {
   not,
   sql,
 } from "drizzle-orm";
+import { createBotLifecycleStore } from "../agents/lifecycle";
 import type { Database } from "../db/client";
 import { deliveryInbox } from "../db/schema/delivery";
 import { workItems } from "../db/schema/work";
@@ -93,6 +94,7 @@ export function batchOf(item: {
 export type Said = { id: string; text: string };
 
 export function createInboundLine(database: Database) {
+  const lifecycle = createBotLifecycleStore(database);
   const ours = (id: string, owner: string) =>
     and(
       eq(workItems.kind, KIND),
@@ -126,6 +128,9 @@ export function createInboundLine(database: Database) {
             id: deliveryInbox.id,
             state: deliveryInbox.state,
             bindingId: deliveryInbox.bindingId,
+            ownerUserId: deliveryInbox.ownerUserId,
+            agentId: deliveryInbox.agentId,
+            createdAt: deliveryInbox.createdAt,
           })
           .from(deliveryInbox)
           .where(
@@ -141,6 +146,7 @@ export function createInboundLine(database: Database) {
       payload: payload as Record<string, unknown>,
       bindingId: byId.get(key)?.bindingId,
       state: byId.get(key)?.state,
+      said: byId.get(key),
     }));
   };
   const finish = (tx: Transaction, ids: string[], reason?: string) =>
@@ -235,7 +241,17 @@ export function createInboundLine(database: Database) {
           !before.payload.audience &&
           !before.payload.alone &&
           // What waited when the person's 熊宝 account was cut is not begun: what they said since is its own.
-          "accountCut" in before.payload === "accountCut" in lead.payload
+          "accountCut" in before.payload === "accountCut" in lead.payload &&
+          // 它说完以后本人暂停过这位员工：轮到时它不开工（`pausedSince`），后来说的不能跟着一起没了，自己成一批。
+          !(
+            before.said &&
+            (await lifecycle.pausedSince(
+              before.said.ownerUserId,
+              before.said.agentId,
+              before.said.createdAt,
+              tx,
+            ))
+          )
             ? before
             : lead;
         const already =

@@ -384,8 +384,9 @@ const touch = (
         ),
       ),
   );
-/** 队里的几条都到点了，谁都领得到。 */
-const due = (...ids: string[]) => touch({ runAt: sql`now()` }, ...ids);
+/** 队里的几条都到点了，谁都领得到。到点的先后就是说的先后：到点的时刻一样的，领到哪一条说不准。 */
+const due = (...ids: string[]) =>
+  touch({ runAt: sql`${workItems.createdAt}` }, ...ids);
 /** 换了一台服务器：队列里到点的都做掉。 */
 const sweep = async ({ router }: Server) => {
   await router.sweep("delivery.inbound");
@@ -1939,6 +1940,61 @@ describe("等着的时候情况变了，轮到时重新看", () => {
       (await begun(where, 2)).finish();
       expect((await second.over).kind).toBe("replied");
     }, 20_000);
+
+  test("暂停以前、恢复以后各说了两句：以前的不做、说一次；恢复以后的自己成一批，照做", async () => {
+    const here = server();
+    const where = await conversation();
+    // 网页上交代的一件，暂停不掐断它，也还挡在前面。
+    void inPage(where, "核对昨天的账单");
+    const checking = await begun(where, 1);
+    const heard: string[] = [];
+    const acknowledge = async (text: string) => void heard.push(text);
+    const before = await waitsIn(here, where, "顺便发给老王", { acknowledge });
+    await kept(where, "顺便发给老王");
+    expect((await say(here, where, "抄送我")).kind).toBe("merged");
+    await presses("pause");
+    await presses("resume");
+    const after = await waitsIn(here, where, "再查一下库存", { acknowledge });
+    await kept(where, "顺便发给老王", "再查一下库存");
+    expect((await say(here, where, "列个表")).kind).toBe("merged");
+    checking.finish();
+    expect(await before.over).toMatchObject({
+      kind: "failed",
+      message: PAUSED,
+    });
+    const next = await begun(where, 2);
+    expect(next.text).toBe("再查一下库存\n列个表");
+    next.finish();
+    expect((await after.over).kind).toBe("replied");
+    expect(heard).toHaveLength(2);
+    expect(await states(where)).toEqual([
+      "顺便发给老王：failed",
+      "抄送我：failed",
+      "再查一下库存：sent",
+      "列个表：sent",
+    ]);
+    expect(await queued(where)).toEqual([]);
+  }, 20_000);
+
+  test("收到前一句的服务器崩了，暂停又恢复以后在另一台上再说一句：也照做", async () => {
+    const where = await conversation();
+    const left = await leftByCrash(where, "顺便发给老王");
+    await presses("pause");
+    await presses("resume");
+    const here = server();
+    const second = await waitsIn(here, where, "再查一下库存");
+    await due(left);
+    await sweep(here);
+    expect(sent).toEqual([PAUSED]);
+    const next = await begun(where, 1);
+    expect(next.text).toBe("再查一下库存");
+    next.finish();
+    expect((await second.over).kind).toBe("replied");
+    expect(await states(where)).toEqual([
+      "顺便发给老王：failed",
+      "再查一下库存：sent",
+    ]);
+  }, 20_000);
 
   test("是同事暂停了他自己的那一份：本人排着的照做", async () => {
     const bob = {
