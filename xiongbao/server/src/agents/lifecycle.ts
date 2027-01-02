@@ -349,8 +349,9 @@ export function createBotLifecycleStore(database: Database) {
       ownerUserId: string,
       agentId: string,
       since: Date,
+      handle: Pick<Database, "select"> = database,
     ): Promise<boolean> {
-      const [now] = await database
+      const [now] = await handle
         .select({ agentId: botLifecycle.agentId })
         .from(botLifecycle)
         .where(
@@ -362,7 +363,7 @@ export function createBotLifecycleStore(database: Database) {
         )
         .limit(1);
       if (now) return true;
-      const [before] = await database
+      const [before] = await handle
         .select({ id: auditEvents.id })
         .from(auditEvents)
         .where(
