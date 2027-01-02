@@ -10,7 +10,11 @@ import { type AbstractAgent, type BaseEvent, EventType } from "@ag-ui/client";
 import { onlyEndedEarly } from "@xiongbao/shared/run-stop";
 import { isHeadlessWaitingEvent } from "@xiongbao/toolkit/headless-tools";
 import { isBotPaused } from "../agents/lifecycle";
-import { endsOnQuestion, ownDeliveryAccepted } from "../tasks/delivery-stream";
+import {
+  endsOnQuestion,
+  ownDeliveryAccepted,
+  waitsAtComputer,
+} from "../tasks/delivery-stream";
 import { AccountCutError, endedAtCut } from "../xiongbao-account/sign-in";
 
 const waits = (event: BaseEvent): boolean =>
@@ -38,6 +42,10 @@ type Running = {
   said?: number;
   /** 跑在别处（{@link runsElsewhere}）。 */
   elsewhere?: true;
+  /** 本人交代的活，后来的话不该掐断它（{@link isOwnWork}）。 */
+  own?: boolean;
+  /** 它接着做的是哪一轮：停下来等本人批准的那一轮，批准以后换了个编号接着做（{@link nowDoneBy}）。 */
+  carriesOn?: string;
   /** 没说完就被停下了；`accessLost`：因为它的人不能再用了。 */
   stopped?: { accessLost: boolean };
 };
@@ -64,6 +72,43 @@ export function saidItsLast(runId: string): void {
 export function runsElsewhere(runId: string): void {
   const run = running.get(runId);
   if (run) run.elsewhere = true;
+}
+
+/**
+ * 这一轮做的是本人交代的活：他说的一句话，或者那件活接着做的部分。他后来再说的不掐断它，等它做完（`ownWork`，
+ * `postgres-runner.ts`）。例行任务、长期目标这些自己开工的不算，照旧让本人先说。
+ */
+export function isOwnWork(runId: string, carriesOn?: string): void {
+  const run = running.get(runId);
+  if (!run) return;
+  run.own = true;
+  if (carriesOn) run.carriesOn = carriesOn;
+}
+
+/** `runId` 那件活现在由哪一轮在做：批准以后接着做的那一半有自己的编号。没有在接着做的，就是它自己。 */
+export function nowDoneBy(runId: string): string {
+  for (const [id, { carriesOn, stopped }] of running)
+    if (carriesOn === runId && !stopped) return id;
+  return runId;
+}
+
+/** 外部员工的活在它的电脑上自己排队，后来的话不用在这边等，也不在这边拦。 */
+export function linesUpItself(runId: string): void {
+  const run = running.get(runId);
+  if (run) run.own = false;
+}
+
+/** 这一轮跑在这个进程里。 */
+export const isRunHere = (runId: string): boolean => running.has(runId);
+
+/**
+ * 正在跑的这一轮是不是本人交代的活，做到哪一步了：还在做，或者说完了正在收尾。他停下了的不算；在等他到电脑前或登录网站的
+ * 也不算，那一等可能要十分钟，他这时说话多半就是来答它的。
+ */
+export function ownWorkOf(runId: string): "working" | "ending" | undefined {
+  const run = running.get(runId);
+  if (!run?.own || run.stopped || waitsAtComputer(run.events)) return undefined;
+  return reachedEnd(run) ? "ending" : "working";
 }
 
 /** 不是从这边停的，它自己那头没说完就停了：外部员工在电脑上被取消，或者电脑关了机。 */

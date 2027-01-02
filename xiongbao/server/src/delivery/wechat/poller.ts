@@ -22,6 +22,9 @@
  * 失败：`inbound` 抛错时本批停在这条，不存游标，下一轮服务器会从旧游标重发，已处理的靠去重跳过。
  * 同一条消息连续失败 3 次就跳过（只记消息 ID 和错误类名），推进游标，不让账号卡死。
  * 网络错误、`poll_failed`：这个账号 30 秒内不再认领。
+ *
+ * 一条一条处理，上一条做完才收下一条。例外是排着等本人前一件活的（`inbound` 的 `onWaiting`）：它在队里留了底，不占着
+ * 这个账号的轮询，做完照旧由它自己回。
  */
 import {
   type CredentialSecretReader,
@@ -46,6 +49,8 @@ export type WechatInbound = (
   message: IlinkMessage,
   /** 轮询器关停时中止（`stop`）；交给员工那一轮，让它尽快收尾。 */
   signal?: AbortSignal,
+  /** 这条要等前一件活做完、已经留了底时叫一次：可以接着收下一条了。 */
+  onWaiting?: () => void,
 ) => Promise<void>;
 
 export type WechatPollerDeps = {
@@ -106,6 +111,8 @@ export function createWechatPoller(deps: WechatPollerDeps) {
   const now = deps.now ?? (() => new Date());
   const states = new Map<string, AccountState>();
   const inFlight = new Set<Promise<void>>();
+  /** 排着等前一件活的几条，不占在途数；关停时也等它们收尾。 */
+  const waiting = new Set<Promise<void>>();
   /** 正在处理的账号 ID（含 `inbound` 跑得比租约还久的）。 */
   const active = new Set<string>();
   const maxInFlight = deps.maxInFlight ?? WECHAT_MAX_IN_FLIGHT;
@@ -158,6 +165,14 @@ export function createWechatPoller(deps: WechatPollerDeps) {
   async function disconnect(account: WechatAccount) {
     await deps.wechat.disconnect(account.id);
     states.delete(account.id);
+  }
+
+  /** 不等它了，接着收下一条；出了错只能记日志，这条已经算收下了。 */
+  function keepWaiting(handled: Promise<void>): void {
+    const rest: Promise<void> = handled
+      .catch((error) => logFailure("wechat-waiting-failed", error))
+      .finally(() => waiting.delete(rest));
+    waiting.add(rest);
   }
 
   async function pollOne(
@@ -213,7 +228,15 @@ export function createWechatPoller(deps: WechatPollerDeps) {
         Math.max(10, Math.floor(leaseMs / 3)),
       );
       try {
-        await deps.inbound(account, message, stopping.signal);
+        const { promise: waits, resolve: onWaiting } =
+          Promise.withResolvers<void>();
+        const handled = deps.inbound(
+          account,
+          message,
+          stopping.signal,
+          onWaiting,
+        );
+        await Promise.race([handled, waits.then(() => keepWaiting(handled))]);
       } catch (error) {
         if (lost) return;
         const failures = (state.failures.get(message.id) ?? 0) + 1;
@@ -275,7 +298,8 @@ export function createWechatPoller(deps: WechatPollerDeps) {
   }
 
   async function drain(): Promise<void> {
-    while (inFlight.size) await Promise.allSettled([...inFlight]);
+    while (inFlight.size + waiting.size)
+      await Promise.allSettled([...inFlight, ...waiting]);
   }
 
   return {

@@ -64,8 +64,43 @@ waits when another turn has it (`threads/one-at-a-time.ts`): on its queue where 
 none of it. Two wait in the server's memory, and a restart ends that wait: an automation, whose firing is
 closed as not done, and a board task on its second and last try, which then reads as not done. A routine or
 a goal is charged to the month only once the conversation is its own. A process that dies holding a
-conversation frees it when its heartbeat is 30 seconds old. A person's own message does not wait: it goes
-ahead of whatever runs, as before.
+conversation frees it when its heartbeat is 30 seconds old.
+
+A person's own message goes ahead of such work, as before; what the turn that made way was asked and had
+written stays in the conversation. It does not cut short what the person asked for themselves, and what they
+say is done in the order they said it, wherever they wrote (`PostgresAgentRunner.waitsBehind`). A page's
+message sent while earlier work is still to be done is refused with a reason (`RUN_ERROR`,
+`CONVERSATION_BUSY`): held on the server it would be written nowhere, and lost with the page or the process.
+The very message that is at work, sent again, is answered that it is at work.
+
+What a page sends by itself (the answer its person chose on a card, the result of a tool it ran) cannot be
+typed again, so it is not refused: it waits in the server's memory for the work in hand and then goes on,
+whether the page is still open or not. A restart while it waits loses it. The same card answered again
+meanwhile, from a page opened anew, goes with the later answer only; once the answer is at work, it is not
+taken a second time. Nor is the very same request, sent again over a line that dropped.
+
+A chat app's or a text's waits until the earlier work is over, two hours at most, and then says it never
+began. It is on the work queue (`delivery.inbound`, `delivery/line.ts`) from the moment it comes in until its
+turn begins. The process that took a chat app's message holds its place by pushing its due time on, not by a
+lease: what came before it must still be handed out. So a message whose process died is due within a minute;
+another process does it once, with what was sent after it in the same chat, and answers where it was written.
+A row nobody has touched for two hours holds nobody back.
+
+A chat is joined to the latest conversation its person has with that employee, so it may move on to another
+one while a message waits. That message is still done in the conversation it was said in, and answered in the
+chat, as are what it asks its person half-way, the approval it stops for and what comes of that; a question
+asked there says that it is to be answered in the app, for what is said in the chat goes to the conversation it
+is joined to now. Only a chat app that was disconnected, or went to another person or employee, ends the wait.
+
+A chat app's message that has to wait is answered at once, 「收到，做完手上这件就做」: once for what was sent in
+one go, and never by the process that finds it on the queue later. A text or the phone app gets no such line.
+
+A chat app has no stop button, so a message there that says no more than 「停下」 (or 「停止」, 「别做了」) is
+not kept waiting: it stops the work that is going on, calls off everything said before it that has not begun,
+and is answered with what was stopped and what was not started. What was said in that chat before it moved on
+to another conversation is stopped with it, and the work that waits for, and what goes on there since its
+person approved it; what was asked there from elsewhere is left alone. Where one chat reaches several employees, the line above names the
+one to say it to.
 
 **Several replicas.** A turn's live stream (the events a page that is watching receives) is held in the
 memory of the process running it. Another replica can read what has been written, but not follow the

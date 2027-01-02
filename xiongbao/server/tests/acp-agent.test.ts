@@ -6,6 +6,7 @@ import {
   type Message,
   type RunAgentInput,
 } from "@ag-ui/client";
+import { RunBuiltAgent } from "@xiongbao/toolkit/runtime/agents";
 import { eq } from "drizzle-orm";
 import { EMPTY } from "rxjs";
 import {
@@ -49,6 +50,7 @@ import {
 } from "../src/tasks/projector";
 import { runAsTenant } from "../src/tenant/context";
 import { PostgresAgentRunner } from "../src/threads/postgres-runner";
+import { asPersonChat } from "../src/threads/unattended-card";
 import { runErrorCode } from "../src/wire-codes";
 import { createMemoryAcpTurnStore } from "./support/acp-turns-memory";
 import { TEST_POOL, testDatabaseUrl } from "./support/database";
@@ -815,6 +817,56 @@ describe("a goal's run on trial (外部员工接试运行职责)", () => {
         .trial,
     ).toBeUndefined();
   });
+});
+
+test("正在电脑上做着，本人在网页上又说了一句：话交给它排着，不说它还在忙", async () => {
+  const t = setup({ tenantId: dbTenant });
+  const runner = new PostgresAgentRunner(
+    database,
+    createTaskProjector(database),
+  );
+  const threadId = `thread-${suite}-later`;
+  const say = (text: string) => {
+    const runInput = input(text, { threadId });
+    // As copilot.ts hands an external employee to the runner: built anew for every run.
+    const agent = new RunBuiltAgent(
+      { agentId: "agent-1", description: "小码" },
+      t.agent(),
+      async () => t.agent(),
+    );
+    agent.threadId = threadId;
+    agent.setMessages(runInput.messages);
+    return runAsTenant(
+      dbTenant,
+      () =>
+        new Promise<"over" | Error>((resolve) =>
+          asPersonChat(() =>
+            runner.run({ threadId, agent, input: runInput }),
+          ).subscribe({ complete: () => resolve("over"), error: resolve }),
+        ),
+    );
+  };
+  const first = say("把登录页修好");
+  await until(() => t.sent("acp.open").length === 1, "acp.open");
+  await t.device({
+    threadId,
+    type: "acp.session",
+    sessionId: "s1",
+    loaded: true,
+  });
+  await until(() => t.sent("acp.prompt").length === 1, "acp.prompt");
+  const turnId = String((t.sent("acp.prompt")[0] as Frame).turnId);
+  await t.device({ threadId, type: "acp.turn.ack", turnId });
+
+  const second = say("再加个测试");
+  await until(() => t.turns.rows.length === 2, "the second turn to line up");
+  expect(t.turns.rows.map(({ status }) => status)).toEqual([
+    "running",
+    "queued",
+  ]);
+  expect(await second).toBe("over");
+  await t.device({ threadId, ...end(turnId) });
+  expect(await first).toBe("over");
 });
 
 describe("startQueuedTurn", () => {

@@ -47,6 +47,8 @@ type IdentityAdapter = {
 function fixture(
   options: {
     converse?: ConverseResult;
+    /** 员工手上还有一件。 */
+    busy?: boolean;
     bound?: boolean;
     /** The tenant stamped on the binding and on the link challenge. */
     stamp?: string;
@@ -109,6 +111,7 @@ function fixture(
       converse: async (input) => {
         frame("converse");
         calls.push({ converse: input });
+        if (options.busy) await input.acknowledge?.("收到，做完手上这件就做。");
         return (
           options.converse ?? {
             kind: "replied",
@@ -732,11 +735,19 @@ test("in a conversation others may read, the answer goes to the owner privately"
     const sent = f.calls
       .map(
         (c) =>
-          (c as { notify?: [unknown, { kind: string; text: string }] })
-            .notify?.[1],
+          (
+            c as {
+              notify?: [
+                unknown,
+                { kind: string; text: string; answers?: string },
+              ];
+            }
+          ).notify?.[1],
       )
       .filter(Boolean);
     expect(sent.map((n) => n?.kind)).toEqual(["reply", "question", "approval"]);
+    // Back to the account it was asked from, also where that one has since moved on to another conversation.
+    expect(sent.map((n) => n?.answers)).toEqual([bound.id, bound.id, bound.id]);
     expect(sent[0]?.text).toBe("Your salary review is attached.");
   }
 });
@@ -1451,6 +1462,26 @@ test("OpenTag links, converses, answers privately and decides as the row's own t
     },
   });
   expect(f.frames).toEqual(["findBinding:platform", "decide:owner"]);
+});
+
+test("the line said while the Bot is still busy is a message of its own, ahead of the answer", async () => {
+  const f = fixture({ busy: true });
+  const { events } = await run(f, {
+    context: [sender()],
+    messages: [{ id: "m1", role: "user", content: "send it to Wang too" }],
+  });
+  expect(
+    events
+      .filter(({ type }) => type.startsWith("TEXT_MESSAGE"))
+      .map(({ type, delta }) => delta ?? type),
+  ).toEqual([
+    "TEXT_MESSAGE_START",
+    "收到，做完手上这件就做。",
+    "TEXT_MESSAGE_END",
+    "TEXT_MESSAGE_START",
+    "Hello from your Bot.",
+    "TEXT_MESSAGE_END",
+  ]);
 });
 
 test("a binding or link code stamped as nobody's runs, binds and decides nothing", async () => {

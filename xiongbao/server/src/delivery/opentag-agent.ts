@@ -274,7 +274,7 @@ export async function handleOpenTagRun(
       for (const event of textEvents(randomUUID(), text)) emit(event);
     };
     try {
-      const outcome = await answer(deps, input, signal);
+      const outcome = await answer(deps, input, signal, say);
       say(outcome.text);
       // The Bot's charts, drawn natively by the Channel when it offers its chart component.
       if (input.tools.some((tool) => tool.name === OPENTAG_CHART_TOOL))
@@ -325,6 +325,8 @@ async function answer(
   deps: OpenTagAgentDeps,
   input: OpenTagRunInput,
   signal: AbortSignal,
+  /** Says a line of its own, ahead of the answer. */
+  say: (text: string) => void,
 ): Promise<{
   text: string;
   interrupt?: unknown;
@@ -372,6 +374,7 @@ async function answer(
       { id: message.id, text: message.text },
       owned.binding,
       signal,
+      say,
     ),
   );
 }
@@ -384,6 +387,7 @@ async function answerAsBinding(
   message: { id?: string | undefined; text: string },
   bound: DeliveryBinding,
   signal: AbortSignal,
+  say: (text: string) => void,
 ): Promise<{
   text: string;
   interrupt?: unknown;
@@ -407,10 +411,12 @@ async function answerAsBinding(
       : `${input.threadId}:${message.id ?? input.runId}`,
     text: message.text,
     signal,
+    acknowledge: async (text) => say(text),
   });
   if (result.kind === "unbound")
     return { text: linkInstructions(sender.transport) };
-  // Slack、Teams 不做连发合并（每条都在等自己的回答）；`merged` 只为类型完整，答法同重复消息。
+  // Slack、Teams 不做连发合并（每条都在等自己的回答）；`merged` 是还没开工、服务就停了，由队列接着做、另外回，
+  // 答法同重复消息。
   if (result.kind === "duplicate" || result.kind === "merged")
     return { text: "这条消息已经转给你的员工了。" };
   if (result.kind === "failed")
@@ -423,7 +429,8 @@ async function answerAsBinding(
   const questions = result.extras.questions.map((q) => q.text);
   const approvalId = result.extras.approvals[0];
   const parts = [result.replyText, ...questions].filter(Boolean);
-  if (questions.length) parts.push("直接在这里回复就能回答。");
+  if (result.extras.questions.some(({ elsewhere }) => !elsewhere))
+    parts.push("直接在这里回复就能回答。");
   if (approvalId) {
     const card = await approvalCard(deps, result.binding, approvalId);
     if (result.extras.approvals.length > 1)
@@ -460,11 +467,14 @@ async function answerPrivately(
     agentId: result.binding.agentId,
     threadId: result.binding.threadId,
   };
+  // The account it came from may have moved on to another conversation meanwhile: it still goes there.
+  const answers = result.binding.id;
   if (result.replyText)
     await deps.router.notify(scope, {
       id: `opentag-reply:${result.inboxId}`,
       text: result.replyText,
       kind: "reply",
+      answers,
     });
   for (const question of result.extras.questions)
     await deps.router.notify(scope, {
@@ -472,6 +482,7 @@ async function answerPrivately(
       text: question.text,
       kind: "question",
       requestId: question.id,
+      answers,
     });
   const bot = await deps.store.botIdentity(result.binding.agentId);
   for (const approvalId of result.extras.approvals)
@@ -480,6 +491,7 @@ async function answerPrivately(
       text: `${bot?.name ?? YOUR_BOT} 在等你审批。请到${shortName()}的员工页上查看。`,
       kind: "approval",
       requestId: approvalId,
+      answers,
     });
   return {
     text: "这个对话可能有别人能看到，所以我把回答私信发给你了。",
