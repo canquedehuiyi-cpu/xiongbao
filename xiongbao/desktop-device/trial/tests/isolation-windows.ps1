@@ -212,11 +212,13 @@ function Get-Deeds([string]$Program, [int[]]$Roots, [datetime]$From, [int[]]$Run
             continue
         }
         $new = [long]"$($event.NewProcessId)"
+        # Given on, so whoever had it is gone, also where Windows did not say so.
+        if ($alive[$new]) { $alive[$new].To = $event.At; $alive.Remove($new) }
         $early = $event.At.AddMilliseconds(-50)
         $since = $early
         if ($ended[$new]) {
             $gaps.Add(($event.At - $ended[$new]).TotalMilliseconds)
-            if ($ended[$new] -ge $early) { $since = $ended[$new].AddTicks(1) }
+            if ($ended[$new] -ge $early -and $ended[$new] -le $event.At) { $since = $ended[$new].AddTicks(1) }
         }
         if (-not ($new -in $Roots -and $event.ProcessId -eq $PID -and (Split-Path -Leaf $event.NewProcessName) -eq $Program) -and -not $alive[$event.ProcessId]) { continue }
         $life = @{ Process = $new; Early = $early; From = $since; To = [datetime]::MaxValue }
@@ -228,7 +230,19 @@ function Get-Deeds([string]$Program, [int[]]$Roots, [datetime]$From, [int[]]$Run
     foreach ($life in $lives) { $of[$life.Process] = @($of[$life.Process]) + $life }
     $lost = @($Roots) + @($Running) | Where-Object { -not $of[[long]$_] }
     if ($lost) { throw "Windows recorded no start of $($lost -join ', ') by these programs." }
-    $its = { param($event, $since = 'From') foreach ($life in $of[$event.ProcessId]) { if ($life -and $event.At -ge $life[$since] -and $event.At -le $life.To) { return $true } } }
+    # Whether a record is theirs: true, or false if it is a little older than their start and was left by whoever
+    # had the number before, or nothing. One that itself names one of these programs is theirs either way.
+    $own = "$([IO.Path]::GetFileNameWithoutExtension($Program))*"
+    $its = {
+        param($event, [string]$by)
+        $before = $false
+        foreach ($life in $of[$event.ProcessId]) {
+            if (-not $life -or $event.At -lt $life.Early -or $event.At -gt $life.To) { continue }
+            if ($event.At -ge $life.From -or $by -like $own) { return $true }
+            $before = $true
+        }
+        if ($before) { return $false }
+    }
     $former = [Collections.Generic.HashSet[string]]::new()
     $objects = [Collections.Generic.HashSet[string]]::new()
     $written = [Collections.Generic.HashSet[string]]::new()
@@ -236,26 +250,27 @@ function Get-Deeds([string]$Program, [int[]]$Roots, [datetime]$From, [int[]]$Run
     $runs = 0
     foreach ($event in Read-Audit 4656, 4657, 4663 $From) {
         $seen++
-        $mine = & $its $event
-        if (-not $mine -and -not (& $its $event 'Early')) { continue }
         $by = Split-Path -Leaf "$($event.ProcessName)"
+        $theirs = & $its $event $by
+        if ($null -eq $theirs) { continue }
         $mask = [long]"$($event.AccessMask ?? 0)"
         if ("$($event.ObjectName)" -match $formalObjects) {
             $deed = ('{0} {1} 0x{2:x} {3} {4}' -f $by, $event.Id, $mask, $event.ObjectName, $event.ObjectValueName).Trim()
-            # Kept apart to be said, unless the record itself names one of these programs.
-            if (-not $mine -and $by -notlike "$([IO.Path]::GetFileNameWithoutExtension($Program))*") { $null = $former.Add($deed) }
+            if (-not $theirs) { $null = $former.Add($deed) }
             elseif ($deed -notmatch $webViewRun) { $null = $objects.Add($deed) } elseif ($event.Id -eq 4656) { $runs++ }
         }
-        elseif ($mine -and $event.Id -eq 4663 -and ($mask -band 0x10046)) { $null = $written.Add("$by $($event.ObjectName)") }
+        elseif ($event.Id -eq 4663 -and ($mask -band 0x10046)) { $null = ($theirs ? $written : $former).Add("$by $($event.ObjectName)") }
     }
     $connections = [Collections.Generic.HashSet[string]]::new()
     $open = [Collections.Generic.HashSet[string]]::new()
     $taken = [Collections.Generic.HashSet[string]]::new()
     $talk = [Collections.Generic.HashSet[string]]::new()
     foreach ($event in Read-Audit 5154, 5156, 5157, 5158 $From) {
-        if (-not (& $its $event)) { continue }
         $by = Split-Path -Leaf "$($event.Application)"
-        if ($event.Id -in 5156, 5157) {
+        $theirs = & $its $event $by
+        if ($null -eq $theirs) { continue }
+        if (-not $theirs) { $null = $former.Add("$by $($event.Id) $($event.SourceAddress):$($event.SourcePort) $($event.DestAddress):$($event.DestPort)") }
+        elseif ($event.Id -in 5156, 5157) {
             $null = $connections.Add("$by $($event.DestAddress):$($event.DestPort)")
             if ("$($event.Protocol)" -eq '17') { $null = $talk.Add("$by UDP $($event.DestAddress):$($event.DestPort)") }
         }
@@ -265,7 +280,12 @@ function Get-Deeds([string]$Program, [int[]]$Roots, [datetime]$From, [int[]]$Run
     }
     $names = [Collections.Generic.HashSet[string]]::new()
     foreach ($record in Get-WinEvent -FilterHashtable @{ LogName = $lookups; Id = 3006; StartTime = $From } -ErrorAction SilentlyContinue) {
-        if (& $its @{ ProcessId = [long]$record.ProcessId; At = $record.TimeCreated.ToUniversalTime() }) { $null = $names.Add("$($record.Properties[0].Value)") }
+        $theirs = & $its @{ ProcessId = [long]$record.ProcessId; At = $record.TimeCreated.ToUniversalTime() }
+        if ($null -ne $theirs) { $null = ($theirs ? $names : $former).Add("$($record.Properties[0].Value)") }
+    }
+    if ($former.Count) {
+        Say "INFO 审计：有 $($former.Count) 条记录，是 $Program 这边的程序接手进程号以前、上一个程序留下的，不算在它头上："
+        $former | Sort-Object | ForEach-Object { Say "       $_" }
     }
     [pscustomobject]@{ Ids = @($of.Keys | Sort-Object); Programs = $programs; RunOpened = $runs; Objects = @($objects | Sort-Object); Written = @($written | Sort-Object); Connections = @($connections | Sort-Object); Listening = @($open | Sort-Object); Udp = @($taken | Sort-Object); UdpTalk = @($talk | Sort-Object); Names = @($names | Sort-Object); Seen = $seen; Gaps = @($gaps | Sort-Object); Former = @($former | Sort-Object) }
 }
@@ -596,8 +616,7 @@ try {
     $deeds = Get-Deeds 'xiongbao-trial.exe' $trials $from $running
     Say "INFO 审计：甲乙两轮里试用版打开 $($trials.Count) 次，一共启动了 $($deeds.Programs.Count) 个进程，这段时间 Windows 记下 $($deeds.Seen) 条文件和注册表访问"
     $deeds.Programs | Group-Object { Split-Path -Leaf $_.Path } | ForEach-Object { Say "       $($_.Count) 个 $($_.Name)" }
-    Say "INFO 审计：进程号在前一个程序结束后又给了别的程序 $($deeds.Gaps.Count) 回，其中 50 毫秒内的 $(@($deeds.Gaps -lt 50).Count) 回$(if ($deeds.Gaps) { '，最快隔 {0:0.0} 毫秒' -f $deeds.Gaps[0] })。前一个程序结束以前留下、所以不算试用版的正式版文件访问：$($deeds.Former.Count) 条"
-    $deeds.Former | ForEach-Object { Say "       $_" }
+    Say "INFO 审计：进程号在前一个程序结束后又给了别的程序 $($deeds.Gaps.Count) 回，其中 50 毫秒内的 $(@($deeds.Gaps -lt 50).Count) 回$(if ($deeds.Gaps) { '，最快隔 {0:0.0} 毫秒' -f $deeds.Gaps[0] })"
     Test-That (-not $deeds.Objects) '审计：试用版的所有进程没有打开过正式版的任何文件、文件夹和注册表项；开机启动那一项，客户端和 runner 没有碰过' $deeds.Objects
     $parts = 'xiongbao-trial.exe', 'xiongbao-trial-runner.exe', 'msedgewebview2.exe'
     $names = @($deeds.Programs | ForEach-Object { Split-Path -Leaf $_.Path })
