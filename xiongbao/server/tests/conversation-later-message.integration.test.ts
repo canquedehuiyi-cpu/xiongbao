@@ -1,5 +1,6 @@
 import {
   afterAll,
+  afterEach,
   beforeAll,
   beforeEach,
   describe,
@@ -32,6 +33,7 @@ import {
   threadRuns,
   threads,
   users,
+  xiongbaoAccountLinks,
 } from "../src/db/schema";
 import { serverTurnScope } from "../src/routines/run-turn";
 import { createCardTurns } from "../src/tasks/card-turns";
@@ -46,6 +48,7 @@ import {
 } from "../src/threads/postgres-runner";
 import { linesUpItself, timesItself } from "../src/threads/stopped-runs";
 import { asPersonChat, asPersonsMessage } from "../src/threads/unattended-card";
+import { configureSignIn } from "../src/xiongbao-account/sign-in";
 import { TEST_POOL, testDatabaseUrl } from "./support/database";
 
 /**
@@ -1170,6 +1173,136 @@ describe("后一句还在等的时候断开熊宝账号：停不停，看在做�
       ]);
       await secondOver;
     }, 15_000);
+});
+
+describe("凭熊宝登录说的在等，前一件凭邮箱登录：这时断开熊宝账号，网页也都退了登录", () => {
+  const linked = (disabled: boolean) =>
+    runAsTenant("platform", () =>
+      database
+        .update(xiongbaoAccountLinks)
+        .set({ disabled })
+        .where(eq(xiongbaoAccountLinks.userId, alice)),
+    );
+  beforeAll(async () => {
+    configureSignIn({ database });
+    await as(() =>
+      database.insert(xiongbaoAccountLinks).values({
+        userId: alice,
+        accountId: randomUUID(),
+        userName: "熊宝用户",
+      }),
+    );
+  });
+  afterEach(() => linked(false));
+  afterAll(async () => {
+    configureSignIn({});
+    await as(() =>
+      database
+        .delete(xiongbaoAccountLinks)
+        .where(eq(xiongbaoAccountLinks.userId, alice)),
+    );
+  });
+  /** 一个网页；`leave` 是它退了登录，连接断开（`closeOnSignOut`，`copilot.ts`）。 */
+  const page = async (
+    here: PostgresAgentRunner,
+    turn: Turn,
+    via: "own" | "xiongbao",
+  ) =>
+    withWorkSignIn(alice, via, () =>
+      as(async () => {
+        const stream = await asPersonChat(() => here.run(turn));
+        const open = stream.subscribe({ error: () => {} });
+        return { leave: () => open.unsubscribe() };
+      }),
+    );
+  /** 员工问过「发给谁」，现在凭邮箱登录让他查库存，正在查；`last` 是凭熊宝登录接着交来的。 */
+  const waiting = async (last: Message[]) => {
+    const here = server();
+    const asking = said("写封信，问我发给谁");
+    await page(here, asking, "own");
+    (await begun(asking)).finish();
+    await whenRunPersisted(asking.input.runId);
+    const first = turnOf(asking.threadId, [
+      ...asking.input.messages,
+      { id: randomUUID(), role: "user", content: "查库存" },
+    ]);
+    const firstPage = await page(here, first, "own");
+    const checking = await begun(first);
+    const later = turnOf(asking.threadId, [...asking.input.messages, ...last]);
+    const laterPage = await page(here, later, "xiongbao");
+    await Bun.sleep(300);
+    const cut = async () => {
+      await linked(true);
+      firstPage.leave();
+      laterPage.leave();
+      await as(() => here.stopTenant(alice, { keepOwn: true }));
+    };
+    return { here, first, checking, later, laterPage, cut };
+  };
+
+  test("卡片上点的答复：不开工，前一件照做；对话里写明为什么，再答一次就照做", async () => {
+    const { here, first, checking, later, cut } = await waiting(
+      onCard("call-cut", "发给老王"),
+    );
+    await cut();
+    await Bun.sleep(300);
+    expect(checking.state).toBe("working");
+    checking.finish();
+    await until(async () =>
+      (await stored(first)).join().includes("熊宝账号停用或注销了"),
+    );
+    expect(atWork.has(later.input.runId)).toBe(false);
+    await linked(false);
+    const again = turnOf(later.threadId, later.input.messages);
+    await page(here, again, "own");
+    (await begun(again)).finish();
+    await whenRunPersisted(again.input.runId);
+    expect((await stored(first)).join()).toContain("查库存");
+  }, 15_000);
+
+  test("刚打的一句：不开工，也不说收到过，网页留着原话可以重发", async () => {
+    const id = randomUUID();
+    const { here, checking, later, cut } = await waiting([
+      { id, role: "user", content: "再核对账单" },
+    ]);
+    const since = Date.now() - 2_000;
+    await cut();
+    await Bun.sleep(300);
+    checking.finish();
+    await whenRunPersisted(later.input.runId);
+    expect(atWork.has(later.input.runId)).toBe(false);
+    expect(
+      await as(() => here.tookMessages(later.threadId, [id], since)),
+    ).toMatchObject({ taken: [], arriving: [], unclear: false });
+  }, 15_000);
+
+  test("刚打的一句，网页先关了，它没有开工：断开时前一件照做", async () => {
+    const { here, checking, later, laterPage } = await waiting([
+      { id: randomUUID(), role: "user", content: "再核对账单" },
+    ]);
+    laterPage.leave();
+    await Bun.sleep(300);
+    await linked(true);
+    await as(() => here.stopTenant(alice, { keepOwn: true }));
+    await Bun.sleep(300);
+    expect(checking.state).toBe("working");
+    checking.finish();
+    expect(atWork.has(later.input.runId)).toBe(false);
+  }, 15_000);
+
+  test("本人自己停掉的答复：不开工，也不说成是断开", async () => {
+    const { here, first, checking, later } = await waiting(
+      onCard("call-stop", "发给老李"),
+    );
+    await as(() =>
+      here.stop({ threadId: later.threadId, runId: later.input.runId }),
+    );
+    checking.finish();
+    await whenRunPersisted(first.input.runId);
+    await Bun.sleep(300);
+    expect(atWork.has(later.input.runId)).toBe(false);
+    expect((await stored(first)).join()).not.toContain("熊宝账号");
+  }, 15_000);
 });
 
 describe("这些照旧马上能说", () => {

@@ -107,7 +107,6 @@ import {
   createLightModelRoutes,
   createLightModelStore,
 } from "./agents/light-model-routes";
-import { textOf } from "./agents/message-text";
 import {
   readAgentModelComputerUrl,
   readAgentModelProxyConfig,
@@ -361,6 +360,7 @@ import {
 } from "./db/schema";
 import { createCardActionSigner } from "./delivery/cards";
 import type { ChatCardBuilder } from "./delivery/chat-app/engine";
+import { createChatStop } from "./delivery/chat-stop";
 import { IM_COALESCE } from "./delivery/coalesce";
 import {
   createDingTalkClient,
@@ -440,6 +440,7 @@ import {
   createDeviceQueue,
   dropWaitingActions,
   giveUpWaiting,
+  type StoppedConversation,
 } from "./devices/queue";
 import {
   createQueuedResultNotices,
@@ -1099,6 +1100,19 @@ await startupLifecycle.run(async (startup) => {
       void queuedResults?.announce(target).catch(() => undefined);
     for (const tenantId of new Set(computers.map((each) => each.tenantId)))
       void tellDroppedTurns?.(tenantId).catch(() => undefined);
+  };
+  /** They pressed stop in this conversation, or said so in their chat app (`delivery/chat-stop.ts`). */
+  const giveUpStopped = async (
+    tenantId: string,
+    stopped: StoppedConversation,
+  ) => {
+    const computers = await runAsTenant(tenantId, () =>
+      database.transaction((transaction) =>
+        giveUpWaiting(transaction, tenantId, stopped),
+      ),
+    );
+    tellGivenUp(computers);
+    return computers;
   };
   /*
    * A machine that comes back also carries on the project wiki jobs that waited for it (device mode
@@ -5669,13 +5683,9 @@ await startupLifecycle.run(async (startup) => {
       line: createInboundLine(database),
       goingOn: async ({ threadId }, id) =>
         (await localThreadRunner.waitsBehind(threadId, id)) !== undefined,
-      stop: async ({ threadId }, runId) => {
-        const asked = textOf(localThreadRunner.atWorkOn(threadId)?.content);
-        const stopped = await (runId
-          ? localThreadRunner.stopWorkOn(threadId, runId)
-          : localThreadRunner.stop({ threadId }));
-        return stopped ? (asked ? { asked } : {}) : undefined;
-      },
+      stop: createChatStop(localThreadRunner, (ownerUserId, threadId) =>
+        giveUpStopped(ownerUserId, { threadId }),
+      ),
     },
     notifyEvent: (event) => responsibilityEngine.ingest(event),
     runTurn: async (input) => {
@@ -8195,14 +8205,9 @@ await startupLifecycle.run(async (startup) => {
         ? createDevRequireUser(config.singleUserAccess)
         : createRequireUser(auth as AuthService, roleRepository),
       latestRunOf,
-      async (tenantId, stopped) =>
-        tellGivenUp(
-          await runAsTenant(tenantId, () =>
-            database.transaction((transaction) =>
-              giveUpWaiting(transaction, tenantId, stopped),
-            ),
-          ),
-        ),
+      async (tenantId, stopped) => {
+        await giveUpStopped(tenantId, stopped);
+      },
     ),
   );
   app.route("/api/channels", sidebarRoutes.channels);

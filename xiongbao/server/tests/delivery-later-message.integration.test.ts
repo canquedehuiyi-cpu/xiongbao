@@ -30,7 +30,10 @@ import {
 import { ThreadBusyError } from "../src/threads/postgres-runner";
 import { asPersonChat, asPersonsMessage } from "../src/threads/unattended-card";
 import { createWorkQueue, type WorkQueue } from "../src/work/queue";
-import { QUEUED_CUT_REASON } from "../src/xiongbao-account/sign-in";
+import {
+  QUEUED_CUT_REASON,
+  stopQueuedTurns,
+} from "../src/xiongbao-account/sign-in";
 import {
   conversationServer,
   WaitingBot,
@@ -321,6 +324,7 @@ const queued = ({ threadId }: Conversation) =>
   as(() =>
     database
       .select({
+        key: workItems.key,
         text: deliveryInbox.text,
         claimedBy: workItems.claimedBy,
         attempts: workItems.attempts,
@@ -1849,6 +1853,32 @@ describe("等着的时候情况变了，轮到时重新看", () => {
       message: QUEUED_CUT_REASON,
     });
     expect(state).toBe("failed");
+  }, 20_000);
+
+  test("断开前排着的那句不做，恢复以后又说的一句照做：不并在一起", async () => {
+    const here = server();
+    const where = await conversation();
+    void say(here, where, "核对昨天的账单");
+    const checking = await begun(where, 1);
+    const before = await waitsIn(here, where, "顺便发给老王");
+    const [left] = (await queued(where)).filter(
+      ({ text }) => text === "顺便发给老王",
+    );
+    await as(() => stopQueuedTurns(database, alice));
+    configureQueuedSignIn({
+      stoppedAtCut: async ({ key }) => key === left?.key,
+    });
+    const after = await waitsIn(here, where, "再查一下库存");
+    checking.finish();
+    expect(await before.over).toMatchObject({ message: QUEUED_CUT_REASON });
+    const stock = await begun(where, 2);
+    expect(stock.text).toBe("再查一下库存");
+    stock.finish();
+    await after.over;
+    expect((await states(where)).slice(1)).toEqual([
+      "顺便发给老王：failed",
+      "再查一下库存：sent",
+    ]);
   }, 20_000);
 });
 

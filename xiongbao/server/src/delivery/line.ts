@@ -233,7 +233,9 @@ export function createInboundLine(database: Database) {
           before?.state === "queued" &&
           before.bindingId === bindingId &&
           !before.payload.audience &&
-          !before.payload.alone
+          !before.payload.alone &&
+          // What waited when the person's 熊宝 account was cut is not begun: what they said since is its own.
+          "accountCut" in before.payload === "accountCut" in lead.payload
             ? before
             : lead;
         const already =

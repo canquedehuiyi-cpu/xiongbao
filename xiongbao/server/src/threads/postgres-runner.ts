@@ -1290,6 +1290,8 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
     asked: {
       gone: () => boolean;
       stopped: () => boolean;
+      /** Stopped by nobody: its person's 熊宝 account was cut, which did not end the work it waits for. */
+      cut: () => boolean;
       answered: () => boolean;
     },
   ): Promise<void> {
@@ -1303,7 +1305,11 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
       if (!going || asked.gone()) return;
       const waited = Date.now() - since;
       // Stopped by its own name, it is over; the work before it is not what was stopped.
-      if (asked.stopped()) throw new ThreadBusyError();
+      if (asked.stopped() && !(personChat && asked.cut()))
+        throw new ThreadBusyError();
+      // Cut, it never begins either, and says why (`endsAtCut`). An answer on a card has nobody left to hear
+      // that, for the cut signs its page out: it goes on waiting, and its conversation says so once it is free.
+      if (!byPage && asked.stopped()) return;
       if (!byPage && personChat && sameWords(this.atWorkOn(threadId), message))
         throw new AlreadyAtItError();
       if (waited >= (byPage ? WAIT_AT_MOST_MS : OWN_WORK_GRACE_MS)) {
@@ -1880,11 +1886,13 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
             {
               gone: () => closed && !kept,
               stopped: () => stopperOf(arriving) !== undefined,
+              cut: () => !arriving.stopped && cutOf(arriving) !== undefined,
               answered: () => arriving.answeredAgain === true,
             },
           );
           // Stopped as it waited, it makes way for what its person said since.
-          if (!neverBegins(arriving)) becomesLatest();
+          // Nor is one the latest whose page is gone, and which is not taken without it.
+          if (!neverBegins(arriving) && !(closed && !kept)) becomesLatest();
         }
         // Called off while the answer waited, the work is not taken up again for it.
         if (askedFor && (await this.calledOff(tenant, askedFor, agentId)))

@@ -69,6 +69,10 @@ import {
   wakerGroups,
   workItems,
 } from "../src/db/schema";
+import { createChatStop } from "../src/delivery/chat-stop";
+import { createInboundLine } from "../src/delivery/line";
+import { createDeliveryRouter } from "../src/delivery/router";
+import { createDeliveryStore } from "../src/delivery/store";
 import {
   createDeviceChannel,
   type DispatchTarget,
@@ -105,12 +109,20 @@ import {
   toldIn,
 } from "../src/threads/called-off";
 import { createLocalThreadPlatform } from "../src/threads/local-platform";
-import { PostgresAgentRunner } from "../src/threads/postgres-runner";
+import {
+  PostgresAgentRunner,
+  whenRunPersisted,
+} from "../src/threads/postgres-runner";
+import { asPersonsMessage } from "../src/threads/unattended-card";
 import {
   createWakerFlowStore,
   flowRunEventWriter,
 } from "../src/wakerflows/store";
 import { createWorkQueue } from "../src/work/queue";
+import {
+  conversationServer,
+  type Workplace,
+} from "./support/conversation-server";
 import { TEST_POOL, testDatabaseUrl } from "./support/database";
 
 /**
@@ -2844,3 +2856,138 @@ test("whether work was taken back is looked up by its own keys, however many oth
   expect(marksRead).toHaveLength(wanted.length);
   for (const by of marksRead) expect(by).toContain("(key = ANY");
 });
+
+/** Their chat app: the delivery router and the runner as `index.ts` joins them, and the employee's turns held. */
+async function inChatApp(here: World) {
+  const place: Workplace = { told: [], said: [], doneAfterMs: null };
+  const { runner: turns, runTurn } = conversationServer({
+    database,
+    name: `back-${randomUUID()}`,
+    place,
+  });
+  const messages = createDeliveryStore(database);
+  await here.as(() =>
+    messages.bind({
+      ownerUserId: here.tenant,
+      agentId: here.botId,
+      channelId: here.channelId,
+      threadId: here.threadId,
+      transport: "wecom",
+      realm: suite,
+      identity: here.tenant,
+      address: here.tenant,
+    }),
+  );
+  const router = createDeliveryRouter({
+    store: messages,
+    queue: createWorkQueue(database),
+    owner: `back-${randomUUID()}`,
+    authoriseScope: async () => true,
+    scopeFor: async () => null,
+    waiting: {
+      line: createInboundLine(database),
+      goingOn: async ({ threadId }, id) =>
+        (await turns.waitsBehind(threadId, id)) !== undefined,
+      stop: createChatStop(turns, async (tenantId, threadId) => {
+        const computers = await runAsTenant(tenantId, () =>
+          database.transaction((transaction) =>
+            giveUpWaiting(transaction, tenantId, { threadId }),
+          ),
+        );
+        void tell(computers);
+        return computers;
+      }),
+    },
+    runTurn: (input) =>
+      asPersonsMessage(input.runId, () =>
+        runTurn({
+          ownerUserId: input.ownerUserId,
+          tenantId: input.tenantId,
+          routineId: `delivery:${input.runId}`,
+          runId: input.runId,
+          agentId: input.agentId,
+          threadId: input.threadId,
+          instruction: input.text,
+          userMessage: {
+            id: `im-${input.runId}`,
+            role: "user",
+            content: input.text,
+          },
+          initiator: PERSON_INITIATOR,
+          signal: input.signal,
+          ...(input.onStarted ? { onStarted: input.onStarted } : {}),
+        }),
+      ),
+    providers: {},
+  });
+  const say = async (text: string) => {
+    const answer = await router.converse({
+      transport: "wecom",
+      realm: suite,
+      identity: here.tenant,
+      externalId: randomUUID(),
+      text,
+      signal: new AbortController().signal,
+    });
+    return JSON.stringify(answer);
+  };
+  /** They ask for something, and the employee has a command queued for the computer that is away. */
+  const asksFor = async (text: string) => {
+    const nth = place.told.length;
+    const over = say(text);
+    await poll(() => place.told.length > nth);
+    const turn = place.told[nth];
+    if (!turn) throw new Error("no turn");
+    await here.asks(`echo ${text}`, { runId: turn.runId });
+    return { over, turn };
+  };
+  return { place, say, asksFor };
+}
+
+test("「停下」 said in a chat app while the employee works: what it queued for the computer is not done either", async () => {
+  const here = await world("chat-stop");
+  const { say, asksFor } = await inChatApp(here);
+  const { over } = await asksFor("contract");
+  expect(await say("停下")).toContain("停下了");
+  await over;
+  here.comesOnline();
+  await settle(500);
+  expect(here.ran).toEqual([]);
+  expect((await here.told()).join()).toContain("停止");
+  // Asked for again, it is done.
+  const again = await asksFor("again");
+  again.turn.finish();
+  await again.over;
+  await poll(() => here.ran.length > 0);
+  expect(here.ran).toEqual(["echo again"]);
+}, 20_000);
+
+test("「停下」 said in a chat app when only the queued step is left: taken back and said so, not passed on to the employee", async () => {
+  const here = await world("chat-stop-late");
+  const { place, say, asksFor } = await inChatApp(here);
+  const { over, turn } = await asksFor("contract");
+  turn.finish();
+  await over;
+  expect(await say("停下")).toContain("停下了");
+  expect(place.told).toHaveLength(1);
+  here.comesOnline();
+  await settle(500);
+  expect(here.ran).toEqual([]);
+}, 20_000);
+
+test("「停下」 said in a chat app with nothing left to stop goes to the employee as before", async () => {
+  const here = await world("chat-stop-none");
+  const { place, say, asksFor } = await inChatApp(here);
+  here.comesOnline();
+  const { over, turn } = await asksFor("contract");
+  await poll(() => here.ran.length === 1);
+  turn.finish();
+  await over;
+  const passedOn = say("停下");
+  await poll(() => place.told.length === 2);
+  const next = place.told[1];
+  expect(next?.text).toBe("停下");
+  next?.finish();
+  await passedOn;
+  if (next) await whenRunPersisted(next.runId);
+}, 20_000);
