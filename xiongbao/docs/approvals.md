@@ -18,7 +18,8 @@ A task started from a check-in asks before every change, whatever the above says
 ## What a card shows
 
 Everything you would be approving: every recipient, the whole command or message, and every argument of
-an app's call. Passwords, keys and tokens in it read `[private value]`. A long list or text is folded,
+an app's call. An argument sent as `null`, which can clear what was set, is named under **写明为空**
+(sent empty). Passwords, keys and tokens in it read `[private value]`. A long list or text is folded,
 and the fold says how much is behind it, such as **共 25 人，还有 5 人没显示** (25 people, 5 not
 shown). Open it to see the rest. An action of more than about 100,000 characters isn't loaded whole: the
 card keeps the short parts, such as who it goes to, and says how much of the long ones is not shown and
