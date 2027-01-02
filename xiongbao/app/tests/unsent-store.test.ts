@@ -241,6 +241,15 @@ describe("这一页走了", () => {
     expect(unsentPlaces("alice")).toEqual([{ channelId: "ch-1", count: 2 }]);
     expect(unsentPlaces("bob")).toEqual([{ channelId: "ch-9", count: 1 }]);
   });
+
+  test("都还在确认有没有送到的那一段写明，有一条确定没送到就不写", () => {
+    keepUnsent(alice, newUnsent({ text: "一", status: "checking" }));
+    expect(unsentPlaces("alice")).toEqual([
+      { channelId: "ch-1", count: 1, asking: true },
+    ]);
+    keepUnsent(alice, newUnsent({ text: "二", status: "unsent" }));
+    expect(unsentPlaces("alice")).toEqual([{ channelId: "ch-1", count: 2 }]);
+  });
 });
 
 describe("还没有对话的第一句", () => {

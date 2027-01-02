@@ -328,6 +328,16 @@ export function forgetUnsent(place: UnsentPlace, id: string): void {
   changed();
 }
 
+/** 对话页自己问到的：这几个编号送到了，不用等下一次问。 */
+export function forgetArrived(
+  place: UnsentPlace,
+  taken: readonly string[],
+): void {
+  for (const message of unsentAt(place))
+    if (message.sentAs.some((id) => taken.includes(id)))
+      forgetUnsent(place, message.id);
+}
+
 /** 对话删掉了，或者本人一条也不要了。 */
 export function forgetUnsentAt(place: UnsentPlace): void {
   for (const key of keysUnder(prefixOf(place))) drop(key);
@@ -411,11 +421,12 @@ export function unsentAt(place: UnsentPlace): UnsentMessage[] {
 export const isHereOnly = (place: UnsentPlace, id: string): boolean =>
   !place.pageOnly && memory.has(keyOf(place, id));
 
-/** 一个人在哪几段对话里有没发出去的，各有几条。首页用它带人回去。 */
+/** 一个人在哪几段对话里有没发出去的，各有几条。首页用它带人回去。`asking`：那几条都还在确认有没有送到。 */
 export function unsentPlaces(
   accountId: string,
-): { channelId: string; count: number }[] {
+): { channelId: string; count: number; asking?: true }[] {
   const counts = new Map<string, number>();
+  const settled = new Set<string>();
   for (const key of keysUnder(`${PREFIX}${encodeURIComponent(accountId)}:`)) {
     const stored = read(key);
     if (!stored || isHeld(stored)) continue;
@@ -423,8 +434,13 @@ export function unsentPlaces(
     // 还没有对话的另有列法（`unstarted.ts`）。
     if (channelId === NOWHERE) continue;
     counts.set(channelId, (counts.get(channelId) ?? 0) + 1);
+    if (asFound(stored).status !== "checking") settled.add(channelId);
   }
-  return [...counts].map(([channelId, count]) => ({ channelId, count }));
+  return [...counts].map(([channelId, count]) => ({
+    channelId,
+    count,
+    ...(settled.has(channelId) ? {} : { asking: true as const }),
+  }));
 }
 
 /** 附件在服务器上的编号。没传完的没有。 */

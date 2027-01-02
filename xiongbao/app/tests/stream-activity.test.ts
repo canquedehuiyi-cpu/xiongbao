@@ -131,6 +131,24 @@ test("a call still open when the replay ends is the turn going on now, so the sc
   expect(told).toEqual(["announce bot-1"]);
 });
 
+test("a thread joined again announces none of the calls its history holds", () => {
+  const { told, announcer } = recorder();
+  const activity = createStreamActivity("bot-1", announcer);
+  activity.live();
+  activity.feed(start("c1", "computer_navigate"));
+  expect(told).toEqual(["announce bot-1"]);
+
+  activity.replaying();
+  for (const id of ["c1", "c2"]) {
+    activity.feed(start(id, "computer_navigate"));
+    activity.feed(result(id, { ok: true }));
+  }
+  activity.live();
+  expect(told).toEqual(["announce bot-1"]);
+  activity.feed(start("c3", "computer_click"));
+  expect(told).toEqual(["announce bot-1", "announce bot-1"]);
+});
+
 test("a malformed event is ignored", () => {
   const { told, announcer } = recorder();
   const activity = createStreamActivity("bot-1", announcer, true);
