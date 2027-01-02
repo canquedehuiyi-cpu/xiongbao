@@ -1153,6 +1153,45 @@ test("a turn the server refused because it could not read the history leaves no 
   );
 });
 
+/*
+ * Read again before the next message, a history that took longer than the screen waits for it kept the
+ * person from saying anything at all, though the screen had all of it and the server took messages again.
+ */
+test("after a refusal, a history too slow to be read again does not keep a screen that has it all from sending", async () => {
+  const view = await mounted();
+  const user = userEvent.setup({ document: view.container.ownerDocument });
+  const editor = view.getByRole("textbox", { name: "消息" });
+  const send = () => user.click(view.getByRole("button", { name: "发送消息" }));
+  const answers = runEvents;
+  runEvents = () => [{ type: "RUN_ERROR", message: HISTORY_UNREAD }];
+  history = () => new Promise(() => undefined);
+  const said = "Said while the history is slow";
+  await user.type(editor, said);
+  // The second time the server still cannot read it either: that is for the server to say, and it says so.
+  for (const asked of [1, 2]) {
+    await send();
+    await waitFor(() => expect(runRequests).toHaveLength(asked), {
+      timeout: 4_000,
+    });
+    await view.findByText(HISTORY_UNREAD);
+    await waitFor(() => expect(editor.textContent).toContain(said));
+    expect(currentAgent().messages).toEqual([initial]);
+  }
+
+  runEvents = answers;
+  await send();
+  await waitFor(() => expect(runRequests).toHaveLength(3), { timeout: 4_000 });
+  expect(runRequests[2]?.input.messages.map(({ content }) => content)).toEqual([
+    initial.content,
+    said,
+  ]);
+  await waitFor(() => expect(view.queryByText(HISTORY_UNREAD)).toBeNull());
+  expect(currentAgent().messages.map(({ content }) => content)).toEqual([
+    initial.content,
+    said,
+  ]);
+}, 20_000);
+
 test.each([false, true])(
   "recovery restores durable order after a UI send (known prefix: %s)",
   async (prefixPresent) => {

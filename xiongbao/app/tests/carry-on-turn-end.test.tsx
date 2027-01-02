@@ -662,14 +662,16 @@ for (const known of [false, true])
     }
     await user.click(await offered());
     await pause(600);
-    // 页面已经知道读不出来的，自己就没有发；不知道的发过一次，服务器没有收。
-    expect(words()).toHaveLength(2);
+    // 每一句都发到了服务器，它都没有收。
+    expect(words()).toHaveLength(known ? 3 : 2);
     await offered();
     expect(cardOf(view)).not.toContain("员工接着做");
     expect(cardOf(view)).not.toContain("不确定");
     unread = false;
     await user.click(await offered());
-    await waitFor(() => expect(words()).toHaveLength(3), { timeout: 5000 });
+    await waitFor(() => expect(words()).toHaveLength(known ? 4 : 3), {
+      timeout: 5000,
+    });
     expect(
       runs
         .at(-1)
