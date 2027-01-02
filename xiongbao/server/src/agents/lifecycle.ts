@@ -23,8 +23,9 @@
  * A process that never wired it (a unit test of some other module) answers "not paused", because
  * there is nobody who could have paused anything.
  */
-import { and, eq, inArray, isNotNull, sql } from "drizzle-orm";
+import { and, eq, gte, inArray, isNotNull, sql } from "drizzle-orm";
 import type { Database } from "../db/client";
+import { auditEvents } from "../db/schema/core";
 import { botLifecycle, updateRoutingPreferences } from "../db/schema/lifecycle";
 import type { DispatchTarget } from "../devices/channel";
 import { giveUpWaiting } from "../devices/queue";
@@ -501,6 +502,44 @@ export function createBotLifecycleStore(
         pausedAt: row?.pausedAt ?? null,
         notify: row?.notify ?? "all",
       };
+    },
+
+    /**
+     * Whether this person paused this Bot since then, resumed meanwhile or not. Resuming clears the time of the
+     * pause, so a pause already over is read off the trail, by the person's own tenant: a development account's
+     * rows carry no actor.
+     */
+    async pausedSince(
+      ownerUserId: string,
+      agentId: string,
+      since: Date,
+    ): Promise<boolean> {
+      const [now] = await database
+        .select({ agentId: botLifecycle.agentId })
+        .from(botLifecycle)
+        .where(
+          and(
+            eq(botLifecycle.ownerUserId, ownerUserId),
+            eq(botLifecycle.agentId, agentId),
+            gte(botLifecycle.pausedAt, since),
+          ),
+        )
+        .limit(1);
+      if (now) return true;
+      const [before] = await database
+        .select({ id: auditEvents.id })
+        .from(auditEvents)
+        .where(
+          and(
+            eq(auditEvents.targetType, "agent"),
+            eq(auditEvents.targetId, agentId),
+            gte(auditEvents.createdAt, since),
+            eq(auditEvents.eventType, "bot.paused"),
+            eq(auditEvents.tenantId, ownerUserId),
+          ),
+        )
+        .limit(1);
+      return before !== undefined;
     },
 
     /** Every Bot this person has paused, for the roster's badges. */

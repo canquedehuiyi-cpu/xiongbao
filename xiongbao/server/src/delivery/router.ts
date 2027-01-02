@@ -162,6 +162,10 @@ const SAYS_STOP =
 /** 收件箱里，还没开始就被本人叫停的那几句写的原因。 */
 const STOPPED_UNBEGUN = "本人叫停了，这句没有开始。";
 
+/** 排着的时候本人暂停过这位员工，恢复了也一样：不替他接着做，说给他听。 */
+const PAUSED_UNBEGUN =
+  "你说完这句以后暂停过这位员工，所以没有开始。还要做的话，再说一遍就行。";
+
 /** 叫停以后回他的一句：停了什么（`at`，问不出是哪件的是空的），哪几句没有开始、不做了。 */
 function stoppedLine(
   at: readonly string[] | undefined,
@@ -276,6 +280,8 @@ export function createDeliveryRouter(deps: {
   waiting?: {
     line: InboundLine;
     goingOn(scope: DeliveryScope, id: string): Promise<boolean>;
+    /** Whether the person paused the employee since they said `id`, resumed or not. */
+    pausedSince?(scope: DeliveryScope, id: string): Promise<boolean>;
     stop(
       scope: DeliveryScope,
       runId?: string,
@@ -541,6 +547,15 @@ export function createDeliveryRouter(deps: {
         if (refused) {
           await over(refused);
           return { kind: "unbound" };
+        }
+        if (waited && (await waiting.pausedSince?.(binding, id))) {
+          await over(PAUSED_UNBEGUN);
+          return {
+            kind: "failed",
+            binding,
+            inboxId: id,
+            message: PAUSED_UNBEGUN,
+          };
         }
         const begin = () =>
           start(pieces, () => void began(waiting, binding, id, true));
@@ -1661,6 +1676,16 @@ export function createDeliveryRouter(deps: {
           ...answers,
         });
       };
+      if (await waiting?.pausedSince?.(scope, row.id)) {
+        await settle("failed", PAUSED_UNBEGUN);
+        await notify(scope, {
+          id: row.id,
+          text: PAUSED_UNBEGUN,
+          kind: "reply",
+          ...answers,
+        });
+        return;
+      }
       if (await stillAtWork(row, row.id)) return waitMore();
       const batch = await take();
       if (!batch) return;

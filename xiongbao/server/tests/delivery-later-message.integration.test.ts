@@ -11,6 +11,10 @@ import {
 import { randomUUID } from "node:crypto";
 import type { Message } from "@ag-ui/client";
 import { and, eq, inArray, sql } from "drizzle-orm";
+import { createBotLifecycleStore } from "../src/agents/lifecycle";
+import { createBotLifecycleRoutes } from "../src/agents/lifecycle-routes";
+import { createAuditStore } from "../src/audit";
+import { DEV_ACTOR_EMAIL } from "../src/auth/dev-actor-email";
 import { createDatabase } from "../src/db/client";
 import { tasks, threads } from "../src/db/schema";
 import { agents, channels, users } from "../src/db/schema/core";
@@ -50,6 +54,7 @@ import { TEST_POOL, testDatabaseUrl } from "./support/database";
 const database = createDatabase(testDatabaseUrl(), TEST_POOL);
 const store = createDeliveryStore(database);
 const line = createInboundLine(database);
+const lifecycle = createBotLifecycleStore(database);
 const suite = randomUUID().slice(0, 8);
 const alice = `dl-alice-${suite}`;
 const BOT = `dl-bot-${suite}`;
@@ -136,6 +141,12 @@ function server(
         with_.goingOn ??
         (async ({ threadId }, id) =>
           (await runner.waitsBehind(threadId, id)) !== undefined),
+      pausedSince: async ({ ownerUserId, agentId }, id) => {
+        const said = await store.inbox(id);
+        return said
+          ? lifecycle.pausedSince(ownerUserId, agentId, said.createdAt)
+          : false;
+      },
       stop: async ({ threadId }, runId) => {
         const asked = runner.atWorkOn(threadId)?.content;
         return (await (runId
@@ -380,6 +391,28 @@ const sweep = async ({ router }: Server) => {
   await router.sweep("delivery.inbound");
   await router.sweep("delivery.outbound");
 };
+
+/** 在员工页上按了暂停或恢复，走的就是页面用的那两个接口。开发账号按的，审计里不写是谁。 */
+async function presses(
+  button: "pause" | "resume",
+  by = { id: alice, email: `${alice}@example.test` },
+) {
+  const routes = createBotLifecycleRoutes(
+    {
+      lifecycle,
+      auditStore: createAuditStore(database),
+      profiles: { get: async () => ({ id: BOT }) },
+    } as never,
+    async (context, next) => {
+      context.set("actor", { ...by, role: "user" } as never);
+      await next();
+    },
+  );
+  const answer = await runAsTenant(by.id, async () =>
+    routes.request(`/${BOT}/${button}`, { method: "POST" }),
+  );
+  expect(answer.status).toBe(200);
+}
 
 beforeAll(async () => {
   // `sweep` 一次只领一项：同一个库里别的用例留下没收的，先收掉。
@@ -1765,6 +1798,10 @@ describe("前一件还没做完，先回他一句", () => {
   }, 20_000);
 });
 
+/** 排着的时候暂停过员工，回他的那一句。 */
+const PAUSED =
+  "你说完这句以后暂停过这位员工，所以没有开始。还要做的话，再说一遍就行。";
+
 describe("等着的时候情况变了，轮到时重新看", () => {
   const waited = async (
     change: (where: Conversation) => Promise<unknown>,
@@ -1880,6 +1917,51 @@ describe("等着的时候情况变了，轮到时重新看", () => {
       "再查一下库存：sent",
     ]);
   }, 20_000);
+
+  for (const back of [true, false])
+    test(`暂停过这位员工${back ? "，又恢复了" : "，还没恢复"}：不开工，告诉他再说一遍`, async () => {
+      const { answer, state, error } = await waited(async () => {
+        await presses("pause");
+        if (back) await presses("resume");
+      });
+      expect(answer).toMatchObject({ kind: "failed", message: PAUSED });
+      expect({ state, error }).toEqual({ state: "failed", error: PAUSED });
+      if (!back) return presses("resume");
+      // 恢复以后再说，前面还有一件也照样排、照样做：先前那次暂停不管它。
+      place.told = [];
+      const here = server();
+      const where = await conversation();
+      const first = say(here, where, "核对昨天的账单");
+      const checking = await begun(where, 1);
+      const second = await waitsIn(here, where, "顺便发给老王");
+      checking.finish();
+      await first;
+      (await begun(where, 2)).finish();
+      expect((await second.over).kind).toBe("replied");
+    }, 20_000);
+
+  test("是同事暂停了他自己的那一份：本人排着的照做", async () => {
+    const bob = {
+      id: `dl-bob-${suite}`,
+      email: `dl-bob-${suite}@example.test`,
+    };
+    await runAsTenant(bob.id, () =>
+      database.insert(users).values({ ...bob, name: "同事" }),
+    );
+    const here = server();
+    const where = await conversation();
+    const first = say(here, where, "核对昨天的账单");
+    const checking = await begun(where, 1);
+    const second = await waitsIn(here, where, "顺便发给老王");
+    await presses("pause", bob);
+    checking.finish();
+    await first;
+    (await begun(where, 2)).finish();
+    expect((await second.over).kind).toBe("replied");
+    await runAsTenant(bob.id, () =>
+      database.delete(users).where(eq(users.id, bob.id)),
+    );
+  }, 20_000);
 });
 
 describe("从队列里接着做的那一边", () => {
@@ -1915,6 +1997,20 @@ describe("从队列里接着做的那一边", () => {
     for (let nth = 0; nth < 3; nth += 1) await sweep(here);
     expect(sent).toEqual([QUEUED_CUT_REASON]);
     expect(turnsOf(where)).toEqual([]);
+  }, 20_000);
+
+  test("轮到以前暂停过又恢复了：不开工，在原来的聊天软件里告诉他", async () => {
+    const where = await conversation();
+    await leftByCrash(where, "顺便发给老王");
+    const developer = { id: alice, email: DEV_ACTOR_EMAIL };
+    await presses("pause", developer);
+    await presses("resume", developer);
+    await due();
+    await sweep(server());
+    expect(turnsOf(where)).toHaveLength(0);
+    expect(sent).toEqual([PAUSED]);
+    expect(await states(where)).toEqual(["顺便发给老王：failed"]);
+    expect(await queued(where)).toEqual([]);
   }, 20_000);
 
   test("没做成：告诉他，不自己再做一遍，也不占着后面的", async () => {
