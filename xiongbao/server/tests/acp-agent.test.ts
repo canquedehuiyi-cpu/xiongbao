@@ -1101,6 +1101,56 @@ describe("startQueuedTurn", () => {
     await t.relay.resumeQueued(t.target);
     expect(t.turns.rows[0]?.status).toBe("cancelled");
   });
+
+  test("a queued turn is given its whole conversation, which the server may have let go of meanwhile", async () => {
+    const t = setup({ tenantId: dbTenant });
+    const threadId = `thread-${suite}-let-go`;
+    await runAsTenant(dbTenant, () =>
+      database
+        .insert(threads)
+        .values({ id: threadId, tenantId: dbTenant, agentId: "agent-1" }),
+    );
+    await t.turns.enqueue({
+      tenantId: dbTenant,
+      agentId: "agent-1",
+      threadId,
+      deviceId: "laptop",
+      turnId: `turn-let-go-${suite}`,
+      prompt: [{ type: "text", text: "接着做" }],
+    });
+    const before: Message[] = [
+      { id: "u-old", role: "user", content: "很久以前说的" },
+    ];
+    const held = new Set<string>();
+    const given: Message[][] = [];
+    t.state.startQueuedTurn = createAcpTurnStarter({
+      database,
+      turns: t.turns,
+      runner: {
+        hydrate: async (asked) => {
+          if (asked) held.add(asked);
+        },
+        isRunning: async () => false,
+        getThreadMessages: (asked) => (held.has(asked) ? before : []),
+        run: ({ input }) => {
+          given.push(input.messages);
+          throw new Error("far enough");
+        },
+      },
+      employeeFor: async () => ({
+        id: "agent-1",
+        name: "小码",
+        ownerUserId: "user-1",
+        deviceId: "laptop",
+        harness: "codex",
+        workdirRef: "fld_work",
+        persona: "",
+      }),
+      agentFor: (_employee, row) => t.agent({ claimed: row }),
+    });
+    await t.relay.resumeQueued(t.target);
+    expect(given).toEqual([before]);
+  });
 });
 
 describe("device_acp in the runtime", () => {

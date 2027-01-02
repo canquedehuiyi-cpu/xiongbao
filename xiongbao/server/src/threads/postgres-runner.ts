@@ -13,10 +13,13 @@ import {
   ɵSERVER_THREAD_OWNER,
 } from "@copilotkit/runtime/v2";
 import { COMMAND_TIMEOUT_MS } from "@xiongbao/shared/computer-tool-words";
+import { HISTORY_UNREAD } from "@xiongbao/shared/history-unread";
 import { RUN_ENDED_EARLY } from "@xiongbao/shared/run-stop";
 import { stampTimingEvent } from "@xiongbao/toolkit/runtime/agents";
 import { and, asc, desc, eq, gt, inArray, lt, ne, or, sql } from "drizzle-orm";
 import {
+  catchError,
+  defer,
   EMPTY,
   filter,
   finalize,
@@ -24,6 +27,7 @@ import {
   from,
   map,
   Observable,
+  of,
   ReplaySubject,
   type Subscription,
   switchMap,
@@ -137,7 +141,24 @@ const latestRuns = new Map<string, string>();
  */
 const tenantLoads = new Map<string, Promise<void>>();
 
-/** How many of one tenant's threads a load brings back: the newest, its own ahead of `system`'s. */
+/**
+ * The conversations being read back by themselves ({@link PostgresAgentRunner.restore}), by who asks and
+ * thread. Whoever opens one meanwhile, or starts a turn in it, waits for the same read.
+ */
+const threadLoads = new Map<string, Promise<void>>();
+const threadLoadKey = (tenant: string, threadId: string) =>
+  `${tenant}\u0000${threadId}`;
+
+/**
+ * The conversations their person cleared from memory (`/threads/clear`) and has not gone on with: they
+ * read as empty, as cleared ones always have, rather than being brought back by the next reading.
+ */
+const clearedThreads = new Set<string>();
+
+/**
+ * How many of one tenant's threads a load brings back: the newest, its own ahead of `system`'s. Only a
+ * head start: any other is read back when it is opened ({@link PostgresAgentRunner.restore}).
+ */
 const LOAD_LIMIT = 500;
 /** Threads read per round trip while loading, so one tenant's history is never one huge result. */
 const LOAD_CHUNK = 50;
@@ -191,6 +212,17 @@ export class ThreadUnavailableError extends Error {
 }
 
 /**
+ * Why a conversation was not opened, or a turn in it not started: its history could not be read from the
+ * database just now. Nothing was done or written; the same can be asked again.
+ */
+class ThreadUnreadError extends Error {
+  override readonly name = "ThreadUnreadError";
+  constructor() {
+    super(HISTORY_UNREAD);
+  }
+}
+
+/**
  * Why a turn that may only start on an idle thread (`onlyOnIdleThread`) did not: a turn is running on
  * it, or has been accepted and is on its way in. Nothing of the refused turn ran or was written.
  */
@@ -221,6 +253,10 @@ type Stopper = <T>(stop: () => T) => T;
  */
 type EnteringTurn = {
   tenant: string;
+  /** Its thread had to be read back first: what comes after it waits for this, its end on the way in. */
+  entered?: PromiseWithResolvers<void>;
+  /** The store held what was said in the thread before, when this turn had had it read back. */
+  hadHistory?: boolean;
   via?: SignedInWith;
   asksAnew?: boolean;
   stopped?: Stopper;
@@ -372,6 +408,7 @@ function stopEntering(
   for (const [id, turn] of enteringRuns.get(threadId) ?? [])
     if (turn.tenant === tenant && (runId === undefined || runId === id)) {
       turn[keepOwn ? "cut" : "stopped"] ??= AsyncLocalStorage.snapshot();
+      turn.entered?.resolve();
       any ||= !keepOwn || turn.via !== "own";
     }
   return any;
@@ -451,6 +488,17 @@ function runIsLive(threadId: string, runId: string): boolean {
   if (enteringRuns.get(threadId)?.has(runId)) return true;
   const store = storeOf(threadId);
   return Boolean(store?.isRunning && store.currentRunId === runId);
+}
+
+/**
+ * Whether the store holds what was said in the thread before now. A turn running there counts: its thread
+ * was read back before it began, or there was nothing to read.
+ */
+function inMemory(threadId: string): boolean {
+  return (
+    storeRunning(threadId) ||
+    (ɵGLOBAL_STORE.peek(threadId)?.historicRuns.length ?? 0) > 0
+  );
 }
 
 /** Whether the runtime's store has a turn running, or stopping, on the thread right now. */
@@ -833,9 +881,9 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
      * runs, so a continuation that reached a cold thread first would be all that thread ever showed.
      * It yields, so it is here, ahead of admission and of the await-free window below, and the
      * trusted signal is checked again after it. A failed load is logged and retried on the next
-     * access, exactly as for `run`; it does not refuse the continuation.
+     * access; it does not refuse the continuation, whose messages are written from its input.
      */
-    await this.hydrate();
+    await this.hydrate(request.threadId).catch(() => undefined);
     checkCancellation();
     // Capacity may yield; recheck the trusted signal before the admission CAS.
     if (this.quota) await this.quota.assertCapacity(tenant, "tasksPerMonth");
@@ -1135,6 +1183,7 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
       const enter = () => {
         if (entered) return;
         entered = true;
+        arriving.entered?.resolve();
         runs.delete(runId);
         if (runs.size === 0 && enteringRuns.get(threadId) === runs) {
           enteringRuns.delete(threadId);
@@ -1200,6 +1249,19 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
             : false;
         // The thread's stored history goes into the store before this run is appended after it.
         await this.hydrate();
+        /*
+         * Whatever comes while a thread is read back is let go together with the turn that asked for it, and
+         * the one that gets to the runtime last is the one that stays. So each goes in after those that came
+         * before it -- but for one that is stopped meanwhile, or that stands back for others anyway.
+         */
+        if (!idleOnly && !inMemory(threadId))
+          arriving.entered = Promise.withResolvers<void>();
+        await this.restore(tenant, threadId);
+        for (const [id, earlier] of runs) {
+          if (id === runId) break;
+          await earlier.entered?.promise;
+        }
+        arriving.hadHistory = inMemory(threadId);
         await this.claim(request, tenant);
         // Before the turn begins: a cut that came meanwhile is for some and not for others.
         await knownSignIn;
@@ -1842,6 +1904,8 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
         held.started = true;
         endsWhenGivenUp(request.agent, held.givenUp);
       }
+      // The store let go of the thread since it was read back: this turn is all it will hold of it.
+      const letGo = arriving.hadHistory === true && !inMemory(threadId);
       const asStopped = stopperOf(arriving);
       if (neverBegins(arriving)) neverRuns(request.agent);
       const watch = watchForStop(request.agent, runId, events);
@@ -1895,6 +1959,8 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
           events,
           startedAt,
           writer,
+          request.input.messages,
+          letGo,
         );
       };
       return started.pipe(
@@ -1991,6 +2057,9 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
   /**
    * {@link persist}, one macrotask from now, and noted for {@link whenRunPersisted} from this moment: a
    * caller that follows the turn's end asks for the run's events before that macrotask has even begun.
+   *
+   * The thread's messages are taken now: the runtime has committed the turn by the time its stream ends,
+   * and from then on the store may let go of the thread.
    */
   private persistLater(
     tenant: string,
@@ -2000,7 +2069,10 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
     events: BaseEvent[],
     startedAt: number,
     writer: RunEventWriter,
+    given: readonly Message[],
+    letGo: boolean,
   ): void {
+    const history = this.historyAfter(threadId, runId, given);
     let settled!: () => void;
     const pending = new Promise<void>((resolve) => {
       settled = resolve;
@@ -2018,6 +2090,8 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
         events,
         startedAt,
         writer,
+        history,
+        letGo,
       ).finally(() => {
         // Written or failed: either way nobody is left waiting for it.
         settled();
@@ -2038,14 +2112,11 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
     startedAt: number,
     /** The turn's writer, which already holds `events`; without one all of them are written here. */
     writer?: RunEventWriter,
+    history = this.historyAfter(threadId, runId),
+    /** Whether the store had nothing of what was said before, while the rows do. */
+    letGo = false,
   ): Promise<void> {
     threadOwners.set(threadId, tenant);
-    let snapshot: Message[] | undefined;
-    try {
-      snapshot = this.peekMessages(threadId);
-    } catch (error) {
-      console.error("thread persistence failed", threadId, loggable(error));
-    }
     const out =
       writer ??
       new RunEventWriter(this.database, {
@@ -2056,7 +2127,43 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
         startedAt,
       });
     if (!writer) for (const event of events) out.push(event);
-    await out.finish(snapshot);
+    await out.finish(history?.messages, history?.dropped);
+    if (!out.storedMore && !letGo) return;
+    // The store had less of the thread than its rows do, which now have all of it: so does the store.
+    try {
+      await runAsTenant(tenant, () => this.loadStored(tenant, threadId, true));
+    } catch (error) {
+      console.error("thread hydration failed", threadId, loggable(error));
+    }
+  }
+
+  /**
+   * What the store holds of the thread as the turn `runId` ends, and which of the messages the turn was
+   * `given` are gone because its agent dropped them. A turn the store did not take (superseded) dropped none.
+   */
+  private historyAfter(
+    threadId: string,
+    runId: string,
+    given: readonly Message[] = [],
+  ): { messages: Message[]; dropped: ReadonlySet<string> } | undefined {
+    try {
+      const messages = this.peekMessages(threadId);
+      const taken = ɵGLOBAL_STORE
+        .peek(threadId)
+        ?.historicRuns.some((run: { runId: string }) => run.runId === runId);
+      const kept = new Set(messages.map((message) => message.id));
+      return {
+        messages,
+        dropped: new Set(
+          taken
+            ? given.map(({ id }) => id).filter((id) => !kept.has(id))
+            : undefined,
+        ),
+      };
+    } catch (error) {
+      console.error("thread persistence failed", threadId, loggable(error));
+      return undefined;
+    }
   }
 
   /**
@@ -2083,10 +2190,47 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
    * Idempotent per tenant and safe under concurrent first requests: the promise is shared, so a
    * tenant's rows are read once. A load that fails is forgotten, so the next access tries again, and
    * a thread already holding runs in the store is never appended to a second time.
+   *
+   * With `threadId`, that conversation is there as well once this resolves ({@link restore}): whoever
+   * reads one names it. The load brings back a person's newest only, and the store lets go of any.
    */
-  hydrate(): Promise<void> {
+  async hydrate(threadId?: string): Promise<void> {
     const tenant = currentTenant();
-    if (!isPersonTenant(tenant)) return Promise.resolve();
+    if (!isPersonTenant(tenant)) return;
+    await this.loadTenant(tenant);
+    if (threadId !== undefined && !clearedThreads.has(threadId))
+      await this.restore(tenant, threadId);
+  }
+
+  /**
+   * One conversation back in the store from its rows, when this process does not hold it: the store keeps
+   * a thousand of them, and so many characters, for the whole deployment together, and lets go of the one
+   * used longest ago. Without this it read as empty, and a turn in it was written back over its history.
+   *
+   * Unlike {@link loadTenant} this fails when the rows cannot be read: a conversation shown as empty, or
+   * gone on with as if it were new, is worse than one that says it cannot be opened now.
+   */
+  private restore(tenant: string, threadId: string): Promise<void> {
+    clearedThreads.delete(threadId);
+    if (inMemory(threadId)) return Promise.resolve();
+    const key = threadLoadKey(tenant, threadId);
+    const pending = threadLoads.get(key);
+    if (pending) return pending;
+    const load = runAsTenant(tenant, async () => {
+      // What it last said may still be on its way to the rows.
+      await whenThreadPersisted(threadId);
+      await this.loadStored(tenant, threadId);
+    })
+      .catch((error: unknown) => {
+        console.error("thread hydration failed", threadId, loggable(error));
+        throw new ThreadUnreadError();
+      })
+      .finally(() => threadLoads.delete(key));
+    threadLoads.set(key, load);
+    return load;
+  }
+
+  private loadTenant(tenant: string): Promise<void> {
     const pending = tenantLoads.get(tenant);
     if (pending) return pending;
     const load: Promise<void> = runAsTenant(tenant, () =>
@@ -2099,7 +2243,16 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
     return load;
   }
 
-  private async loadStored(tenant: string): Promise<void> {
+  /**
+   * The tenant's newest threads, or `threadId` alone, from the rows into the store. One held here already is
+   * left as it is, unless it is to be read `anew` -- and then too while it has more than the rows that were
+   * read: a turn has ended since, which sees to this itself once it is written.
+   */
+  private async loadStored(
+    tenant: string,
+    threadId?: string,
+    anew = false,
+  ): Promise<void> {
     const stored = await this.database
       .select({
         id: threads.id,
@@ -2108,7 +2261,10 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
       })
       .from(threads)
       .where(
-        or(eq(threads.tenantId, tenant), eq(threads.tenantId, SYSTEM_TENANT)),
+        and(
+          or(eq(threads.tenantId, tenant), eq(threads.tenantId, SYSTEM_TENANT)),
+          threadId === undefined ? undefined : eq(threads.id, threadId),
+        ),
       )
       .orderBy(
         desc(sql`${threads.tenantId} = ${tenant}`),
@@ -2138,21 +2294,6 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
         .leftJoin(threadRunLiveness, eq(threadRunLiveness.runId, threadRuns.id))
         .where(inArray(threadRuns.threadId, ids))
         .orderBy(asc(threadRuns.createdAt), asc(threadRuns.id));
-      const eventRows = await this.database
-        .select({
-          runId: threadRunEvents.runId,
-          event: threadRunEvents.event,
-        })
-        .from(threadRunEvents)
-        .where(inArray(threadRunEvents.threadId, ids))
-        .orderBy(asc(threadRunEvents.runId), asc(threadRunEvents.seq));
-      const eventsOf = new Map<string, BaseEvent[]>();
-      for (const row of eventRows) {
-        if (transient(row.event as BaseEvent)) continue;
-        const list = eventsOf.get(row.runId) ?? [];
-        list.push(row.event as BaseEvent);
-        eventsOf.set(row.runId, list);
-      }
       const runsOf = new Map<string, typeof runs>();
       for (const run of runs) {
         if (continuationInFlight(run)) continue;
@@ -2166,9 +2307,49 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
         list.push(run);
         runsOf.set(run.threadId, list);
       }
+      /*
+       * The store keeps a thread's latest turns only, a hundred of them, with all its messages. What was said
+       * and done in the ones before those is not read: a long conversation's is many times what stays of it.
+       */
+      const most = ɵGLOBAL_STORE.ɵlimits.maxRunsPerThread || Infinity;
+      const whole = new Set(ids);
+      const latest = [...runsOf].flatMap(([id, list]) => {
+        if (list.length <= most) return [];
+        const kept = list.slice(-most);
+        whole.delete(id);
+        runsOf.set(id, kept);
+        return and(
+          eq(threadRunEvents.threadId, id),
+          inArray(
+            threadRunEvents.runId,
+            kept.map((run) => run.id),
+          ),
+        );
+      });
+      const eventRows = await this.database
+        .select({
+          runId: threadRunEvents.runId,
+          event: threadRunEvents.event,
+        })
+        .from(threadRunEvents)
+        .where(or(inArray(threadRunEvents.threadId, [...whole]), ...latest))
+        .orderBy(asc(threadRunEvents.runId), asc(threadRunEvents.seq));
+      const eventsOf = new Map<string, BaseEvent[]>();
+      for (const row of eventRows) {
+        if (transient(row.event as BaseEvent)) continue;
+        const list = eventsOf.get(row.runId) ?? [];
+        list.push(row.event as BaseEvent);
+        eventsOf.set(row.runId, list);
+      }
       // No await from here to the end of the chunk: each thread is checked and filled in one go.
-      for (const thread of chunk)
+      for (const thread of chunk) {
+        if (anew && !storeRunning(thread.id)) {
+          const read = new Set((thread.messages as Message[]).map((m) => m.id));
+          if (this.peekMessages(thread.id).every(({ id }) => read.has(id)))
+            dropFromStore(thread.id);
+        }
         this.replay(thread, runsOf.get(thread.id) ?? [], eventsOf);
+      }
     }
   }
 
@@ -2215,6 +2396,8 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
         .from(threadRunEvents)
         .where(eq(threadRunEvents.runId, runId))
         .orderBy(asc(threadRunEvents.seq));
+      // Alone it would pass for the whole conversation.
+      if (!inMemory(threadId)) return this.restore(tenant, threadId);
       const writer = ɵGLOBAL_STORE.getOrCreate(
         threadId,
         thread.tenantId === SYSTEM_TENANT
@@ -2351,14 +2534,28 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
    * tenant does not hold answers what an id nobody ever ran answers, a stream that completes empty.
    */
   override connect(request: AgentRunnerConnectRequest): Observable<BaseEvent> {
-    if (!ownedBy(request.threadId, currentTenant())) return EMPTY;
-    // A reconnect replays what the thread said, not the heartbeats of a run (`transient`).
-    return watched(
-      currentTenant(),
-      request.threadId,
-      super
-        .connect({ ...request, ...storeScope(request.threadId) })
-        .pipe(filter((event) => !transient(event))),
+    const tenant = currentTenant();
+    const { threadId } = request;
+    const replay = () => {
+      if (!ownedBy(threadId, tenant)) return EMPTY;
+      // A reconnect replays what the thread said, not the heartbeats of a run (`transient`).
+      return watched(
+        tenant,
+        threadId,
+        super
+          .connect({ ...request, ...storeScope(threadId) })
+          .pipe(filter((event) => !transient(event))),
+      );
+    };
+    if (inMemory(threadId)) return replay();
+    return defer(() => runAsTenant(tenant, () => this.hydrate(threadId))).pipe(
+      switchMap(replay),
+      // Said on the stream: one that only breaks off reads in English, and an empty one as a new conversation.
+      catchError((error: unknown) => {
+        if (!(error instanceof ThreadUnreadError)) throw error;
+        const { message } = error;
+        return of({ type: EventType.RUN_ERROR, message } as BaseEvent);
+      }),
     );
   }
 
@@ -2416,7 +2613,7 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
    * runtime answers reads and replays from here. Left alone while a turn is on it. As in
    * {@link clearThreads} the ownership entry stays, so nobody else can take the id.
    *
-   * Again once the caller's first load is through: it may have read the row before it was deleted.
+   * Again once a load still on its way is through: it may have read the row before it was deleted.
    */
   forget(threadId: string): void {
     if (!isTenantFramed()) return;
@@ -2428,6 +2625,9 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
     };
     drop();
     void tenantLoads.get(tenant)?.then(drop);
+    void threadLoads
+      .get(threadLoadKey(tenant, threadId))
+      ?.then(drop, () => undefined);
   }
 
   /**
@@ -2575,11 +2775,18 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
    * are the record and stay), and takes the write scope: a thread the index gives exactly this
    * tenant, not `system`'s. The ownership entries stay, so a cleared id is still this tenant's and
    * nobody else can take it. Outside a frame nothing is cleared.
+   *
+   * One with a turn running stays, as in the inherited method: taken out, what the turn says would have
+   * nowhere to go. So does one with a turn on its way in: it is being gone on with. A cleared one that is
+   * gone on with is whole again, as its rows are.
    */
   override clearThreads(): void {
     if (!isTenantFramed()) return;
     const tenant = currentTenant();
     for (const [threadId, owner] of threadOwners)
-      if (owner === tenant) dropFromStore(threadId);
+      if (owner === tenant && !storeRunning(threadId) && !entering(threadId)) {
+        dropFromStore(threadId);
+        clearedThreads.add(threadId);
+      }
   }
 }

@@ -72,7 +72,7 @@ describe("channel history notice", () => {
       unreadable: 0,
     });
 
-    expect(notice).toContain("暂时读不到");
+    expect(notice).toContain("现在读不到");
     expect(notice).not.toMatch(/different .*project/);
     expect(notice).not.toContain("fresh history");
   });
@@ -101,7 +101,7 @@ describe("channel history notice", () => {
         );
 
         expect((await view.findByRole("status")).textContent).toContain(
-          "更早的消息暂时读不到",
+          "更早的消息现在读不到",
         );
         expect(view.queryByText(/different .*project/)).toBeNull();
       },
@@ -134,7 +134,7 @@ describe("channel history notice", () => {
       unreadable: 0,
     });
 
-    expect(notice).toContain("暂时读不到");
+    expect(notice).toContain("现在读不到");
     expect(notice).not.toMatch(/different .*project/);
   });
 
@@ -159,6 +159,6 @@ describe("channel history notice", () => {
         unreadable: 1,
         historyReadFailed: true,
       }),
-    ).toContain("暂时读不到");
+    ).toContain("现在读不到");
   });
 });
