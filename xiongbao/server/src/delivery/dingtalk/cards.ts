@@ -69,9 +69,10 @@ export function renderDingTalkCardData(
       const where = card.conversationTitle
         ? `\n所在对话：**${card.conversationTitle}**`
         : "";
+      const unshown = card.unshown ? `\n${card.unshown}` : "";
       const body = card.handedOff
-        ? `**【${card.botName}】**需要你亲自完成：\n${card.phrase}${where}`
-        : `**【${card.botName}】**请求许可：\n${card.phrase}${where}`;
+        ? `**【${card.botName}】**需要你亲自完成：\n${card.phrase}${where}${unshown}`
+        : `**【${card.botName}】**请求许可：\n${card.phrase}${where}${unshown}`;
       const buttons: DingTalkCardActionButton[] = card.handedOff
         ? [
             actionBtn("我已完成", card.actions.primaryToken, "primary"),

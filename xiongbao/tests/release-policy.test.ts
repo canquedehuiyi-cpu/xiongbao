@@ -11,6 +11,7 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import {
+  findManualRecoveryReasons,
   parseReleasePolicy,
   readReleaseConfiguration,
 } from "../scripts/release-manifest";
@@ -58,15 +59,17 @@ function commit(repo: string, message: string) {
     message,
   );
 }
-/** A Drizzle journal whose last migration is the given tag. */
-function journal(repo: string, last: string) {
+/** A Drizzle journal whose last migration is the given tag (keeping the starting tag when distinct). */
+function journal(repo: string, last: string, from?: string) {
+  const tags =
+    from && from !== last ? ["0000_schema", from, last] : ["0000_schema", last];
   mkdirSync(join(repo, "server/drizzle/meta"), { recursive: true });
   writeFileSync(
     join(repo, "server/drizzle/meta/_journal.json"),
     JSON.stringify({
       version: "7",
       dialect: "postgresql",
-      entries: ["0000_schema", last].map((tag, idx) => ({
+      entries: tags.map((tag, idx) => ({
         idx,
         version: "7",
         when: 1786891733850 + idx,
@@ -101,7 +104,7 @@ function publisher(
     commit(repo, version);
     git(repo, "tag", version);
   }
-  journal(repo, migration);
+  journal(repo, migration, Object.values(tags)[0]);
   writeFileSync(join(repo, "core.txt"), "release\n");
   if (committed !== undefined)
     writeFileSync(
@@ -136,11 +139,54 @@ const forVersion = (version: string, fromVersions = ["v0.3.0"]) => ({
 });
 
 describe("release policy", () => {
-  // Its database transition is checked at release time, against the release commit and tags. A
-  // test against this tree would fail every pull request that adds a migration, and CI's shallow
-  // checkout has no tags, so here it is held to everything else.
+  // CI checks the committed policy against the checked-in journal and migration SQL directly so a
+  // new migration or rollback-sensitive SQL cannot land while release-policy.json stays behind.
   test("the committed policy is a valid policy for the version it names", () => {
     expect(() => parseReleasePolicy(policy, policy.version)).not.toThrow();
+  });
+
+  test("the committed policy matches the latest migration with no skipped numbers", () => {
+    const journal = JSON.parse(
+      readFileSync(join(root, "server/drizzle/meta/_journal.json"), "utf8"),
+    ) as { entries: Array<{ idx: number; tag: string }> };
+    expect(journal.entries.length).toBeGreaterThan(0);
+    expect(journal.entries.map((entry) => entry.idx)).toEqual(
+      journal.entries.map((_, position) => position),
+    );
+    for (const entry of journal.entries) {
+      expect(existsSync(join(root, `server/drizzle/${entry.tag}.sql`))).toBe(
+        true,
+      );
+    }
+    const tags = new Set(journal.entries.map((entry) => entry.tag));
+    for (const from of policy.compatibility.database.from) {
+      expect(tags.has(from)).toBe(true);
+    }
+    expect(policy.compatibility.database.to).toBe(journal.entries.at(-1)?.tag);
+  });
+
+  test("the committed policy forbids rollbackCompatible: true when migrations require manual recovery", () => {
+    const journal = JSON.parse(
+      readFileSync(join(root, "server/drizzle/meta/_journal.json"), "utf8"),
+    ) as { entries: Array<{ idx: number; tag: string }> };
+    const findings = findManualRecoveryReasons(
+      journal.entries,
+      policy.compatibility.database.from,
+      (tag) => readFileSync(join(root, `server/drizzle/${tag}.sql`), "utf8"),
+    );
+    expect(findings.map((finding) => finding.tag)).toEqual([
+      "0015_work_signed_in_with",
+      "0016_account_paused_at",
+      "0017_standing_work_signed_in_with",
+      "0018_board_cards_signed_in_with",
+      "0019_invitations_and_consents",
+      "0020_former_addresses",
+      "0021_directory_claims",
+    ]);
+    if (findings.length > 0) {
+      expect(policy.compatibility.database.rollbackCompatible).toBe(false);
+      expect(policy.upgrade.recovery).toBe("restore-backup");
+    }
   });
 
   test("the committed policy is for this release or the next one, never an earlier one", () => {
@@ -319,6 +365,300 @@ describe("release policy", () => {
     const result = validate(repo, env);
     expect(result.exitCode).not.toBe(0);
     expect(result.output).toContain(reason);
+  });
+  test.each([
+    [
+      "names a trigger migration as rollbackCompatible",
+      "CREATE TRIGGER sample_tg AFTER INSERT ON public.users FOR EACH ROW EXECUTE FUNCTION public.noop();",
+      "creates trigger",
+    ],
+    [
+      "names a constraint rewrite migration as rollbackCompatible",
+      "ALTER TABLE public.board_cards DROP CONSTRAINT board_cards_status;",
+      "drops constraint",
+    ],
+    [
+      "names a backfill migration as rollbackCompatible",
+      "INSERT INTO public.former_addresses (email, user_id) VALUES ('a@example.test', 'u1');",
+      "rewrites or backfills rows",
+    ],
+    [
+      "names a sign-in origin column migration as rollbackCompatible",
+      "ALTER TABLE public.routines ADD COLUMN signed_in_with text;",
+      "adds sign-in origin or pause-tracking column",
+    ],
+  ])("refuses a policy that %s", (_name, sqlBody, expectedReason) => {
+    const candidate = {
+      ...forVersion("v0.4.0"),
+      compatibility: {
+        ...forVersion("v0.4.0").compatibility,
+        database: {
+          ...forVersion("v0.4.0").compatibility.database,
+          rollbackCompatible: true,
+        },
+      },
+      upgrade: {
+        ...forVersion("v0.4.0").upgrade,
+        recovery: "restart-previous",
+      },
+    };
+    const { repo, env } = publisher(candidate);
+    writeFileSync(
+      join(repo, `server/drizzle/${candidate.compatibility.database.to}.sql`),
+      `${sqlBody}\n`,
+    );
+    commit(repo, "add sql");
+    const result = validate(repo, {
+      ...env,
+      GITHUB_SHA: git(repo, "rev-parse", "HEAD"),
+    });
+    expect(result.exitCode).not.toBe(0);
+    expect(result.output).toContain(expectedReason);
+    expect(result.output).toContain("restore-backup");
+  });
+
+  test("ignores rollback instructions in SQL comments when evaluating rollback safety", () => {
+    const findings = findManualRecoveryReasons(
+      [
+        { idx: 0, tag: "0000_base" },
+        { idx: 1, tag: "0001_comment_only" },
+      ],
+      ["0000_base"],
+      () =>
+        "/* 回滚：DROP TRIGGER t ON public.users; UPDATE public.users SET a = 1; */\n-- signed_in_with\nCREATE TABLE public.extra (id text PRIMARY KEY);\n",
+    );
+    expect(findings).toEqual([]);
+  });
+
+  function monorepoPublisher(
+    committed: unknown,
+    {
+      prefix = "xiongbao",
+      includeJournal = true,
+      includeSql = true,
+      sqlBody = "CREATE TABLE public.extra (id text PRIMARY KEY);\n",
+    } = {},
+  ) {
+    const repo = mkdtempSync(join(tmpdir(), "xiongbao-monorepo-policy-"));
+    directories.push(repo);
+    git(repo, "init", "-b", "main");
+    const productRoot = prefix ? join(repo, prefix) : repo;
+    const writeJournal = (tags: string[]) => {
+      mkdirSync(join(productRoot, "server/drizzle/meta"), { recursive: true });
+      writeFileSync(
+        join(productRoot, "server/drizzle/meta/_journal.json"),
+        JSON.stringify({
+          version: "7",
+          dialect: "postgresql",
+          entries: tags.map((tag, idx) => ({
+            idx,
+            version: "7",
+            when: 1786891733850 + idx,
+            tag,
+            breakpoints: true,
+          })),
+        }),
+      );
+    };
+    writeJournal(["0000_schema", policy.compatibility.database.from[0]]);
+    writeFileSync(join(productRoot, "core.txt"), "v0.3.0\n");
+    commit(repo, "v0.3.0");
+    git(repo, "tag", "v0.3.0");
+    const historicalSha = git(repo, "rev-parse", "HEAD");
+
+    if (includeJournal) {
+      writeJournal([
+        "0000_schema",
+        policy.compatibility.database.from[0],
+        policy.compatibility.database.to,
+      ]);
+    } else {
+      rmSync(join(productRoot, "server/drizzle/meta/_journal.json"), {
+        force: true,
+      });
+    }
+    if (includeSql) {
+      mkdirSync(join(productRoot, "server/drizzle"), { recursive: true });
+      writeFileSync(
+        join(
+          productRoot,
+          `server/drizzle/${policy.compatibility.database.to}.sql`,
+        ),
+        sqlBody,
+      );
+    }
+    if (committed !== undefined) {
+      writeFileSync(
+        join(productRoot, "release-policy.json"),
+        `${JSON.stringify(committed, null, 2)}\n`,
+      );
+    }
+    commit(repo, "v0.4.0");
+    const releaseSha = git(repo, "rev-parse", "HEAD");
+    return { repo, productRoot, historicalSha, releaseSha };
+  }
+
+  test("validates policy from a monorepo subdirectory and from repo root identically", () => {
+    const sub = monorepoPublisher(forVersion("v0.4.0"), { prefix: "xiongbao" });
+    expect(
+      validate(sub.productRoot, {
+        GITHUB_REPOSITORY: "acme/xiongbao",
+        GITHUB_SHA: sub.releaseSha,
+        VERSION: "v0.4.0",
+      }),
+    ).toEqual({
+      exitCode: 0,
+      output: expect.stringContaining("describes v0.4.0"),
+    });
+
+    const flat = monorepoPublisher(forVersion("v0.4.0"), { prefix: "" });
+    expect(
+      validate(flat.productRoot, {
+        GITHUB_REPOSITORY: "acme/xiongbao",
+        GITHUB_SHA: flat.releaseSha,
+        VERSION: "v0.4.0",
+      }),
+    ).toEqual({
+      exitCode: 0,
+      output: expect.stringContaining("describes v0.4.0"),
+    });
+  });
+
+  test("reads a specified historical commit in a monorepo subdirectory without consulting later commits or working tree", () => {
+    const sub = monorepoPublisher(forVersion("v0.4.0"), { prefix: "xiongbao" });
+    const historyPolicy = {
+      ...forVersion("v0.3.5", ["v0.3.0"]),
+      compatibility: {
+        ...forVersion("v0.3.5", ["v0.3.0"]).compatibility,
+        database: {
+          from: [policy.compatibility.database.from[0]],
+          to: "0014_history_only",
+          rollbackCompatible: false,
+        },
+      },
+      upgrade: {
+        fromVersions: ["v0.3.0"],
+        requiresDowntime: true,
+        recovery: "restore-backup",
+      },
+    };
+    const historyRepo = mkdtempSync(join(tmpdir(), "xiongbao-hist-policy-"));
+    directories.push(historyRepo);
+    git(historyRepo, "init", "-b", "main");
+    const productRoot = join(historyRepo, "xiongbao");
+    const writeAt = (
+      last: string,
+      committed: unknown,
+      body = "SELECT 1;\n",
+    ) => {
+      mkdirSync(join(productRoot, "server/drizzle/meta"), { recursive: true });
+      writeFileSync(
+        join(productRoot, "server/drizzle/meta/_journal.json"),
+        JSON.stringify({
+          version: "7",
+          dialect: "postgresql",
+          entries: ["0000_schema", last].map((tag, idx) => ({
+            idx,
+            version: "7",
+            when: 1786891733850 + idx,
+            tag,
+            breakpoints: true,
+          })),
+        }),
+      );
+      writeFileSync(join(productRoot, `server/drizzle/${last}.sql`), body);
+      if (committed !== undefined) {
+        writeFileSync(
+          join(productRoot, "release-policy.json"),
+          `${JSON.stringify(committed, null, 2)}\n`,
+        );
+      }
+    };
+    writeAt(policy.compatibility.database.from[0], undefined);
+    commit(historyRepo, "v0.3.0");
+    git(historyRepo, "tag", "v0.3.0");
+    writeAt("0014_history_only", historyPolicy);
+    commit(historyRepo, "v0.3.5");
+    const targetSha = git(historyRepo, "rev-parse", "HEAD");
+    // Advance HEAD to a newer incompatible commit and dirty working tree; validating targetSha must still succeed.
+    writeAt("0015_newer", forVersion("v0.4.0", ["v0.3.0"]));
+    commit(historyRepo, "v0.4.0");
+    writeFileSync(
+      join(productRoot, "release-policy.json"),
+      "{not valid json\n",
+    );
+    expect(
+      validate(productRoot, {
+        GITHUB_REPOSITORY: "acme/xiongbao",
+        GITHUB_SHA: targetSha,
+        VERSION: "v0.3.5",
+      }),
+    ).toEqual({
+      exitCode: 0,
+      output: expect.stringContaining("describes v0.3.5"),
+    });
+    // Also confirm reading the even earlier tag commit with no policy fails closed.
+    const earlier = validate(sub.productRoot, {
+      GITHUB_REPOSITORY: "acme/xiongbao",
+      GITHUB_SHA: sub.historicalSha,
+      VERSION: "v0.3.0",
+    });
+    expect(earlier.exitCode).not.toBe(0);
+    expect(earlier.output).toContain("has no xiongbao/release-policy.json");
+  });
+
+  test("refuses release in a monorepo subdirectory when policy, journal, or rollback-checked SQL is missing", () => {
+    const noPolicy = monorepoPublisher(undefined, { prefix: "xiongbao" });
+    const policyRes = validate(noPolicy.productRoot, {
+      GITHUB_REPOSITORY: "acme/xiongbao",
+      GITHUB_SHA: noPolicy.releaseSha,
+      VERSION: "v0.4.0",
+    });
+    expect(policyRes.exitCode).not.toBe(0);
+    expect(policyRes.output).toContain("has no xiongbao/release-policy.json");
+
+    const noJournal = monorepoPublisher(forVersion("v0.4.0"), {
+      prefix: "xiongbao",
+      includeJournal: false,
+    });
+    const journalRes = validate(noJournal.productRoot, {
+      GITHUB_REPOSITORY: "acme/xiongbao",
+      GITHUB_SHA: noJournal.releaseSha,
+      VERSION: "v0.4.0",
+    });
+    expect(journalRes.exitCode).not.toBe(0);
+    expect(journalRes.output).toContain(
+      "has no xiongbao/server/drizzle/meta/_journal.json",
+    );
+
+    const compatPolicy = {
+      ...forVersion("v0.4.0"),
+      compatibility: {
+        ...forVersion("v0.4.0").compatibility,
+        database: {
+          ...forVersion("v0.4.0").compatibility.database,
+          rollbackCompatible: true,
+        },
+      },
+      upgrade: {
+        ...forVersion("v0.4.0").upgrade,
+        recovery: "restart-previous",
+      },
+    };
+    const noSql = monorepoPublisher(compatPolicy, {
+      prefix: "xiongbao",
+      includeSql: false,
+    });
+    const sqlRes = validate(noSql.productRoot, {
+      GITHUB_REPOSITORY: "acme/xiongbao",
+      GITHUB_SHA: noSql.releaseSha,
+      VERSION: "v0.4.0",
+    });
+    expect(sqlRes.exitCode).not.toBe(0);
+    expect(sqlRes.output).toContain(
+      `has no xiongbao/server/drizzle/${policy.compatibility.database.to}.sql`,
+    );
+    expect(sqlRes.output).toContain("refusing rollbackCompatible: true");
   });
 });
 

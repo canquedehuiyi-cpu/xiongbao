@@ -401,13 +401,16 @@ describe("the summary reaches a built-in model as context, counted as messages",
     expect(summaryAsContext(plain)).toBe(plain);
   });
 
-  test("the breakdown recorder counts the summary under messages", () => {
+  test.each([
+    COMPACTION_SUMMARY_CONTEXT,
+    "Said and done in this conversation since the step that waited (call-1)",
+  ])("the breakdown recorder counts %p under messages", (description) => {
     const summary = "早前对话摘要：".padEnd(400, "要");
     const sections = runContextSections({
       configuration: { prompt: "你是助理。" },
       input: {
         messages: [{ id: "u", role: "user", content: "你好" }],
-        context: [{ description: COMPACTION_SUMMARY_CONTEXT, value: summary }],
+        context: [{ description, value: summary }],
         state: {},
         tools: [],
       },

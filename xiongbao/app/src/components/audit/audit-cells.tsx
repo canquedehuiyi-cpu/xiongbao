@@ -225,6 +225,12 @@ export function whatText(event: AuditEvent, storedNames = true): string {
     event.payload?.change === "audience_changed"
   )
     return "更改团队 Bot 的使用范围";
+  // An administrator's own ban is gone and somebody else's is not: they are not back, so it must not
+  // read as if they were.
+  if (event.payload?.stillHeldBy === "account")
+    return "解除本站的停用，熊宝账号仍停用着";
+  if (event.payload?.stillHeldBy === "directory")
+    return "解除本站的停用，公司目录里仍停用着";
   const action = actionOf(event);
   if (action) return auditActionWords(action);
   const change =
@@ -308,6 +314,29 @@ function subjectWords(event: AuditEvent): string | undefined {
   return undefined;
 }
 
+/**
+ * The address a refused sign-in was for, and where it came from. A proxy's own address is said to be
+ * that: read as the person's, it would send an administrator looking on the wrong machine.
+ */
+function signInSubject(payload: Record<string, unknown>): string {
+  const from =
+    typeof payload.address !== "string"
+      ? undefined
+      : payload.addressIsProxy
+        ? `经 ${payload.address} 转来，看不到真实地址`
+        : `来自 ${payload.address}`;
+  return [payload.email, from]
+    .filter((part): part is string => typeof part === "string" && part !== "")
+    .join(" · ");
+}
+
+/** Why a sign-in was refused, for the refusals that whoever finds the sign-in page can cause. */
+const SIGN_IN_REFUSALS: Record<string, string> = {
+  wrong_password: "登录信息不对，或者没有这个账号。",
+  too_many_tries: "连续输错太多次，要过一会儿才能再试。",
+  more_not_listed: "这一小时里被拒绝的登录太多，后面的不再逐条记录。",
+};
+
 /** Who a Team Bot reaches: the whole team, or so many people and the groups by name. */
 function audienceWords(payload: Record<string, unknown>): string {
   if (payload.audience === "team") return "全体成员";
@@ -324,6 +353,11 @@ function audienceWords(payload: Record<string, unknown>): string {
     .filter(Boolean)
     .join("，");
 }
+
+/** An external employee published before that was refused, given back to its hirer as the server started. */
+const givenBack = (event: AuditEvent) =>
+  event.eventType === "team_bot.unpublished" &&
+  event.payload?.reason === "external_employee";
 
 /**
  * The data functions a component row names: one it read or was refused (`function`), or every one
@@ -364,8 +398,11 @@ export function subjectText(event: AuditEvent, storedNames = true): string {
   // Which permission, for whom: one sentence can save several switches, each a row of its own.
   if (event.eventType === "capability.changed")
     return permissionSubject(payload);
-  // Who a Team Bot was published to; the Bot itself is under Bot.
-  if (event.eventType === "team_bot.published") return audienceWords(payload);
+  // Whose address was typed, and where it was typed from.
+  if (event.eventType === "session.refused") return signInSubject(payload);
+  // Who a Team Bot was published to, or had been before the server gave it back; the Bot itself is under Bot.
+  if (event.eventType === "team_bot.published" || givenBack(event))
+    return audienceWords(payload);
   if (!storedNames) {
     const words = subjectWords(event);
     if (words !== undefined) return words;
@@ -598,6 +635,7 @@ export function decisionText(event: AuditEvent, storedNames = true): string {
     payload.visibility === "public"
       ? "已取消发布，公开的员工大家仍能用"
       : undefined) ??
+    (givenBack(event) ? "外部员工不再公开，已交还给招它的人" : undefined) ??
     (legacy ? undefined : DECISIONS[event.eventType]) ??
     (outcome === "refused"
       ? "已拦截"
@@ -834,6 +872,12 @@ export function decisionDetails(
     typeof payload.reason === "string"
   )
     lines.push(payload.reason);
+  if (
+    event.eventType === "session.refused" &&
+    typeof payload.refusal === "string" &&
+    Object.hasOwn(SIGN_IN_REFUSALS, payload.refusal)
+  )
+    lines.push(SIGN_IN_REFUSALS[payload.refusal] as string);
   // Why the gate asked, allowed or refused, and why a request stopped waiting.
   const gate = (payload.outcome ?? {}) as { reason?: unknown };
   if (

@@ -14,7 +14,7 @@ import { groupBotThreads } from "../db/schema";
 import type { NoticeRunner } from "../devices/queued-results";
 import type { TurnRunner } from "../routines/run-turn";
 import { runAsTenant } from "../tenant/context";
-import { currentSignIn } from "../tenant/sign-in-frame";
+import { currentSignIn, pressedBy } from "../tenant/sign-in-frame";
 import { markModelFree } from "../threads/model-free";
 import { emitRunEvent } from "../threads/run-side-events";
 import {
@@ -68,7 +68,13 @@ export type CardTurns = {
    */
   stopRound(
     tenantId: string,
-    round: { threadId: string; agentId: string | null; runId: string | null },
+    round: {
+      threadId: string;
+      agentId: string | null;
+      runId: string | null;
+      /** The run the card's work began with, when the work is over with the round (`Delivery.cancelTask`). */
+      runRef?: string | null;
+    },
   ): Promise<void>;
   /**
    * Tell the card's conversation what the person decided. One-to-one: the server's `delivery.*` event,
@@ -150,7 +156,12 @@ export type CardTurnsDeps = {
    */
   cancelExternalTurn?: (
     tenantId: string,
-    turn: { threadId: string; agentId: string },
+    turn: {
+      threadId: string;
+      agentId: string;
+      runId: string | null;
+      runRef?: string;
+    },
   ) => Promise<void>;
   /**
    * The failure hand-over a new round of a card starts with (spec 2026-11-25-borrowed-improvements
@@ -193,7 +204,8 @@ function isLockConflict(error: unknown): boolean {
 function refusalOf(error: unknown): CardTurnRefused {
   if (error instanceof CardTurnRefused) return error;
   const name = error instanceof Error ? error.name : "";
-  // The pause's own reason is an English note; any other (the owner has yet to agree) is for the person.
+  // The pause's own reason is an English note; any other (void, or the owner has yet to agree) is for the
+  // person.
   if (name === "BotPausedError")
     return new CardTurnRefused(
       reasonOf(error) === BOT_PAUSED_REASON ? PAUSED : reasonOf(error),
@@ -443,12 +455,14 @@ export function createCardTurns(deps: CardTurnsDeps): CardTurns {
           ),
         };
 
-      const runId = await startThreadTurn(deps, tenantId, to, text, {
-        source: options?.source ?? "task-card",
-        ...(options?.taskId ? { taskId: options.taskId } : {}),
-        initiator: PERSON_INITIATOR,
-        messagePrefix: "card-user",
-      });
+      const runId = await pressedBy(tenantId, () =>
+        startThreadTurn(deps, tenantId, to, text, {
+          source: options?.source ?? "task-card",
+          ...(options?.taskId ? { taskId: options.taskId } : {}),
+          initiator: PERSON_INITIATOR,
+          messagePrefix: "card-user",
+        }),
+      );
       return { runId, groupMessageId: null };
     },
 
@@ -466,9 +480,14 @@ export function createCardTurns(deps: CardTurnsDeps): CardTurns {
         );
       }
       if (round.agentId && deps.cancelExternalTurn) {
-        const agentId = round.agentId;
+        const { agentId, threadId, runId, runRef } = round;
         await deps
-          .cancelExternalTurn(tenantId, { threadId: round.threadId, agentId })
+          .cancelExternalTurn(tenantId, {
+            threadId,
+            agentId,
+            runId,
+            ...(runRef ? { runRef } : {}),
+          })
           .catch((error) =>
             log("task-card-external-cancel-failed", {
               threadId: round.threadId,
@@ -486,7 +505,7 @@ export function createCardTurns(deps: CardTurnsDeps): CardTurns {
       }
       if (where.runId && emitRunEvent(where.runId, event)) return;
       await runAsTenant(tenantId, async () => {
-        await deps.runner.hydrate();
+        await deps.runner.hydrate(where.threadId);
         if (await deps.runner.isRunning({ threadId: where.threadId })) {
           log("task-card-notice-skipped", {
             threadId: where.threadId,

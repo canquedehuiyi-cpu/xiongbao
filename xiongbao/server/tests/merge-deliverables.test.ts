@@ -1,5 +1,20 @@
 import { describe, expect, test } from "bun:test";
+import { wordsOnly } from "../src/tasks/answer-only";
 import { mergeDeliverables } from "../src/tasks/delivery";
+
+test("交过一段话的卡后来真的交了东西：「只答了一段话，还没有做完」不再跟着", () => {
+  const words = wordsOnly([]);
+  const file = {
+    kind: "deliverable" as const,
+    workspaceFiles: ["reports/订单.xlsx"],
+    notes: ["12 行"],
+  };
+  expect(mergeDeliverables(words, file)).toEqual(file);
+  // 别的记录照旧合在一起。
+  expect(
+    mergeDeliverables({ kind: "deliverable", notes: ["初稿"] }, file).notes,
+  ).toEqual(["初稿", "12 行"]);
+});
 
 describe("mergeDeliverables: unverifiedFiles", () => {
   test("a later hand-in that checked the path takes it off the unverified list", () => {
@@ -170,5 +185,48 @@ describe("mergeDeliverables: fileChecks", () => {
     expect(again.fileChecks).toEqual([
       { path: "reports/other.csv", check: "recompute", result: "passed" },
     ]);
+  });
+});
+
+/*
+ * 每次交付记下的那一版（`keptFiles`）：重新交过的路径只认这次的。旧的那一版留在第一次交付的流水里，
+ * 合并时还带着它，任务页就会把新交的文件指到上一版去。
+ */
+describe("mergeDeliverables: keptFiles", () => {
+  const kept = (path: string, mark: string, id?: string) => ({
+    path,
+    sha256: mark.repeat(64),
+    ...(id ? { id } : {}),
+  });
+
+  test("a file handed in again is the new version; an untouched one keeps its own", () => {
+    const merged = mergeDeliverables(
+      {
+        kind: "deliverable",
+        workspaceFiles: ["a.md", "b.md"],
+        keptFiles: [kept("a.md", "1", "old-a"), kept("b.md", "2", "old-b")],
+      },
+      {
+        kind: "deliverable",
+        workspaceFiles: ["a.md"],
+        keptFiles: [kept("a.md", "3", "new-a")],
+      },
+    );
+    expect(merged.keptFiles).toEqual([
+      kept("b.md", "2", "old-b"),
+      kept("a.md", "3", "new-a"),
+    ]);
+  });
+
+  test("a file handed in again with nothing kept this time does not fall back to the earlier version", () => {
+    const merged = mergeDeliverables(
+      {
+        kind: "deliverable",
+        workspaceFiles: ["a.md"],
+        keptFiles: [kept("a.md", "1", "old-a")],
+      },
+      { kind: "deliverable", workspaceFiles: ["a.md"] },
+    );
+    expect(merged.keptFiles).toBeUndefined();
   });
 });

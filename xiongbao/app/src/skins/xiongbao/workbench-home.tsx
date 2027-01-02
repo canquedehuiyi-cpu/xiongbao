@@ -19,6 +19,7 @@ import { useQuery } from "@tanstack/react-query";
 import { Link, type LinkProps } from "@tanstack/react-router";
 import { runStopReasonOf, runStopText } from "@xiongbao/shared/run-stop";
 import { approvalPhrase } from "@xiongbao/shared/tool-name";
+import { saysVoided } from "@xiongbao/shared/voided-work";
 import { useReducedMotion } from "motion/react";
 import { type ReactNode, useEffect, useId, useState } from "react";
 import coolIdleVideo from "@/assets/brand/bao-xiaoxiong/videos/cool-idle.mp4";
@@ -56,6 +57,7 @@ import {
 import { offeredIn, useNavigationEdition } from "@/lib/navigation";
 import { shows, useSettingsAudience } from "@/lib/settings/audience";
 import { type BotTask, taskListQueryOptions } from "@/lib/tasks/queries";
+import { wordsOnlyOf } from "@/lib/tasks/words-only";
 import { cn } from "@/lib/utils";
 import { workbenchTasksQueryOptions } from "@/lib/workbench/queries";
 import {
@@ -312,6 +314,8 @@ function taskLink(task: TodayTask, card: boolean): LinkProps {
 function runningWords(task: Pick<TodayTask, "title" | "lastError">): string {
   const error = task.lastError?.trim();
   if (!error) return `正在做「${task.title}」`;
+  if (saysVoided(error))
+    return `手上的「${task.title}」停下了：账号停用过，不会自己接着做`;
   const stop = runStopReasonOf(error);
   return stop
     ? `手上的「${task.title}」上一轮被停下了：${runStopText(stop)}`
@@ -853,7 +857,9 @@ export function WorkbenchHome({ now: fixedNow }: { now?: Date } = {}) {
         : undefined,
     toAccept: toAccept?.map((task) => ({
       key: task.id,
-      text: `${doing(task)} 已提交「${task.title}」，待验收`,
+      text: wordsOnlyOf(task.deliverableRef)
+        ? `${doing(task)} 只答了一段话「${task.title}」，待你看够不够`
+        : `${doing(task)} 已提交「${task.title}」，待验收`,
       link: taskLink(task, true),
       count: 1,
     })),
@@ -861,6 +867,7 @@ export function WorkbenchHome({ now: fixedNow }: { now?: Date } = {}) {
      * 一轮失败时卡仍是 `running`（服务器只记 `lastError`），这时不写「正在做」：会话里同一件活写的是受阻。也不写
      * 「受阻」：人开了新一轮以后，`lastError` 要到那一轮结束才清掉，「上一轮出错了」在两种情况下都是真话。
      * 上一轮是被停下的（提前结束、步数到顶、超时）就写「上一轮被停下了：<原因>」，和卡片流水、卡头同一个说法。
+     * 账号停用留下的那一句不等新一轮结束：新一轮一开就清掉（服务器 `attachRun`）。
      * 数字照样计入。
      */
     running: running?.map((task) => ({
@@ -1025,7 +1032,7 @@ export function WorkbenchHome({ now: fixedNow }: { now?: Date } = {}) {
                 actionLabel="去验收 →"
                 className="col-span-1 md:col-span-6"
                 featured
-                hint="员工已提交交付物，点开核验"
+                hint="员工交来的结果，点开核验"
                 label={HEADLINES.toAccept.label}
                 toggle={toggleOf("toAccept")}
                 value={toAcceptVal}

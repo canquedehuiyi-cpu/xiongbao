@@ -22,7 +22,10 @@ import {
   type WechatPrompt,
   wechatAccounts,
 } from "../src/db/schema/wechat";
-import { createDeliveryRouter } from "../src/delivery/router";
+import {
+  type ConverseResult,
+  createDeliveryRouter,
+} from "../src/delivery/router";
 import { createDeliveryScopes } from "../src/delivery/scope";
 import { createDeliveryStore } from "../src/delivery/store";
 import {
@@ -994,6 +997,83 @@ describe("修复轮 2：选人顺序、中止", () => {
     );
     expect(runs).toBe(1);
     expect(sentTo(c)).toHaveLength(1);
+  });
+});
+
+describe("前一件还没做完，这一条排着等", () => {
+  /** 排上了队再由测试放行的一轮；`over`：它是怎么收的场。 */
+  const waitsFor = (over: () => Promise<ConverseResult>) => {
+    const asked = Promise.withResolvers<void>();
+    const handle = createWechatInbound({
+      wechat: wechatStore,
+      deliveries: deliveryStore,
+      router: {
+        converse: async ({ onWaiting, acknowledge, called }) => {
+          onWaiting?.();
+          await acknowledge?.(`收到，做完手上这件就做。回：${called} 停下`);
+          asked.resolve();
+          return over();
+        },
+      },
+      channels: channelStore,
+      bots: profileStore,
+      actorFor,
+      scopeFor: scopes.scopeFor,
+      send: async (account, input) => {
+        sent.push({ userId: account.userId, ...input });
+      },
+      now: () => clock(),
+    });
+    return { handle, asked: asked.promise };
+  };
+
+  test("轮询器这就能去收下一条；做完照旧由它自己回，后来新开的选人提示不会被它关掉", async () => {
+    const p = await person("waits");
+    await bot(p, "甲熊");
+    const done = Promise.withResolvers<ConverseResult>();
+    const { handle } = waitsFor(() => done.promise);
+    const moved = Promise.withResolvers<void>();
+    const over = runAsTenant(p.userId, () =>
+      handle(
+        p.account,
+        message(p, "@甲熊 顺便发给老王"),
+        undefined,
+        moved.resolve,
+      ),
+    );
+    await moved.promise;
+
+    await runAsTenant(p.userId, () =>
+      wechatStore.openPrompt(p.userId, "pick_agent", "{}"),
+    );
+    done.resolve({
+      kind: "replied",
+      binding: {} as never,
+      inboxId: "1",
+      replyText: "发好了",
+      extras: { approvals: [], questions: [] },
+    });
+    await over;
+    expect(sentTo(p).map(({ text }) => text)).toEqual([
+      "【甲熊】收到，做完手上这件就做。回：@甲熊 停下",
+      "【甲熊】发好了",
+    ]);
+    expect(await openPrompts(p)).toHaveLength(1);
+  });
+
+  test("等过以后出了错：没有谁会重来，告诉本人没做完", async () => {
+    const p = await person("waits-broken");
+    await bot(p, "乙熊");
+    const { handle } = waitsFor(async () => {
+      throw new Error("the database is away");
+    });
+    await runAsTenant(p.userId, () =>
+      handle(p.account, message(p, "@乙熊 顺便发给老王")),
+    );
+    expect(sentTo(p).map(({ text }) => text)).toEqual([
+      "【乙熊】收到，做完手上这件就做。回：@乙熊 停下",
+      expect.stringContaining("这一轮没有完成"),
+    ]);
   });
 });
 

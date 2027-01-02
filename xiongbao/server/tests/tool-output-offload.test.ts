@@ -549,6 +549,24 @@ describe("web_fetch 的正文", () => {
     expect("saved_to" in answer).toBe(false);
   });
 
+  test("电脑不在线，存盘只排了队：不说已经存好，截到阈值并说明", async () => {
+    const sink = workspaceOutputSink({
+      gateway: {
+        writeFile: async () => ({ queued: true, key: "receipt" }) as never,
+      },
+      seat: botSeat("bot"),
+      actor,
+    });
+    const answer = await fetchTool(
+      lines(1_500),
+      sink,
+    )({
+      url: "https://docs.example/long",
+    });
+    expect("saved_to" in answer).toBe(false);
+    expect(String(answer.truncated)).toContain("已截断");
+  });
+
   test("网页正文的内联上限是 8KB，比命令输出的 16KB 小一半", async () => {
     expect(WEB_FETCH_INLINE_BYTES).toBe(8 * 1024);
     // 7KB 左右：原样回传，不存盘。

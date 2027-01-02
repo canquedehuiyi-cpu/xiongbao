@@ -27,6 +27,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { SQL } from "bun";
 import { parseAllDocuments } from "yaml";
+import { DISPOSABLE_DROP_TIMEOUT_MS } from "../server/tests/support/database";
 
 const helm = Bun.which("helm") !== null;
 const chart = join(import.meta.dir, "../charts/xiongbao");
@@ -331,7 +332,8 @@ afterAll(async () => {
   } finally {
     await admin.close({ timeout: 5 });
   }
-});
+  // Each drop waits for a checkpoint of the whole cluster (see the constant): nothing of this suite is timed here.
+}, DISPOSABLE_DROP_TIMEOUT_MS);
 
 /** The rendered init container, as the server Deployment of a vanilla install carries it. */
 function renderedWait(): Container {

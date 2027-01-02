@@ -1,6 +1,10 @@
 import type { Message } from "@ag-ui/core";
 import { IconX } from "@tabler/icons-react";
 import { useMutation, useQuery } from "@tanstack/react-query";
+import {
+  answerToQuestion,
+  splitAnswer,
+} from "@xiongbao/shared/question-answer";
 import { useState } from "react";
 import { BotOrb } from "@/components/agents/bot-orb";
 import { Button } from "@/components/ui/button";
@@ -77,16 +81,37 @@ export function askedSinceLastMessage(messages: readonly Message[]): boolean {
  * given back after it was answered names a new one (`answerId`).
  */
 const ANSWER_PREFIX = "person-response:";
-const ANSWER_LEAD = "In response to your question: ";
+
+export const answerIdOf = (question: WaitingQuestion) =>
+  question.answerId ?? `${ANSWER_PREFIX}${question.id}`;
+
+/** Whether an id is the one an answer goes under, rather than a message of its own. */
+export const isAnswerId = (id: string) => id.startsWith(ANSWER_PREFIX);
+
+/**
+ * The question that words sent again were the answer to, while it still waits: another Bot may have
+ * asked something since, and the newest question is not theirs to answer. `undefined` when they were no
+ * answer, or when that question is over and they go as a message of their own.
+ */
+export function questionAnsweredBefore(
+  inbox: ApprovalInboxData | undefined,
+  channelId: string,
+  before: readonly string[],
+): WaitingQuestion | undefined {
+  return inbox?.questions.find(
+    (question) =>
+      question.channelId === channelId && before.includes(answerIdOf(question)),
+  );
+}
 
 export function answerMessage(
   question: WaitingQuestion,
   response: string,
 ): Message {
   return {
-    id: question.answerId ?? `${ANSWER_PREFIX}${question.id}`,
+    id: answerIdOf(question),
     role: "user",
-    content: `${ANSWER_LEAD}${question.question}\n\n${response}`,
+    content: answerToQuestion(question.question, response),
   };
 }
 
@@ -98,14 +123,11 @@ export function shownAnswer(message: Message): Message {
   if (
     message.role !== "user" ||
     !message.id.startsWith(ANSWER_PREFIX) ||
-    typeof message.content !== "string" ||
-    !message.content.startsWith(ANSWER_LEAD)
+    typeof message.content !== "string"
   )
     return message;
-  const split = message.content.indexOf("\n\n");
-  return split === -1
-    ? message
-    : { ...message, content: message.content.slice(split + 2) };
+  const split = splitAnswer(message.content);
+  return split ? { ...message, content: split.answer } : message;
 }
 
 type QuestionPart = NonNullable<WaitingQuestion["parts"]>[number];

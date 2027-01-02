@@ -17,6 +17,7 @@ import {
   chatLinkCodes,
 } from "../../db/schema/chat-apps";
 import { deliveryBindings } from "../../db/schema/delivery";
+import { accessNotRevoked } from "../../tenant/access";
 import { isPersonTenant, runAsTenant } from "../../tenant/context";
 import { type FeishuAppSecret, parseFeishuSecretPayload } from "./client";
 
@@ -359,6 +360,7 @@ export function createChatAppStore(
                   eq(chatLinkCodes.connectionId, input.connectionId),
                   isNull(chatLinkCodes.consumedAt),
                   gt(chatLinkCodes.expiresAt, at),
+                  accessNotRevoked(chatLinkCodes.userId),
                 ),
               )
               .returning();

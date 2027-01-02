@@ -62,6 +62,7 @@ import {
   type PoolKeyEnvironment,
 } from "../models/runtime-resolver";
 import type { MachineTarget } from "../projects/context";
+import { saysHeld } from "../tasks/account-cut";
 import { stageOf } from "../tasks/delivery";
 import { DEFAULT_TIME_ZONE } from "../tasks/delivery-tools";
 import { QUIET_TASK_EVENT_KINDS, taskEventSentence } from "../tasks/events";
@@ -112,11 +113,17 @@ export type SidebarDeps = {
   ) => Promise<Map<string, string | null>>;
   /**
    * 内置员工主人的哪台电脑归这位员工用，只读（`deviceSelector.peek`，不留下选择）：设备模式下它的动作都落在
-   * 那里，云端模式下只有桌面和本机应用在那里。
+   * 那里，云端模式下只有桌面和本机应用在那里。`threadId` 是正在看的单聊：是那段对话用的那台（`usedInThread`），和对话里的卡片一致。
    */
   machinesOf?: (
     agentIds: readonly string[],
+    threadId?: string,
   ) => Promise<Map<string, MachineTarget>>;
+  /**
+   * 设备模式下，确认哪些内置员工的主人名下明确没有任何已配对电脑（读取成功且列表为空）。
+   * 只在 `machinesOf` 成功且没查到该员工的电脑时调用；读不到或未提供时一律不标 `unpaired`。
+   */
+  unpairedOf?: (agentIds: readonly string[]) => Promise<ReadonlySet<string>>;
   /**
    * 一条线程里的消息（同压缩会话读的线程存储），给「压缩会话」的预估数字数；不给时没有预估。在查看者的帧里调用。
    */
@@ -210,6 +217,8 @@ type Place = {
   /** 设备模式内置员工那台电脑的主人；项目绑定在他名下。 */
   machineTenant: string | null;
   onComputer: boolean;
+  /** 设备模式下已读到主人名下确实一台电脑都没配对。 */
+  unpaired?: boolean;
 };
 
 /** 一位员工在一条线程上的上下文，算一次，单聊、群组成员行和明细共用。 */
@@ -246,6 +255,9 @@ const STATUS_WORDS: Readonly<Record<SidebarGoalStatus, string>> = {
   failed: "失败",
   cancelled: "已取消",
 };
+
+/** 员工只答了一段话就交了的（`tasks/answer-only.ts`）：本人看过以前，不说「已完成」。 */
+const WORDS_ONLY_TO_REVIEW = "只答了一段话，待查收";
 
 /** 「上次检查」里员工回复第一句的长度上限（字）。 */
 const LAST_CHECK_SENTENCE_LIMIT = 60;
@@ -464,17 +476,38 @@ export function createConversationSidebar(
    */
   async function placesOf(
     people: readonly Employee[],
+    viewerId: string,
+    threadId?: string | null,
   ): Promise<Map<string, Place>> {
     const builtIns =
       deps.runtime === "device"
         ? people.filter((person) => person.type === "built_in")
         : [];
+    let machinesFailed = false;
     const machines =
       builtIns.length > 0 && deps.machinesOf
         ? await deps
-            .machinesOf(builtIns.map((person) => person.id))
-            .catch(() => new Map<string, MachineTarget>())
+            .machinesOf(
+              builtIns.map((person) => person.id),
+              threadId ?? undefined,
+            )
+            .catch(() => {
+              machinesFailed = true;
+              return new Map<string, MachineTarget>();
+            })
         : new Map<string, MachineTarget>();
+    const missingOwned =
+      !machinesFailed && deps.unpairedOf
+        ? builtIns
+            .filter(
+              (person) => person.owner === viewerId && !machines.has(person.id),
+            )
+            .map((person) => person.id)
+        : [];
+    const unpairedIds =
+      missingOwned.length > 0 && deps.unpairedOf
+        ? await deps.unpairedOf(missingOwned).catch(() => new Set<string>())
+        : new Set<string>();
     const targets = new Map<string, MachineTarget>();
     for (const person of people) {
       if (person.type === "device_acp") {
@@ -501,6 +534,7 @@ export function createConversationSidebar(
             onComputer:
               person.type === "device_acp" ||
               (person.type === "built_in" && deps.runtime === "device"),
+            ...(unpairedIds.has(person.id) ? { unpaired: true } : {}),
           },
         ];
       }),
@@ -618,9 +652,12 @@ export function createConversationSidebar(
         project: null,
         model,
       };
+    const unpaired =
+      !on && employee.owner === viewer.id && place?.unpaired === true;
     return {
       kind: "device",
       ...(on ? { deviceName: on.name, online: on.online } : {}),
+      ...(unpaired ? { unpaired: true } : {}),
       project:
         on && place?.machineTenant
           ? await project(place.machineTenant, employee.id, on.rowId)
@@ -863,6 +900,8 @@ export function createConversationSidebar(
         dueAt: tasks.dueAt,
         overdueAt: tasks.overdueAt,
         returns: tasks.returns,
+        activeRunRef: tasks.activeRunRef,
+        deliverableRef: tasks.deliverableRef,
       })
       .from(tasks)
       .where(
@@ -904,20 +943,27 @@ export function createConversationSidebar(
       returns: card.returns,
       rounds: Number(runs?.value ?? 0),
       lastCheck: card.tracked
-        ? await lastLineOf(viewer, card.id, card.status)
-        : await statusAndReply(card.status, reply),
+        ? await lastLineOf(viewer, card)
+        : await statusAndReply(
+            card.status === "awaiting_review" &&
+              isDeliverableRef(card.deliverableRef) &&
+              card.deliverableRef.wordsOnly
+              ? WORDS_ONLY_TO_REVIEW
+              : STATUS_WORDS[card.status],
+            reply,
+          ),
       pendingApprovalId: await pendingApproval(viewer, refs),
     };
   }
 
   /** 不在跟的卡的「上次检查」：状态一句话，加员工最近一条回复的第一句。 */
   async function statusAndReply(
-    status: SidebarGoalStatus,
+    status: string,
     reply: () => Promise<string | null>,
   ): Promise<string> {
     const said = await reply();
     const sentence = said ? firstSentence(said) : "";
-    return [STATUS_WORDS[status], sentence].filter(Boolean).join(" · ");
+    return [status, sentence].filter(Boolean).join(" · ");
   }
 
   /**
@@ -926,8 +972,11 @@ export function createConversationSidebar(
    */
   async function lastLineOf(
     viewer: AgentActor,
-    taskId: string,
-    status: SidebarGoalStatus,
+    {
+      id: taskId,
+      status,
+      activeRunRef,
+    }: { id: string; status: SidebarGoalStatus; activeRunRef: string | null },
   ): Promise<string> {
     const [line] = await database
       .select({ kind: taskEvents.kind, detail: taskEvents.detail })
@@ -941,6 +990,8 @@ export function createConversationSidebar(
       )
       .orderBy(desc(taskEvents.createdAt), desc(taskEvents.id))
       .limit(1);
+    // 账号停用时停下的活，本人又交代了、员工正在做：不再叫他「重新交代」。
+    if (activeRunRef && line && saysHeld(line)) return STATUS_WORDS[status];
     return (
       (line &&
         taskEventSentence(line, {
@@ -1139,7 +1190,7 @@ export function createConversationSidebar(
       const person = people.get(id);
       return person ? [person] : [];
     });
-    const places = await placesOf(known);
+    const places = await placesOf(known, viewer.id, threadId);
     const contexts = await contextsOf(
       viewer,
       [
@@ -1236,7 +1287,7 @@ export function createConversationSidebar(
         )
       ).map((row) => [row.agentId, row]),
     );
-    const places = await placesOf(bots);
+    const places = await placesOf(bots, viewer.id);
     const contexts = await contextsOf(
       viewer,
       bots.map((bot) => ({

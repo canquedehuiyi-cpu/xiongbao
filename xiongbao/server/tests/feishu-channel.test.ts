@@ -888,6 +888,9 @@ describe("飞书入站派活、幂等去重、跨租户隔离、卡片审批与�
       router: {
         converse: async (input) => {
           observedTenants.push(currentTenant());
+          await input.acknowledge?.(
+            `收到，做完手上这件就做。回：${input.called} 停下`,
+          );
           if (input.text.includes("提问")) {
             return {
               kind: "waiting",
@@ -1019,7 +1022,11 @@ describe("飞书入站派活、幂等去重、跨租户隔离、卡片审批与�
     const firstDm = await inbound.handleMessageEvent(dmEvent);
     expect(firstDm).toEqual({ handled: true });
     expect(observedTenants).toEqual(["user-alice"]);
-    expect(sentTexts[1]?.text).toContain("【代码熊】正在检查");
+    expect(sentTexts[1]).toEqual({
+      openId: "ou_alice",
+      text: "【代码熊】收到，做完手上这件就做。回：@代码熊 停下",
+    });
+    expect(sentTexts[2]?.text).toContain("【代码熊】正在检查");
     expect(sentCards).toHaveLength(1);
 
     // 3. 同一条 message_id 重复投递 → 幂等去重，不再重复调用员工
@@ -1058,6 +1065,13 @@ describe("飞书入站派活、幂等去重、跨租户隔离、卡片审批与�
     const allowToken = allowBtn?.value?.xb_action ?? "";
     expect(allowToken.startsWith("xbca1.")).toBe(true);
     expect(JSON.stringify(sentCards[0]?.card)).not.toContain("appr-normal");
+    // 卡片上只有动作：没列出来的有多少、去哪里看全，写在卡片上；「打开」去的就是列着它的那一页
+    expect(JSON.stringify(sentCards[0]?.card)).toContain(
+      "请到熊宝的「待审批」里看全再决定，这里没列出：Path 9 字。",
+    );
+    expect(JSON.stringify(sentCards[0]?.card)).toContain(
+      '"https://xb.example/approvals"',
+    );
 
     const bobReplay = await inbound.handleCardAction({
       header: { event_type: "card.action.trigger" },
@@ -1544,6 +1558,7 @@ describe("飞书入站派活、幂等去重、跨租户隔离、卡片审批与�
       threadId: string;
       agentId: string | null;
       runId: string | null;
+      runRef: string | null | undefined;
     }[] = [];
     const signer = createCardActionSigner("feishu-overdue-test-key");
     const taskRow = {
@@ -1647,6 +1662,7 @@ describe("飞书入站派活、幂等去重、跨租户隔离、卡片审批与�
           threadRef: "th_active_9",
           agentId: "bot-code",
           runId: "run_active_9",
+          runRef: "run_first_9",
         }),
       },
       turns: {
@@ -1658,6 +1674,7 @@ describe("飞书入站派活、幂等去重、跨租户隔离、卡片审批与�
             threadId: target.threadId,
             agentId: target.agentId,
             runId: target.runId,
+            runRef: target.runRef,
           });
         },
       },
@@ -1698,6 +1715,7 @@ describe("飞书入站派活、幂等去重、跨租户隔离、卡片审批与�
         threadId: "th_active_9",
         agentId: "bot-code",
         runId: "run_active_9",
+        runRef: "run_first_9",
       },
     ]);
     expect(cancelResp.card).toBeDefined();

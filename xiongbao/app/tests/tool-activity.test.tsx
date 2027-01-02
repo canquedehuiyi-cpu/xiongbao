@@ -1,5 +1,4 @@
 import { afterAll, afterEach, beforeAll, expect, test } from "bun:test";
-import { CopilotKitContext as ChatRuntimeContext } from "@copilotkit/react-core/v2/context";
 import { GlobalRegistrator } from "@happy-dom/global-registrator";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { cleanup, fireEvent, render, renderHook } from "@testing-library/react";
@@ -19,6 +18,7 @@ import {
   type ToolGroup,
   useDrawnTool,
 } from "../src/components/channels/tool-activity";
+import { ChatCoreProvider } from "./chat-core-provider";
 
 beforeAll(() => GlobalRegistrator.register());
 afterEach(cleanup);
@@ -201,18 +201,14 @@ test("a tool step is named in words and counted as tools", () => {
 
 test("the tools the agent SDK has a renderer for are the ones the app draws", () => {
   const wrapper = ({ children }: { children: ReactNode }) => (
-    <ChatRuntimeContext.Provider
-      value={
-        {
-          copilotkit: {
-            renderToolCalls: [{ name: "showBarChart" }],
-            subscribe: () => ({ unsubscribe() {} }),
-          },
-        } as never
-      }
+    <ChatCoreProvider
+      core={{
+        renderToolCalls: [{ name: "showBarChart" }],
+        subscribe: () => ({ unsubscribe() {} }),
+      }}
     >
       {children}
-    </ChatRuntimeContext.Provider>
+    </ChatCoreProvider>
   );
   const { result } = renderHook(() => useDrawnTool(), { wrapper });
   expect(result.current("showBarChart")).toBe(true);
@@ -414,6 +410,36 @@ test("a grouped step answered with a sentence for the Bot says the person's", ()
   const drawn = view.container.textContent ?? "";
   expect(drawn).toContain("这一步已经在等你答复了。");
   expect(drawn).not.toMatch(/The person|identical request/);
+});
+
+test("a folded run says how many of its steps only queued, and does not call them problems", () => {
+  const queued = JSON.stringify({ ok: true, queued: true, key: "k" });
+  const view = render(
+    <QueryClientProvider client={new QueryClient()}>
+      <ToolActivity
+        group={{
+          kind: "tools",
+          id: "a",
+          steps: [
+            call(
+              "read",
+              "computer_read_file",
+              { path: "a.txt" },
+              '{"ok":true}',
+            ),
+            call("save", "computer_write_file", { path: "b.txt" }, queued),
+            call("open", "computer_navigate", { url: "https://a.com" }, queued),
+          ],
+        }}
+        active={false}
+      />
+    </QueryClientProvider>,
+  );
+  expect(view.getByText("2 步已排队")).toBeDefined();
+  expect(view.getAllByText("已排队")).toHaveLength(2);
+  const drawn = view.container.textContent ?? "";
+  expect(drawn).toContain("保存文件");
+  expect(drawn).not.toMatch(/保存了文件|打开了页面|浏览了|个问题|没成功/);
 });
 
 test("the computer asking the Bot to look again after a handback never reaches the transcript", () => {

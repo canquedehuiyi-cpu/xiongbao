@@ -217,6 +217,39 @@ describe("lastStepsOf / writtenFilesOf", () => {
     ]);
     expect(writtenFilesOf(events, 10)).toEqual(["a.md"]);
   });
+
+  test("电脑不在线、只排了队的一步，不说成功也不说没成", () => {
+    const text = renderFailureHandoff(
+      failureHandoffOf({
+        error: "model unavailable",
+        events: [
+          ...call("w1", "computer_list_files", { path: "." }, OK),
+          ...call(
+            "w2",
+            "computer_write_file",
+            { path: "invoices.csv" },
+            JSON.stringify({ ok: true, queued: true, key: "k" }),
+          ),
+          // 别人的工具答复里也可以有这个字段，那不是电脑在排队。
+          ...call(
+            "w3",
+            "mcp__mail__send",
+            { to: "a" },
+            JSON.stringify({ ok: true, queued: true, key: "k" }),
+          ),
+        ],
+        progress: null,
+      }),
+    );
+    const line = (tool: string) =>
+      text.split("\n").find((each) => each.includes(tool));
+    expect(line("computer_list_files")).toEndWith("：成功");
+    expect(line("computer_write_file")).toEndWith(
+      "：电脑当时不在线，只排了队，做没做请先核对",
+    );
+    expect(line("mcp__mail__send")).toEndWith("：成功");
+    expect(text).toContain("留下的文件：没有");
+  });
 });
 
 test("卡片流水的一句话：失败交接说停在哪，带过的标记不说", () => {

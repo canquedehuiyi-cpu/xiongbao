@@ -440,6 +440,7 @@ export function startHttpServer(deps: {
               tenantId: owner.tenantId,
               deviceId: owner.deviceId,
               id: owner.id,
+              account: owner.account,
               credentialVersion: owner.credentialVersion,
             },
           } as SocketData,
@@ -473,6 +474,7 @@ export function startHttpServer(deps: {
               ? async (botId, viewerId) =>
                   computerGateway.locate(
                     await computerGateway.seatFor(botId, viewerId),
+                    viewerId,
                   )
               : undefined,
             toStreamUrl: async (base, botId, viewerId, socket) => {

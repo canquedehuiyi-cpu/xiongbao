@@ -19,6 +19,7 @@ import {
 } from "@/components/app-sidebar/roster";
 import { waitingBotIds } from "@/components/approvals/waiting";
 import { ChannelAvatar, TypingBadge } from "@/components/channels/avatar";
+import { UnsentNotice } from "@/components/channels/unsent-notice";
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -27,10 +28,12 @@ import {
 } from "@/components/ui/dropdown-menu";
 import {
   Empty,
+  EmptyContent,
   EmptyDescription,
   EmptyHeader,
   EmptyTitle,
 } from "@/components/ui/empty";
+import { useIsMobile } from "@/hooks/use-mobile";
 import { GONE_BOT, useBotNames } from "@/lib/agents/bot-names";
 import { hiredRun, useExternalDevices } from "@/lib/agents/external";
 import {
@@ -210,6 +213,7 @@ export function MessageList() {
       {offline.map((computer) => (
         <OfflineBanner computer={computer} key={computer.deviceId} />
       ))}
+      <UnsentNotice className="mx-3.5 mb-2.5" />
       <div className="mx-3.5 mb-2 flex items-center gap-2 rounded-[9px] border border-(--wb-line) bg-(--wb-card) px-2.5 py-1.5 text-(--wb-muted) text-[13px] transition-colors focus-within:border-(--wb-line2)">
         <IconSearch aria-hidden="true" className="size-3.5 shrink-0" />
         <input
@@ -371,6 +375,7 @@ function EmptyNote({
   /** 还有更早的会话没加载。 */
   more: boolean;
 }) {
+  const phone = useIsMobile();
   const [title, description] = search
     ? [
         more ? "已加载的会话里没有匹配的" : "没有匹配的会话",
@@ -394,6 +399,17 @@ function EmptyNote({
           </EmptyDescription>
         ) : null}
       </EmptyHeader>
+      {/* 手机上「/」画的就是这张列表，没有首页的输入框：新人的下一步得在这里。桌面上它就在右边。 */}
+      {phone && filter === "all" && !search ? (
+        <EmptyContent>
+          <Link
+            className="inline-flex h-10 items-center rounded-(--wb-radius-sm) bg-(--wb-accent) px-4 font-medium text-[14px] text-white outline-none focus-visible:outline-2 focus-visible:outline-(--wb-accent) focus-visible:outline-offset-2"
+            to="/channel/new"
+          >
+            写下要做的事
+          </Link>
+        </EmptyContent>
+      ) : null}
     </Empty>
   );
 }

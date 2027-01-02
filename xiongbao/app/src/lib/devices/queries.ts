@@ -27,7 +27,7 @@ export type RegisteredDevice = {
    * reference and the name the owner gave it on the machine. Never a path. Empty, or absent from an
    * older server, when it offers none.
    */
-  roots?: { ref: string; name: string }[];
+  roots?: { ref: string; name: string; mode?: "read" | "write" }[];
   /**
    * The local MCP apps the machine offers (the device MCP bridge): an opaque reference and the name the
    * owner gave each on the machine. Never a command, url or key. Absent from an older server.
@@ -43,12 +43,20 @@ export type RegisteredDevice = {
    * an older server.
    */
   pairedByUserId?: string | null;
+  /**
+   * The one employees use, whether it is on or not. False on every one while the person has not said
+   * which. Absent where each task has its own (device mode) and from an older server.
+   */
+  inUse?: boolean;
+  /** When it was last paired: pairing the same machine again moves it. Absent from an older server. */
+  pairedAt?: string;
 };
 
 export const deviceKeys = {
   all: ["devices"] as const,
   list: () => ["devices", "list"] as const,
   actions: (id: string) => ["devices", id, "actions"] as const,
+  conversation: (id: string) => ["devices", "conversations", id] as const,
 };
 
 export type DeviceActionReview = {
@@ -71,15 +79,47 @@ export function deviceActionsQueryOptions(id: string) {
   });
 }
 
+/**
+ * 新配对的在前。服务器按最近一次心跳排，几台都在线就隔几秒换一次位置：他正要点的按钮会在手底下换成另一台。
+ */
+const byPairing = (one: RegisteredDevice, other: RegisteredDevice) =>
+  (other.pairedAt ?? "").localeCompare(one.pairedAt ?? "") ||
+  one.id.localeCompare(other.id);
+
 export function devicesQueryOptions() {
   return queryOptions({
     queryKey: deviceKeys.list(),
-    queryFn: () =>
-      client("/api/devices", "devices", {
+    queryFn: async () => {
+      const devices = (await client("/api/devices", "devices", {
         fallback: "读不到你的设备。",
-      }) as Promise<RegisteredDevice[]>,
+      })) as RegisteredDevice[];
+      return devices.sort(byPairing);
+    },
     // Presence is a fact about a machine that is not here, so the only way to learn it is to ask
     // again. Ten seconds is well inside the window that decides online or offline.
+    refetchInterval: 10_000,
+  });
+}
+
+/** 一段对话里的事在哪台电脑上做（还不知道就是 null），和在等每台电脑的有几步。都按电脑那一行的 id。 */
+export type ConversationComputer = {
+  uses: string | null;
+  waiting: Record<string, number>;
+};
+
+/** 设备模式里员工各用各的电脑，卡片上要先说清楚换了会怎样。旧服务器没有这个接口，就不说。 */
+export function conversationComputerQueryOptions(id: string) {
+  return queryOptions({
+    queryKey: deviceKeys.conversation(id),
+    queryFn: async () =>
+      (await (
+        await client(
+          `/api/devices/conversations/${encodeURIComponent(id)}`,
+          // 卡片在等它，才给「接着做」的按钮。
+          { signal: AbortSignal.timeout(8_000) },
+        )
+      ).json()) as ConversationComputer,
+    retry: false,
     refetchInterval: 10_000,
   });
 }

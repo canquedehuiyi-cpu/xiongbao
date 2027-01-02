@@ -32,24 +32,37 @@ import {
 import { guardBotTurn } from "../agents/lifecycle";
 import { serverTurnAdmission } from "../agents/turn-admission";
 import { createLocalContinuationTarget } from "../approvals/continuation-target-local";
+import { firingOfInitiator } from "../automations/initiator";
 import {
   TURN_ARTIFACTS_DEADLINE_MS,
   withConfiguredTurnArtifacts,
 } from "../computer/turn-artifacts";
+import { answerFailed } from "../learning/tool-outcome";
+import { crewRunOf } from "../pipeline/parked";
+import { acceptedDelivery } from "../tasks/delivery-end";
+import { asksPersonOver } from "../tasks/delivery-stream";
 import { producedAttachments } from "../tasks/projector";
 import {
   currentTenant,
   isPersonTenant,
   isTenantFramed,
 } from "../tenant/context";
-import { askedThenStopped, saidAll } from "../threads/stopped-runs";
+import { workingFrom, workingSince } from "../tenant/working-since";
+import {
+  askedThenStopped,
+  endedInTime,
+  isTimedByItself,
+  saidAll,
+} from "../threads/stopped-runs";
 import {
   apartFromCarriedOnCard,
   asBoardTurn,
+  asPersonsWork,
+  type CarriedOn,
   carryOnRunnerCard,
-  clearPersonChat,
   suppressRunnerCard,
 } from "../threads/unattended-card";
+import { sinceTheStop } from "./since-the-stop";
 
 export type { DrawnComponent, IntelligenceLike, RunnerLike, TurnRunner };
 export { frameFiring };
@@ -84,8 +97,22 @@ export const serverTurnAnswered: TurnAnswered = async ({
   return {
     attachments: producedAttachments(added),
     ...(whole ? {} : { stopped: true as const }),
+    ...(whole && endedInTime(runId) ? { inTime: true as const } : {}),
   };
 };
+
+/** 接着做的是什么：本人答成了没有，挂着的是谁的卡。 */
+const howCarriedOn = ({
+  snapshot: { runId, toolCallId, toolName, initiator },
+  result,
+}: NonNullable<Parameters<TurnScope>[0]["continuation"]>): CarriedOn => ({
+  // 拒绝、没批成的，答复里带着原因；请他到电脑前、登录网站，他取消了或者没来的，答的是没做成。
+  undone: result.error !== undefined || answerFailed(result.content),
+  atComputer: asksPersonOver(toolName),
+  stopped: { runId, toolCallId, toolName },
+  crewRunId: crewRunOf(initiator),
+  firing: firingOfInitiator(initiator) !== null,
+});
 
 /**
  * The one place the marker is set (ticket WP-1.2).
@@ -100,8 +127,9 @@ export const serverTurnAnswered: TurnAnswered = async ({
  * routine under its firing), so `accept_task` inside the turn can find the turn's own card.
  */
 export const serverTurnScope: TurnScope = (input, run) =>
-  // A turn the server starts is not the person's own chat, even when it starts inside that request.
-  clearPersonChat(() =>
+  // A turn the server starts is not the person's own chat, even when it starts inside that request. It may
+  // still be work they asked for, which what they say later does not cut short.
+  asPersonsWork(input.initiator?.kind === "person", () =>
     asBoardTurn(input.boardCard === true, () =>
       input.cardOwnedByCaller
         ? apartFromCarriedOnCard(() => suppressRunnerCard(run, input.runRef))
@@ -114,8 +142,7 @@ export const serverTurnScope: TurnScope = (input, run) =>
               input.continuation.snapshot.cardRef ??
                 input.continuation.snapshot.runId,
               run,
-              // 拒绝、没批成的，答复里带着原因；本人处理好了的没有。
-              input.continuation.result.error !== undefined,
+              howCarriedOn(input.continuation),
             )
           : // 从一轮续跑里面起的另一轮（子代理等）是另一件活，不挂到续跑的卡上。
             apartFromCarriedOnCard(run),
@@ -156,17 +183,27 @@ export function createTurnRunner(
   const run = createToolkitTurnRunner({
     admission: serverTurnAdmission,
     modelNamedIn,
+    // 交付即收尾（`tasks/delivery-end.ts`）：交付被接受以后没再说话的一轮算做完了，不算什么也没说；
+    // 交付以后才被停下的也一样。
+    handedIn: acceptedDelivery,
     answered: serverTurnAnswered,
+    sinceTheStop,
     scope: serverTurnScope,
     observeTurn: serverTurnObserved,
+    timedByItself: isTimedByItself,
     // The stopped turn's files are listed after its stop, and that wait may take as long as the lister does.
     observeGraceMs: TURN_ARTIFACTS_DEADLINE_MS,
     ...options,
   });
+  // What a turn leaves for later (a wait at the computer) is void once access was gone after it began.
+  const since = (person: string) => workingSince(person) ?? Date.now();
   return async (input) => {
     const runId = input.runId ?? crypto.randomUUID();
+    const { ownerUserId } = input;
     try {
-      return await run({ ...input, runId });
+      return await workingFrom(ownerUserId, since(ownerUserId), () =>
+        run({ ...input, runId }),
+      );
     } catch (error) {
       // Stopped with its question already put to the person: tried again, it would ask it twice.
       if (error instanceof EmptyTurnError && askedThenStopped(runId))

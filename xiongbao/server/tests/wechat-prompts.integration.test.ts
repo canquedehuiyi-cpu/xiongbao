@@ -44,11 +44,13 @@ import { createWechatInbound } from "../src/delivery/wechat/inbound";
 import { createWechatStore } from "../src/delivery/wechat/store";
 import { readLaterTime } from "../src/delivery/wechat/when";
 import type { PeopleStore } from "../src/people/store";
+import { restoreTenant, suspendTenant } from "../src/platform/store";
 import type { CardTurns } from "../src/tasks/card-turns";
 import { createDelivery } from "../src/tasks/delivery";
 import { listTaskEvents } from "../src/tasks/events";
 import type { NudgeRuns } from "../src/tasks/nudge-run";
 import { runAsTenant } from "../src/tenant/context";
+import { VOIDED_STEP } from "../src/tenant/voided";
 import { createWorkQueue } from "../src/work/queue";
 import { TEST_POOL, testDatabaseUrl } from "./support/database";
 
@@ -115,7 +117,11 @@ const router = createDeliveryRouter({
 
 /** 卡片对话里说的话（退回的原因、延期的答复）和停下的那一轮。 */
 const said: { tenantId: string; threadId: string; text: string }[] = [];
-const stopped: { threadId: string; runId: string | null }[] = [];
+const stopped: {
+  threadId: string;
+  runId: string | null;
+  runRef: string | null | undefined;
+}[] = [];
 const notices: { threadId: string; text: string }[] = [];
 const turns: CardTurns = {
   sendAsUser: async (tenantId, to, text) => {
@@ -123,7 +129,8 @@ const turns: CardTurns = {
     return { runId: `run-${randomUUID()}`, groupMessageId: null };
   },
   stopRound: async (_tenantId, round) => {
-    stopped.push({ threadId: round.threadId, runId: round.runId });
+    const { threadId, runId, runRef } = round;
+    stopped.push({ threadId, runId, runRef });
   },
   say: async (_tenantId, where, _event, groupText) => {
     notices.push({ threadId: where.threadId, text: groupText });
@@ -460,6 +467,21 @@ describe("提示文字", () => {
     );
   });
 
+  test("在本人的电脑上做的，写明是哪一台", () => {
+    const onTheirs = {
+      ...record,
+      action: {
+        ...record.action,
+        toolRef: "computer_run_command",
+        scope: "workspace",
+        display: { computer: "「办公室」" },
+      },
+    } as ApprovalRecord;
+    expect(approvalText({ code: "A1" }, onTheirs, "代码熊")).toStartWith(
+      "【代码熊】想要 在 你的电脑「办公室」 上执行命令。",
+    );
+  });
+
   test("底线类不出现「3」；多条待处理时带编号", () => {
     const floor = {
       ...record,
@@ -472,6 +494,23 @@ describe("提示文字", () => {
       `A2 【代码熊】想要 ${phrase}。回复 A2 1 批准一次，A2 2 拒绝`,
     );
     expect(text).not.toContain("3");
+  });
+
+  test("审批：没列出来的内容有多少、去哪里看全，写在选项前面", () => {
+    const mail = {
+      ...record,
+      action: {
+        ...record.action,
+        toolRef: "mail/send_email",
+        args: {
+          to: Array.from({ length: 25 }, (_, n) => `p${n}@team.test`),
+          body: "x".repeat(1320),
+        },
+      },
+    } as ApprovalRecord;
+    expect(approvalText({ code: "A1" }, mail, "代码熊")).toBe(
+      `【代码熊】想要${afterChinese(approvalPhrase(mail.action))}。请到熊宝的「待审批」里看全再决定，这里没列出：To 25 人、Body 1320 字。回复 1 批准一次，2 拒绝，3 这次对话里都允许`,
+    );
   });
 
   test("交付待验收、逾期", () => {
@@ -627,6 +666,22 @@ describe("审批：回数字拍板", () => {
     await deliver(f, "1");
     expect(lastSent(f)).toBe("这条已由 小熊 在 网页 处理");
     expect((await approvalOf(f, request.id)).status).toBe("denied");
+    expect(await openPrompts(f)).toEqual([]);
+  });
+
+  test("账号停用时还没答的审批已经作废，再回「1」：说作废了、先看看前面做到哪里，不说谁处理过", async () => {
+    const f = await person("f-void", "小熊");
+    const coder = await bot(f, "代码熊");
+    const request = await approval(f, coder);
+    await asPerson(f, () => decisions.openApprovalPrompt(f.userId, request.id));
+    await asPerson(f, () => wechatStore.setLastAgent(f.account.id, coder));
+    await suspendTenant(database, f.userId, { id: "operator" });
+    await restoreTenant(database, f.userId);
+    await deliver(f, "1");
+    // 不当成一句新的话交给员工去做。
+    expect(turnLog.filter((t) => t.ownerUserId === f.userId)).toEqual([]);
+    expect(lastSent(f)).toBe(VOIDED_STEP);
+    expect((await approvalOf(f, request.id)).decision).toBeNull();
     expect(await openPrompts(f)).toEqual([]);
   });
 
@@ -996,10 +1051,18 @@ describe("交付闭环：验收、退回、再催、延期、换人、取消", (
   test("逾期卡回「取消」：卡片取消", async () => {
     const t = await person("t1");
     const coder = await bot(t, "代码熊");
-    const { taskId } = await card(t, coder);
+    const { taskId, threadRef } = await card(t, coder);
+    const runRef = `run-${randomUUID()}`;
+    await asPerson(t, () =>
+      database.update(tasks).set({ runRef }).where(eq(tasks.id, taskId)),
+    );
     await asPerson(t, () => decisions.openOverduePrompt(t.userId, taskId));
     await deliver(t, "取消");
     expect((await cardRow(t, taskId))?.status).toBe("cancelled");
+    // 卡上没有挂着哪一轮，这件活开头的那一轮也一起停。
+    expect(stopped.filter((round) => round.threadId === threadRef)).toEqual([
+      { threadId: threadRef, runId: null, runRef },
+    ]);
     expect((await history(t, taskId)).map((e) => e.kind)).toContain(
       "cancelled",
     );

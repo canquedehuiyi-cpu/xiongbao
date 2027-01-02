@@ -36,7 +36,13 @@ type EnvVar = {
   value?: string;
   valueFrom?: { secretKeyRef?: { name: string; key: string } };
 };
-type PodSpec = { containers: { name: string; env?: EnvVar[] }[] };
+type PodSpec = {
+  containers: {
+    name: string;
+    env?: EnvVar[];
+    envFrom?: { configMapRef?: { name: string } }[];
+  }[];
+};
 type Doc = {
   kind: string;
   metadata: { name: string; labels?: Record<string, string> };
@@ -96,6 +102,18 @@ function env(doc: Doc | undefined): EnvVar[] {
   const pod =
     doc?.spec?.template?.spec ?? doc?.spec?.jobTemplate?.spec.template.spec;
   return pod?.containers[0]?.env ?? [];
+}
+
+/** Whether the server would fire due routines by itself: its own default, unless it is handed `off`. */
+function serverSweeps(docs: Doc[]): boolean {
+  const config = docs.find(
+    (d) =>
+      d.kind === "ConfigMap" &&
+      server(docs)?.spec?.template?.spec.containers[0]?.envFrom?.some(
+        (from) => from.configMapRef?.name === d.metadata.name,
+      ),
+  );
+  return config?.data?.XIONGBAO_ROUTINE_SWEEP !== "off";
 }
 
 function workerRef(doc: Doc | undefined) {
@@ -256,6 +274,15 @@ describe.skipIf(!helm)("routines on a Helm install", () => {
     expect(sweep(docs)).toBeUndefined();
     expect(workerRef(server(docs))).toBeUndefined();
     expect(workerSecrets(docs)).toEqual([]);
+  });
+
+  // The server fires due routines by itself unless told not to, and only the CronJob has these switches.
+  test.each([
+    ["as installed", []],
+    ["switched off", ["--set", "routines.enabled=false"]],
+    ["paused for maintenance", ["--set", "routines.suspend=true"]],
+  ])("the server leaves routines to the CronJob: %s", (_, extra) => {
+    expect(serverSweeps(render(...values("vanilla"), ...extra))).toBe(false);
   });
 });
 

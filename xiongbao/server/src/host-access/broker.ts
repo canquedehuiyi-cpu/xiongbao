@@ -20,6 +20,14 @@ export class HostAccessRefusedError extends Error {
   }
 }
 
+/** Ended after the desktop took it and before it answered: the command may have run, so this is no refusal. */
+export class HostOperationCutOffError extends HostAccessRefusedError {
+  constructor(message: string) {
+    super(message);
+    this.name = "HostOperationCutOffError";
+  }
+}
+
 type TimerHandle = ReturnType<typeof setTimeout>;
 
 type OperationState = {
@@ -146,7 +154,11 @@ export function createHostAccessBroker(
     if (state.operation.kind !== "cancel" && state.operation.kind !== "stop") {
       queueCancelFor(state);
     }
-    state.reject(new HostAccessRefusedError(reason));
+    state.reject(
+      state.leasedUntil === null
+        ? new HostAccessRefusedError(reason)
+        : new HostOperationCutOffError(reason),
+    );
   }
 
   function expireDesktopLeaseIfNeeded() {

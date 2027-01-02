@@ -5,6 +5,7 @@ import {
   runStopText,
 } from "@xiongbao/shared/run-stop";
 import { OVERDUE_AFTER_DUE_MS } from "../../../../shared/delivery-timing";
+import { isFileVersion } from "../../../../shared/file-version";
 import { client } from "../client";
 
 /*
@@ -329,6 +330,11 @@ export type EvidenceRow =
       unverified?: boolean;
       /** 员工声明了口径的汇总表，服务器从来源重算的结果：「已核算」或「核算不一致」。 */
       checked?: "passed" | "mismatch";
+      /**
+       * 交付时的那一版（`deliverableRef.keptFiles`）：下载和预览都指明它。没有的是交付时没记下来的（以前的旧卡、
+       * 太大的、当时读不到的），链接不指明版本，卡上要写明没有留底（`turn-artifacts.tsx` 的 `NotKept`）。
+       */
+      version?: string;
     }
   | {
       kind: "app";
@@ -388,14 +394,24 @@ export function evidenceOf(ref: unknown): EvidenceRow[] {
       )
       .map((line) => [line.path, line.result as "passed" | "mismatch"]),
   );
+  const versions = new Map<string, string>();
+  if (Array.isArray(record.keptFiles))
+    for (const file of record.keptFiles) {
+      if (!file || typeof file !== "object") continue;
+      const { path, sha256 } = file as Record<string, unknown>;
+      if (typeof path === "string" && isFileVersion(sha256))
+        versions.set(path, sha256);
+    }
   for (const path of strings(record.workspaceFiles)) {
     const checked = recomputed.get(path);
+    const version = versions.get(path);
     rows.push({
       kind: "workspace_file",
       path,
       label: path,
       ...(unverified.has(path) ? { unverified: true } : {}),
       ...(checked ? { checked } : {}),
+      ...(version ? { version } : {}),
     });
   }
   const unverifiedApps = new Set(
@@ -705,7 +721,7 @@ export function eventLine(
         return { text: "换人接手，原来那一轮停下了" };
       if (detail.reason === "superseded")
         return { text: "这一轮被后来的一轮接替了" };
-      // 不是这一轮自己出错：熊宝账号断开时停在这里（`server/src/tasks/account-cut.ts`）。
+      // 不是这一轮自己出错：账号停用，或者熊宝账号断开时停在这里（`server/src/tasks/account-cut.ts`）。
       if (detail.reason === "account_cut") return { text: text("error") ?? "" };
       {
         const raw = text("error");

@@ -27,6 +27,12 @@ those digests rather than a moving tag is what [releasing.md](releasing.md) reco
 the container and is deliberately not published: it holds real logins and its only caller is the
 process beside it.
 
+**What fires routines.** The API looks for due routines every thirty seconds and runs them, with the
+database inside the container or outside it. There is no second service to start, no cron to set up and
+no secret to share, for one container or for several on one database: however many of them notice a
+firing, it runs once. Nothing looks while no container is running, so a platform that stops an idle one
+stops its routines with it. See [routines.md](routines.md#what-fires-them).
+
 **PostgreSQL, if you ask for it.** `EMBEDDED_POSTGRES=on` starts one inside the container, creates
 the database the first time, and runs the migrations on every start. It
 listens on loopback only and is never published, so there is no password to manage.
@@ -55,31 +61,15 @@ Bots still keep their own browser profile and folder there, but a shared compute
 shared session between Bots, which is fine for a deployment where one team trusts its own Bots and
 is not fine as a boundary between tenants.
 
-**The routines schedule.** Nothing in this image is scheduled to fire a routine — there is no
-worker service beside the API, and `worker/` (the looping local variant) is not in the image. The
-sweep itself is: `bun scripts/fire-routines.ts` from `/app/server`, one pass then exit, which is what
-the Helm chart's CronJob runs from this same image. So a one-container deployment needs something
-outside the container to run it on a schedule — an external cron, a platform scheduled job, or a
-second container of this image started with `--entrypoint sh` (without it the command arrives as a
-`CMD`, and this image's entrypoint boots a whole second server before it runs one; see
-[Migrations](#migrations)) — with `SERVER_INTERNAL_URL` and
-`WORKER_SHARED_SECRET` set **on top of this server's whole environment**, not instead of it. That
-sweep builds the same configuration the API server does before it looks for a due routine, so it
-refuses to start without the encryption key and an identity provider,
-exactly as the server does: give it the same env file and add those two. Until something does, a
-routine is stored, its next run time is computed, the Routines page shows it, and it never fires.
-See [routines.md](routines.md).
-
-**The staged-attachment sweep.** Same shape as the routines schedule, with a consequence worth
+**The staged-attachment sweep.** Nothing in this image is scheduled to run it, with a consequence worth
 stating on its own: a file dropped into the composer is stored before it is sent, and nothing in
 this image reclaims the ones that never were. The sweep is `bun scripts/cull-staged-attachments.ts`
 from `/app/server`, one pass then exit, which the Helm chart runs hourly and which deletes unsent
 attachments older than 24 hours — the window is the script's one positional argument, so
 `bun scripts/cull-staged-attachments.ts 72` keeps them for three days, and a fraction is a fraction
 of an hour. It needs only `DATABASE_URL` — no encryption key, no identity provider, nothing else
-this image is configured with — so unlike the routines sweep above, an external cron can run it
-with one variable set. A second container of this image still needs `--entrypoint sh`, for the
-reason under [Migrations](#migrations).
+this image is configured with — so an external cron can run it with one variable set. A second
+container of this image still needs `--entrypoint sh`, for the reason under [Migrations](#migrations).
 
 Until something does, abandoned uploads accumulate in `attachments` up to a ceiling that is one
 person's: **32 unsent files each**, counted across every channel and every composer session at once
@@ -151,6 +141,19 @@ secure context, which removes a set of browser APIs that are present on `http://
 never missing on a laptop. The app does not depend on any of them, but sign-in cookies still want
 `Secure`, and every platform below terminates TLS for you.
 
+**Have the proxy say who is asking.** Passing on `Host` is not enough: nginx then also passes on whatever
+`X-Forwarded-For` the caller wrote. Overwrite it, and name the proxy in `TRUSTED_PROXIES`:
+
+```nginx
+proxy_set_header Host $host;
+proxy_set_header X-Forwarded-For $remote_addr;
+```
+
+Without `TRUSTED_PROXIES` the header is ignored, guessing passwords is still stopped for each account, and
+everybody behind the proxy shares one allowance of sign-ins, thirty in ten seconds. With it, each person has
+their own, and the audit trail shows where a refused sign-in came from. Never name a proxy that does not write the
+header. See [Guessing passwords](configuration.md#guessing-passwords-and-the-address-a-request-came-from).
+
 ## Migrations
 
 With `EMBEDDED_POSTGRES=on` they run at start and there is nothing to do. There is exactly one
@@ -208,6 +211,11 @@ The page snapshot a Bot resolves element references against lives in Postgres, s
 can answer a click the first one snapshotted. Run more than one if the platform wants it. The
 supervisor is still not in this image, so every replica shares the one browser inside it.
 
+With more than one, keep each person on one replica (session affinity). In the moment between taking a
+message and starting the coworker on it, only the replica that took it knows it arrived. Another one
+answers a page that lost its connection just then "not received", and a person who sends it again at
+once has the work done twice.
+
 ## Platform notes
 
 **Google Cloud Run.** Set memory to at least 2 GB. More than one instance is fine (see Replicas
@@ -226,7 +234,10 @@ No shared-memory configuration is needed or possible.
 and it is the only one that gives each person (or an Isolated Bot) a computer of its own, runs the routines schedule without
 something outside the container, and scales the API past a single replica. That is the Helm chart:
 [charts/xiongbao/README.md](../charts/xiongbao/README.md), which covers EKS, GKE, AKS and a plain
-self-hosted cluster from the same templates.
+self-hosted cluster from the same templates. Requests usually reach the API from the Ingress controller's pods,
+so name their range for sign-in limits to tell people apart:
+`config.extraEnv: [{name: TRUSTED_PROXIES, value: "10.42.0.0/16"}]`, with your cluster's own. ingress-nginx
+writes `X-Forwarded-For` itself unless `use-forwarded-headers` is on; check what yours does.
 
 **Azure Container Apps.** Managed ingress with TLS and custom domains. Note the **240-second request
 timeout**: the live screen holds a long connection, so expect it to reconnect. Concurrent WebSockets

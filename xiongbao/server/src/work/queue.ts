@@ -104,6 +104,11 @@ export type WorkItem = {
   tenantId: string;
   payload: Record<string, unknown>;
   /**
+   * When it was offered. What the person asked for before their access was taken away is void once they
+   * are back, and a worker that holds the item by then can tell only from this (`tenant/working-since.ts`).
+   */
+  createdAt?: Date;
+  /**
    * How many times this has been handed out, including now.
    *
    * ONE MEANS IT HAS CERTAINLY NOT RUN. More than one means a previous owner stopped renewing, and
@@ -189,13 +194,13 @@ export type WorkQueue = {
   /**
    * Done. False means the lease had already gone to somebody else, so this was not ours to finish.
    * `reason` is kept on the row (as `release` keeps one) for work that ended without all of it
-   * succeeding, where a retry could not do better.
+   * succeeding, where a retry could not do better. Null: it succeeded, whatever an earlier try left there.
    */
   finish: (input: {
     kind: string;
     key: string;
     owner: string;
-    reason?: string;
+    reason?: string | null;
   }) => Promise<boolean>;
   /** Not done, and worth another go after `delayMs`. False means it was no longer ours. */
   release: (input: {
@@ -211,6 +216,8 @@ export type WorkQueue = {
      * claim still says, truthfully, that the work has not run.
      */
     uncounted?: boolean;
+    /** Not to be tried again: the hand-outs then count as this many, and the row stays, with its reason. */
+    spent?: number;
     /** Fields written over the payload's, for what the work keeps between tries. */
     payload?: Record<string, unknown>;
   }) => Promise<boolean>;
@@ -232,6 +239,8 @@ export type WorkQueue = {
     olderThanMs: number;
     finishedOlderThanMs?: number;
     maxAttempts?: number;
+    /** A row whose payload has this is kept, however old: something is still to come of it. */
+    keepWith?: string;
   }) => Promise<number>;
 };
 
@@ -480,6 +489,7 @@ export function createWorkQueue(database: Database): WorkQueue {
                 key: workItems.key,
                 tenantId: workItems.tenantId,
                 payload: workItems.payload,
+                createdAt: workItems.createdAt,
                 attempts: workItems.attempts,
               });
             if (updated) {
@@ -488,6 +498,7 @@ export function createWorkQueue(database: Database): WorkQueue {
                 key: updated.key,
                 tenantId: updated.tenantId,
                 payload: (updated.payload ?? {}) as Record<string, unknown>,
+                createdAt: updated.createdAt,
                 attempts: updated.attempts,
               });
             }
@@ -535,7 +546,16 @@ export function createWorkQueue(database: Database): WorkQueue {
       return Boolean(finished);
     },
 
-    async release({ kind, key, owner, delayMs, reason, uncounted, payload }) {
+    async release({
+      kind,
+      key,
+      owner,
+      delayMs,
+      reason,
+      uncounted,
+      spent,
+      payload,
+    }) {
       // Freed and pushed out, rather than finished: the work still wants doing, just not immediately
       // and not by whoever just gave up on it. The reason stays on the row so an item that runs out
       // of attempts says why rather than simply stopping.
@@ -551,6 +571,9 @@ export function createWorkQueue(database: Database): WorkQueue {
             ...(uncounted
               ? { attempts: sql`greatest(${workItems.attempts} - 1, 0)` }
               : {}),
+            ...(spent === undefined
+              ? {}
+              : { attempts: sql`greatest(${workItems.attempts}, ${spent})` }),
             ...(payload === undefined
               ? {}
               : {
@@ -570,6 +593,7 @@ export function createWorkQueue(database: Database): WorkQueue {
       olderThanMs,
       finishedOlderThanMs = olderThanMs,
       maxAttempts = DEFAULT_MAX_ATTEMPTS,
+      keepWith,
     }) {
       const cutoff = fromNow(-olderThanMs);
       const finishedCutoff = fromNow(-finishedOlderThanMs);
@@ -579,6 +603,9 @@ export function createWorkQueue(database: Database): WorkQueue {
           .where(
             and(
               eq(workItems.kind, kind),
+              ...(keepWith
+                ? [sql`${workItems.payload}->>${keepWith} is null`]
+                : []),
               or(
                 lt(workItems.finishedAt, finishedCutoff),
                 /*

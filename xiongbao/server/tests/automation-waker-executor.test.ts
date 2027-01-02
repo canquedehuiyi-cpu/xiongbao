@@ -11,6 +11,7 @@ import { randomUUID } from "node:crypto";
 import { RUN_ENDED_EARLY } from "@xiongbao/shared/run-stop";
 import { eq } from "drizzle-orm";
 import type { WakerFlowPlan } from "../../shared/wakerflows";
+import { BotPausedError } from "../src/agents/lifecycle";
 import {
   automationFiringInitiator,
   firingOfInitiator,
@@ -53,6 +54,7 @@ import { QuotaExceeded } from "../src/quota/limits";
 import type { TurnRunner } from "../src/routines/runner";
 import { createTaskProjector } from "../src/tasks/projector";
 import { currentTenant, runAsTenant } from "../src/tenant/context";
+import { VOIDED_REASON } from "../src/tenant/voided";
 import type { WakerFlowStore } from "../src/wakerflows/store";
 import {
   endRunsAtCut,
@@ -543,6 +545,90 @@ describe("the gates, in the routine runner's order", () => {
     expect(calls).toEqual([`automation:${tenant}:${automation.id}:${waker}`]);
   });
 
+  test("an account disabled under the turn leaves the firing void, and the breaker counts nothing", async () => {
+    const { automation, trigger } = await newAutomation();
+    const firing = await begin(automation.id, trigger.id);
+    let out = false;
+    turnOutcome = async () => {
+      out = true;
+      throw new Error("The headless turn was cancelled.");
+    };
+    await fire(firing, { accessRevokedOf: async () => out });
+
+    expect(await firingRow(firing.id)).toMatchObject({
+      status: "skipped",
+      error: VOIDED_REASON,
+    });
+    expect(await cardFor(firing.id)).toMatchObject([
+      { status: "failed", lastError: VOIDED_REASON },
+    ]);
+    expect(said).toEqual([]);
+    expect(await as(() => store.consecutiveFailures(automation.id))).toBe(0);
+  });
+
+  test("请本人到电脑前的时候账号停用了：这一次作废，不写成没等到他", async () => {
+    const { automation, trigger } = await newAutomation();
+    const firing = await begin(automation.id, trigger.id);
+    let out = false;
+    turnOutcome = async () => {
+      out = true;
+      throw new HeadlessToolSuspension("请登录", {
+        kind: "computer_handoff",
+        waitId: "wait-1",
+      });
+    };
+    await fire(firing, { accessRevokedOf: async () => out });
+
+    expect(await firingRow(firing.id)).toMatchObject({
+      status: "skipped",
+      error: VOIDED_REASON,
+    });
+    expect(await cardFor(firing.id)).toMatchObject([
+      { status: "failed", lastError: VOIDED_REASON },
+    ]);
+    expect(said).toEqual([]);
+  });
+
+  test("a turn refused at the door as the account was disabled leaves the firing void and costs no task", async () => {
+    const { automation, trigger } = await newAutomation();
+    const firing = await begin(automation.id, trigger.id);
+    let out = false;
+    turnOutcome = async () => {
+      out = true;
+      throw new BotPausedError(VOIDED_REASON);
+    };
+    await fire(firing, { accessRevokedOf: async () => out });
+
+    expect(await cardFor(firing.id)).toMatchObject([
+      { status: "failed", lastError: VOIDED_REASON, quotaUnits: 0 },
+    ]);
+  });
+
+  test("its owner's account disabled and back before it answered: the answer does not reopen the void card", async () => {
+    const { automation, trigger } = await newAutomation();
+    const firing = await begin(automation.id, trigger.id);
+    turnOutcome = async () => {
+      // What the restore leaves (`tenant/void-waiting.ts`).
+      await store.finishFiring(firing.id, "skipped", VOIDED_REASON);
+      await board.finished({
+        tenantId: tenant,
+        runRef: firing.id,
+        failed: true,
+        voided: "begun",
+      });
+      return { replyText: "看过了" };
+    };
+    await fire(firing);
+
+    expect(await firingRow(firing.id)).toMatchObject({
+      status: "skipped",
+      error: VOIDED_REASON,
+    });
+    expect(await cardFor(firing.id)).toMatchObject([
+      { status: "failed", lastError: VOIDED_REASON },
+    ]);
+  });
+
   test("a paused Waker is skipped", async () => {
     const { automation, trigger } = await newAutomation();
     const firing = await begin(automation.id, trigger.id);
@@ -976,7 +1062,7 @@ describe("a WakerFlow target (AUT3)", () => {
     expect(automation.target).toEqual({ kind: "wakerflow", flowId });
   });
 
-  test("a firing starts one run as the owner, keyed by the firing, and succeeds", async () => {
+  test("a firing starts one run as the owner, keyed by the firing, and runs for as long as it does", async () => {
     const { automation, trigger } = await newFlowAutomation();
     const firing = await begin(automation.id, trigger.id);
     await fireFlow(firing);
@@ -991,7 +1077,8 @@ describe("a WakerFlow target (AUT3)", () => {
         input: { requestId: firing.id, revision: 3, inputs: {} },
       },
     ]);
-    expect((await firingRow(firing.id))?.status).toBe("succeeded");
+    // Started is not done: how the run ends is written later (`automation-flow-result.integration.test.ts`).
+    expect((await firingRow(firing.id))?.status).toBe("running");
     // No Waker turn, and no card of the executor's own: the run's card is the pipeline's.
     expect(turns).toHaveLength(0);
     expect(await cardFor(firing.id)).toHaveLength(0);
@@ -1077,7 +1164,8 @@ describe("a WakerFlow target (AUT3)", () => {
     agree();
     const next = await begin(automation.id, trigger.id);
     await fireFlow(next);
-    expect((await firingRow(next.id))?.status).toBe("succeeded");
+    expect(starts).toHaveLength(1);
+    expect((await firingRow(next.id))?.status).toBe("running");
     expect(starts.map((start) => start.input)).toMatchObject([
       { requestId: next.id },
     ]);
@@ -1206,7 +1294,7 @@ describe("a WakerFlow target (AUT3)", () => {
       expect(starts.map((start) => start.input)).toEqual([
         { requestId: firing.id, revision: 3, inputs: saved },
       ]);
-      expect((await firingRow(firing.id))?.status).toBe("succeeded");
+      expect((await firingRow(firing.id))?.status).toBe("running");
     });
 
     test("a Flow whose inputs changed since the save fails the firing with the reason and starts nothing", async () => {

@@ -28,6 +28,7 @@ import {
   currentApprovalContext,
 } from "../approvals/types";
 import { cutAtCodeUnits } from "../channels/text";
+import { isVoided, VOIDED_STEP } from "../tenant/voided";
 
 export const PRIVATE_SHARE_TOOL_REF = "xiongbao/share_private_information";
 /**
@@ -54,8 +55,10 @@ export type PrivateShareInput = {
   ownerUserId: string;
   botId: string;
   audience: ShareAudience;
-  /** The text about to be sent. Only a digest and a redacted preview reach the approval. */
+  /** The text about to be sent. Only a digest and a redacted copy for its card reach the approval. */
   content: string;
+  /** What the text only names, such as the versions of files: in the digest, and not in the preview. */
+  versions?: readonly string[];
   /**
    * Where the content came from. `shared_conversation` with `sharedWithUserIds` naming the same
    * audience is the only origin that skips the check.
@@ -71,10 +74,13 @@ export type PrivateShareInput = {
    * send, so this check leaves the asking to it rather than ask the person twice about one send.
    */
   gatedNext?: true;
+  /** What the card lists, where the send is more than its text: a connector call's own arguments. */
+  shown?: Record<string, unknown>;
 };
 
 export type PrivateShareVerdict =
-  | { status: "allowed"; reason: string }
+  /** `decidedAt`: when its owner allowed it, where this very send is what they were asked about. */
+  | { status: "allowed"; reason: string; decidedAt?: Date | undefined }
   | { status: "denied"; message: string }
   | {
       status: "pending";
@@ -131,19 +137,18 @@ export function createPrivateShareCheck(deps: {
     }
     const scope = audienceScope(input.audience);
     const rules = await deps.approvals.rules(input.ownerUserId);
-    if (
-      rules.some(
-        (rule) =>
-          !rule.revokedAt &&
-          rule.botId === input.botId &&
-          rule.toolRef === PRIVATE_SHARE_TOOL_REF &&
-          rule.effect === PRIVATE_SHARE_EFFECT &&
-          rule.scope === scope,
-      )
-    )
-      return { status: "allowed", reason: "You always allow this." };
-
+    const always = rules.find(
+      (rule) =>
+        !rule.revokedAt &&
+        rule.botId === input.botId &&
+        rule.toolRef === PRIVATE_SHARE_TOOL_REF &&
+        rule.effect === PRIVATE_SHARE_EFFECT &&
+        rule.scope === scope,
+    );
     const continuation = input.continuation ?? currentApprovalContext();
+    // Only a handoff asks when it was allowed.
+    if (always && (!continuation || input.audience.kind !== "handoff"))
+      return { status: "allowed", reason: "You always allow this." };
     if (!continuation)
       return {
         status: "denied",
@@ -169,7 +174,7 @@ export function createPrivateShareCheck(deps: {
         reason: "The task asks before this send, with what it sends.",
       };
     const contentDigest = createHash("sha256")
-      .update(input.content)
+      .update([input.content, ...(input.versions ?? [])].join("\n"))
       .digest("hex");
     const candidate = {
       actorId: input.ownerUserId,
@@ -184,6 +189,18 @@ export function createPrivateShareCheck(deps: {
         preview: approvalPreview(cutAtCodeUnits(input.content, 280)),
       },
       target: { kind: input.audience.kind, id: input.audience.id },
+      /*
+       * The arguments above are what the answer is bound to, and keep the first 280 characters and a
+       * digest. The card shows this instead: everybody it goes to and all of what is sent, so nobody
+       * allows a recipient or a line they were not shown.
+       */
+      shown: approvalPreview(
+        input.shown ?? {
+          audience: input.audience.label ?? scope,
+          recipients: input.audience.recipientUserIds.length,
+          preview: input.content,
+        },
+      ),
       continuation,
     };
     const action = approvalAction(candidate);
@@ -196,10 +213,24 @@ export function createPrivateShareCheck(deps: {
         (record.decision === "allow_once" ||
           record.decision === "allow_conversation" ||
           record.decision === "allow_always") &&
+        !isVoided(record) &&
         record.decidedAt &&
-        now().getTime() - record.decidedAt.getTime() < ONCE_WINDOW_MS,
+        (always ||
+          now().getTime() - record.decidedAt.getTime() < ONCE_WINDOW_MS),
     );
-    if (recent) return { status: "allowed", reason: "You allowed this share." };
+    // Said on another card, 「总是允许」 is no word about what this turn does.
+    if (always)
+      return {
+        status: "allowed",
+        reason: "You always allow this.",
+        decidedAt: recent?.decidedAt ?? undefined,
+      };
+    if (recent)
+      return {
+        status: "allowed",
+        reason: "You allowed this share.",
+        decidedAt: recent.decidedAt ?? undefined,
+      };
 
     const request = await deps.approvals.open(action);
     if (request.status === "denied")
@@ -207,6 +238,7 @@ export function createPrivateShareCheck(deps: {
         status: "denied",
         message: "You declined sharing this with them. It was not sent.",
       };
+    if (isVoided(request)) return { status: "denied", message: VOIDED_STEP };
     if (request.status !== "pending")
       return { status: "allowed", reason: "You allowed this share." };
     const message = `Waiting for permission to share private information with ${input.audience.label ?? scope}. Nothing was sent.`;

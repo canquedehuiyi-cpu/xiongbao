@@ -14,6 +14,7 @@ import {
   type AuditEvent,
   BotCell,
   botText,
+  decisionDetails,
   decisionText,
   subjectText,
   whatText,
@@ -158,6 +159,26 @@ test("a row about a Bot names it under Bot, not under On", () => {
   expect(subjectText(routed)).toBe("");
 });
 
+test("an administrator's restore of somebody another side still has out does not read as a return", () => {
+  const restored = (eventType: string, payload: Record<string, unknown>) =>
+    whatText({
+      ...event("e6", eventType, "2026-10-27T12:00:00Z"),
+      targetType: "person",
+      targetId: "u1",
+      payload,
+    } as unknown as AuditEvent);
+  expect(restored("person.access_restored", {})).toBe("恢复成员的访问权限");
+  expect(restored("platform.tenant_restored", {})).toBe("恢复工作区");
+  for (const type of ["person.access_restored", "platform.tenant_restored"]) {
+    expect(restored(type, { stillHeldBy: "account" })).toBe(
+      "解除本站的停用，熊宝账号仍停用着",
+    );
+    expect(restored(type, { stillHeldBy: "directory" })).toBe(
+      "解除本站的停用，公司目录里仍停用着",
+    );
+  }
+});
+
 test("a Team Bot publication says who it reaches, and a change of audience says so", () => {
   const published = (payload: Record<string, unknown>) =>
     ({
@@ -209,6 +230,19 @@ test("a Team Bot publication says who it reaches, and a change of audience says 
   expect(whatText(unpublished)).toBe("取消发布团队 Bot");
   expect(subjectText(unpublished)).toBe("");
   expect(decisionText(unpublished)).toBe("已取消发布，队友不能再用");
+  // Given back by the server itself: why, and to whom it had been published, to publish it again.
+  const givenBack = {
+    ...unpublished,
+    payload: {
+      ...unpublished.payload,
+      reason: "external_employee",
+      audience: "people",
+      people: ["u1", "u2"],
+      groups: ["eng"],
+    },
+  } as AuditEvent;
+  expect(subjectText(givenBack)).toBe("2 人，组：eng");
+  expect(decisionText(givenBack)).toBe("外部员工不再公开，已交还给招它的人");
   // Unpublished, a private Bot goes back to its owner, out of the administrator's roster: the row
   // still names it, by the name it had.
   expect(botText(unpublished, () => GONE_BOT)).toBe("Release Helper");
@@ -217,6 +251,49 @@ test("a Team Bot publication says who it reaches, and a change of audience says 
     render(<BotCell event={unpublished} nameFor={() => GONE_BOT} />).container
       .textContent,
   ).toBe("Release Helper");
+});
+
+test("a refused sign-in says whose address, from where, and why", () => {
+  const refused = (payload: Record<string, unknown>) =>
+    ({
+      ...event("r1", "session.refused", "2027-01-01T09:00:00Z"),
+      actorUserId: null,
+      targetType: "person",
+      targetId: null,
+      payload: { provider: "password", ...payload },
+    }) as unknown as AuditEvent;
+  const guessed = refused({
+    email: "wang@example.test",
+    address: "203.0.113.9",
+    refusal: "wrong_password",
+    reason: "wrong password, or nobody here has this address",
+  });
+  expect(subjectText(guessed)).toBe("wang@example.test · 来自 203.0.113.9");
+  expect(decisionDetails(guessed, false)).toEqual([
+    "登录信息不对，或者没有这个账号。",
+  ]);
+
+  // Behind a proxy nobody named, the address is the proxy's: nobody should go looking for a person at it.
+  const proxied = refused({
+    email: "wang@example.test",
+    address: "172.18.0.1",
+    addressIsProxy: true,
+    refusal: "too_many_tries",
+  });
+  expect(subjectText(proxied)).toBe(
+    "wang@example.test · 经 172.18.0.1 转来，看不到真实地址",
+  );
+  expect(decisionDetails(proxied, false)).toEqual([
+    "连续输错太多次，要过一会儿才能再试。",
+  ]);
+
+  const rest = refused({ refusal: "more_not_listed" });
+  expect(subjectText(rest)).toBe("");
+  expect(decisionDetails(rest, false)).toEqual([
+    "这一小时里被拒绝的登录太多，后面的不再逐条记录。",
+  ]);
+  // A refusal this page has no sentence for, as the rows before this have, reads as it did.
+  expect(decisionDetails(refused({ refusal: "toString" }), false)).toEqual([]);
 });
 
 test("the Outcome button narrows the rows to the outcomes ticked", async () => {

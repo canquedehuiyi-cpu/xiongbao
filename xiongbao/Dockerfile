@@ -112,12 +112,14 @@ COPY toolkit toolkit
 COPY agent-computer/src agent-computer/src
 COPY server server
 COPY scripts/composio-smoke.ts scripts/composio-smoke.ts
+# `server/src/production-entry.ts` matches `server/Dockerfile` and `scripts/start.sh` so `eventsource`
+# evaluates as ESM before `index.ts` loads.
 RUN set -eu; mkdir -p /out/server/dist; \
     bundle() { \
       bun build "$1" --target=bun --minify --packages=external ${3:+--define import.meta.main=true} \
         --outfile "/out/server/dist/$2.js"; \
     }; \
-    bundle server/src/index.ts server; \
+    bundle server/src/production-entry.ts server; \
     bundle server/scripts/migrate.ts migrate main; \
     bundle server/scripts/fire-routines.ts fire-routines; \
     bundle server/scripts/cull-idle-computers.ts cull-idle-computers; \

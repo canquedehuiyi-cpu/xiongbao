@@ -60,6 +60,39 @@ test("a second run in the same turn does not reset the clock", () => {
   expect(tracker.elapsedAt(9_000)).toBeNull();
 });
 
+test("a turn lost sight of and joined again counts on from where it began, and stops when it is over", () => {
+  let t = 1_000;
+  const tracker = createRunStageTracker(
+    () => t,
+    () => 1,
+  );
+  tracker.feed({ type: EventType.RUN_STARTED });
+  tracker.feed({ type: EventType.TOOL_CALL_START, toolCallId: "c1" });
+  expect(tracker.stage()).toBe("tool");
+
+  // The connection went: what it is doing now is not known, when it began is.
+  tracker.lost();
+  expect(tracker.stage()).toBeNull();
+  expect(tracker.startedAt()).toBe(1_000);
+
+  // Joined again, the thread is heard from its first run.
+  t = 9_000;
+  for (const type of [
+    EventType.RUN_STARTED,
+    EventType.RUN_FINISHED,
+    EventType.RUN_STARTED,
+  ])
+    tracker.feed({ type });
+  tracker.feed({ type: EventType.TOOL_CALL_START, toolCallId: "c1" });
+  tracker.feed({ type: EventType.TOOL_CALL_RESULT, toolCallId: "c1" });
+  expect(tracker.stage()).toBe("model");
+  expect(tracker.startedAt()).toBe(1_000);
+  // The run the cut left open must not hold the clock once the turn is over.
+  tracker.feed({ type: EventType.RUN_FINISHED });
+  tracker.turnClosed();
+  expect(tracker.startedAt()).toBeNull();
+});
+
 test("a tracker attached mid-turn marks its start as observed", () => {
   let t = 2_000;
   const tracker = createRunStageTracker(

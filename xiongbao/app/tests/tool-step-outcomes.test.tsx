@@ -2,6 +2,7 @@ import { afterAll, afterEach, beforeAll, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { GlobalRegistrator } from "@happy-dom/global-registrator";
 import { cleanup, render } from "@testing-library/react";
+import { NO_ANSWER_YET } from "@xiongbao/shared/approval-outcomes";
 import { ServerToolLine } from "@/components/channels/chat-transcript";
 import { ToolLine } from "@/components/channels/tool-line";
 import {
@@ -207,4 +208,52 @@ test("a folder step the person declined at once reads as declined, not as the se
   expect(text).not.toContain("没有成功");
   expect(text).not.toContain("Do not try this action");
   expect(text).not.toContain("host-grant-");
+});
+
+/*
+ * 电脑不在线，这一步只排了队：服务器答的是 `{ ok: true, queued: true, key }`，说的是收下了，还没做。
+ */
+test("a step that only queued for a computer that is away says so, and never reads as done", () => {
+  const queued = JSON.stringify({ ok: true, queued: true, key: "k-1" });
+  const text = line(
+    "computer_write_file",
+    queued,
+    JSON.stringify({ path: "notes.txt", contents: "x" }),
+  );
+  expect(text).toBe(
+    "已排队：保存文件notes.txt电脑当时不在线，等它连上才做，结果写在后面",
+  );
+  // 本机应用也会排队。
+  expect(line("computer_app_call", queued)).toContain(
+    "已排队：使用你电脑上的应用",
+  );
+  // 做成了的照旧。
+  expect(
+    line(
+      "computer_write_file",
+      JSON.stringify({ ok: true, path: "notes.txt" }),
+      JSON.stringify({ path: "notes.txt", contents: "x" }),
+    ),
+  ).toContain("保存了文件");
+  // 别家应用的答复里有同名的字段，是它自己的意思，不归这里管。
+  expect(line("mcp__notes__add_note", queued)).not.toContain("已排队");
+});
+
+test("a queued line shows a clock, not a check", () => {
+  const icon = (queued: boolean) =>
+    render(
+      <ToolLine attempted="保存文件" label="保存了文件" queued={queued} />,
+    ).container.querySelector("svg")?.outerHTML;
+  const [waiting, done] = [icon(true), icon(false)];
+  expect(waiting).toContain("clock");
+  expect(done).not.toContain("clock");
+});
+
+test("a step with no answer yet says that, in the person's words, whichever tool it is", () => {
+  const text = line("mcp__notes__add_note", NO_ANSWER_YET);
+  expect(text).toContain("，还没有结果");
+  expect(text).not.toMatch(/没有成功|Not done|Do not repeat/);
+  expect(
+    line("host_write_file", NO_ANSWER_YET, JSON.stringify({ path: "a.txt" })),
+  ).not.toMatch(/写好了|保存了|没有成功|Not done/);
 });

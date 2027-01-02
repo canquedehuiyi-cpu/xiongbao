@@ -3,7 +3,13 @@ import { Link } from "@tanstack/react-router";
 import { useEffect, useRef } from "react";
 import { useConnectInNewTab } from "@/components/plugins/connect-in-new-tab";
 import { Button } from "@/components/ui/button";
-import { type CardPlace, useCarryOn } from "@/lib/copilot/carry-on";
+import {
+  actedOnCard,
+  type CardPlace,
+  UNSURE_CARRIED_ON,
+  useCarryOn,
+} from "@/lib/copilot/carry-on";
+import { useConversation } from "@/lib/copilot/conversation";
 import {
   connectionsQueryOptions,
   personalConnections,
@@ -50,6 +56,7 @@ export function ConnectAppCard({
     pending,
     error,
   } = useConnectInNewTab();
+  const leave = useConversation()?.leave;
   const connections = useQuery({
     ...connectionsQueryOptions(),
     // Only while a consent is open in the other tab; otherwise this is an ordinary cached read.
@@ -63,7 +70,7 @@ export function ConnectAppCard({
     connections.data?.connections ?? [],
   ).some((row) => row.serverId === serverId);
   // Every card drawn here is a refusal, so the app was blocked when the Bot asked.
-  const { carried, offer } = useCarryOn({
+  const { carried, unsure, offer, byItself, busy } = useCarryOn({
     place,
     ready: connections.data ? connected : null,
     blockedWhenAsked: true,
@@ -83,7 +90,10 @@ export function ConnectAppCard({
     was.current = connected;
   }, [connected, stopWaiting]);
 
-  const open = () => openTab(serverId);
+  const open = () => {
+    if (place) actedOnCard(place.toolCallId);
+    openTab(serverId);
+  };
 
   return (
     <div
@@ -97,12 +107,12 @@ export function ConnectAppCard({
       {connected ? (
         <div className="flex flex-wrap items-center gap-3">
           <p className="text-sm" role="status">
-            {carried || offer
-              ? `${title} 已连接。`
+            {carried || offer || byItself || busy
+              ? `${title} 已连接。${unsure ? UNSURE_CARRIED_ON : ""}`
               : `${title} 已连接。再问一次，员工就能用它了。`}
           </p>
           {offer ? (
-            <Button onClick={offer} size="sm">
+            <Button onClick={() => offer()} size="sm">
               继续
             </Button>
           ) : null}
@@ -112,6 +122,7 @@ export function ConnectAppCard({
           {title} 需要你提供密钥。请在{" "}
           <Link
             className="underline underline-offset-2"
+            onClick={leave}
             params={{ key: serverId }}
             to="/settings/connections/apps/$key"
           >

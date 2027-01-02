@@ -355,6 +355,21 @@ describe("deployment configuration", () => {
     }
   });
 
+  test("fires due routines itself unless told not to, and refuses a typo", () => {
+    const sweeps = (value?: string) =>
+      loadConfig({
+        ...baseEnvironment,
+        ...(value === undefined ? {} : { XIONGBAO_ROUTINE_SWEEP: value }),
+      }).routineSweep;
+    // Nothing set is a single container with nothing else to fire them.
+    expect(sweeps()).toBe(true);
+    expect(sweeps("on")).toBe(true);
+    expect(sweeps("off")).toBe(false);
+    expect(() => sweeps("no")).toThrow(
+      'XIONGBAO_ROUTINE_SWEEP must be "on" or "off"',
+    );
+  });
+
   test("enables Google authentication when its complete deployment contract is present", () => {
     const config = loadConfig({
       ...baseEnvironment,
@@ -394,6 +409,19 @@ describe("deployment configuration", () => {
     expect(mode(" ")).toBe("invite");
     expect(() => mode("closed")).toThrow("SIGNUP_MODE");
     expect(() => mode("true")).toThrow("SIGNUP_MODE");
+  });
+
+  test("believes no proxy until one is named, and does not start on a name that is no address", () => {
+    const proxies = (TRUSTED_PROXIES: string) =>
+      loadConfig({ ...baseEnvironment, TRUSTED_PROXIES }).auth?.trustedProxies;
+    expect(proxies(" ")).toBeUndefined();
+    expect(proxies("172.18.0.1, 10.42.0.0/16 ,fd00::/8")).toEqual([
+      "172.18.0.1",
+      "10.42.0.0/16",
+      "fd00::/8",
+    ]);
+    for (const wrong of ["nginx", "172.18.0.1, 10.42.0.0/99", "true"])
+      expect(() => proxies(wrong)).toThrow("TRUSTED_PROXIES names");
   });
 
   test("names domains the way somebody writes them", () => {
@@ -1249,6 +1277,23 @@ describe("the self-host banner", () => {
       ).toBe(false);
     },
   );
+});
+
+describe("where the desktop app is downloaded", () => {
+  test("is not said when nothing is set", () => {
+    expect(loadConfig(baseEnvironment)).not.toHaveProperty("deviceDownloadUrl");
+  });
+
+  test("is the web address the operator gave, and nothing else is taken for one", () => {
+    const read = (value: string) =>
+      loadConfig({ ...baseEnvironment, XIONGBAO_DEVICE_DOWNLOAD_URL: value })
+        .deviceDownloadUrl;
+    expect(read(" https://files.example.com/device ")).toBe(
+      "https://files.example.com/device",
+    );
+    for (const value of ["files.example.com", "javascript:alert(1)"])
+      expect(() => read(value)).toThrow("XIONGBAO_DEVICE_DOWNLOAD_URL");
+  });
 });
 
 describe("memory sources and background research", () => {

@@ -27,17 +27,21 @@ export type TurnLimitPayload = { reason: TurnLimitReason };
  */
 export const TURN_TIME_LIMIT_MINUTES = 25;
 
+/**
+ * How each of the sentences below ends: the turn was cut and its work goes on with the next message, so
+ * what it had done is part of that (`server/src/tasks/delivery-stream.ts`, `askedBeforeWait`).
+ */
+export const REPLY_TO_GO_ON = "要接着做，请回复「继续」。";
+
 /** The sentence in the conversation when the turn's clock ran out; `minutes` is the limit it ran under. */
 export const timeUpNotice = (minutes: number) =>
-  `这一轮已经跑满 ${minutes} 分钟，我先停在这里。已经做完的步骤都保留着，没做完的那一步没有执行；要接着做，请回复「继续」。`;
+  `这一轮已经跑满 ${minutes} 分钟，我先停在这里。已经做完的步骤都保留着，没做完的那一步没有执行；${REPLY_TO_GO_ON}`;
 
 /** The sentence when the turn used up its rounds of tool calls. */
-export const SEGMENTS_NOTICE =
-  "这一轮我连续调用工具的次数已经到了上限，先停在这里。已经做完的步骤都保留着，没做完的那一步没有执行；要接着做，请回复「继续」。";
+export const SEGMENTS_NOTICE = `这一轮我连续调用工具的次数已经到了上限，先停在这里。已经做完的步骤都保留着，没做完的那一步没有执行；${REPLY_TO_GO_ON}`;
 
 /** The sentence when the process running the turn went away. */
-export const INTERRUPTED_NOTICE =
-  "服务重启了，这一轮在中途被打断。已经做完的步骤都保留着；正在做的那一步可能已经执行了一部分，系统没有重新执行它，请先确认结果。要接着做，请回复「继续」。";
+export const INTERRUPTED_NOTICE = `服务重启了，这一轮在中途被打断。已经做完的步骤都保留着；正在做的那一步可能已经执行了一部分，系统没有重新执行它，请先确认结果。${REPLY_TO_GO_ON}`;
 
 /** What a person's run says in its `forwardedProps` to have the server run its computer tools. */
 export const COMPUTER_TOOLS_PROP = "computerTools";

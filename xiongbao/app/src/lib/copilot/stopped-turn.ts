@@ -31,6 +31,7 @@ import { reportIfQuotaRunError } from "@/lib/quota/guidance";
  * no other way to find out what went wrong.
  */
 export function stoppedReason(reported: unknown): string {
+  if (connectionLost(reported)) return CONNECTION_LOST;
   const said =
     reported instanceof Error
       ? reported.message
@@ -43,6 +44,19 @@ export function stoppedReason(reported: unknown): string {
   if (isBareRunStop(said) && runStopReasonOf(said)?.reason === "ended_early")
     return RUN_ENDED_EARLY;
   return said.trim() || "员工停下了，没有说原因。";
+}
+
+export const CONNECTION_LOST = "网络断了，没等到员工的回话。";
+
+/** What each browser throws when a request or a stream is cut off: a `TypeError` in words of its own. */
+function connectionLost(reported: unknown): boolean {
+  return (
+    reported instanceof Error &&
+    reported.name === "TypeError" &&
+    /failed to fetch|fetch failed|network|load failed|terminated/i.test(
+      reported.message,
+    )
+  );
 }
 
 /**
@@ -104,6 +118,9 @@ function backEndUnreachable(said: string): string | null {
  * STILL GOING IS HEARD TOO. A run the replay started and has not ended is a turn the Bot is answering
  * now, and the join is what carries the rest of it to this screen (see `joinWithin`).
  *
+ * AND A STREAM THAT WENT UNDER IT. Once the connect is over, a run still `open` is one this screen stopped
+ * hearing, broken off or closed without a word, and not one that ended: the server goes on with it.
+ *
  * Subscribe before the connect starts: the agent hands a connect the subscribers it has then.
  */
 export function followLastRun(agent: Pick<AbstractAgent, "subscribe">): {
@@ -111,32 +128,37 @@ export function followLastRun(agent: Pick<AbstractAgent, "subscribe">): {
   failure: () => string | null;
   /** Whether the last run the join has heard of started and has not ended yet. */
   running: () => boolean;
+  /** The same, whether or not the connect has broken since. */
+  open: () => boolean;
+  /** Whether the connect broke: what was heard may stop anywhere. */
+  broken: () => boolean;
   stop: () => void;
 } {
   let failure: string | null = null;
   let broken = false;
-  let running = false;
+  let open = false;
   const subscription = agent.subscribe({
     onRunStartedEvent: () => {
       failure = null;
-      running = true;
+      open = true;
     },
     onRunFinishedEvent: () => {
       failure = null;
-      running = false;
+      open = false;
     },
     onRunErrorEvent: ({ event }) => {
       failure = stoppedReason(event?.message);
-      running = false;
+      open = false;
     },
     onRunFailed: () => {
       broken = true;
-      running = false;
     },
   });
   return {
     failure: () => (broken ? null : failure),
-    running: () => !broken && running,
+    running: () => !broken && open,
+    open: () => open,
+    broken: () => broken,
     stop: () => subscription.unsubscribe(),
   };
 }

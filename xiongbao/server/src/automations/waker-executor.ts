@@ -15,6 +15,9 @@
  * finished as failed with `deliverableRef.kind = 'circuit_breaker'`, so it reads 已结束-失败 and sits
  * in 需要关注 until a person files it away; the conversation is told once, in Chinese.
  *
+ * A WAKERFLOW FIRING ENDS WHEN ITS RUN DOES. `run` only starts the run; the firing stays `running`, and
+ * `settleFlows`, asked every half a minute, writes how the run ended on it and counts it like any other.
+ *
  * ONE AT A TIME IN ITS CONVERSATION (`threads/one-at-a-time.ts`). When something else the server started
  * runs there, the firing waits, before its card is opened, and is asked every gate again each time it
  * tries. It waits in this process, as a firing behind another of its lane does: a restart ends the wait,
@@ -25,7 +28,11 @@
 
 import { RUN_ENDED_EARLY } from "@xiongbao/shared/run-stop";
 import type { WakerFlowPlan } from "../../../shared/wakerflows";
-import { isBotPaused as defaultIsBotPaused } from "../agents/lifecycle";
+import {
+  isBotPaused as defaultIsBotPaused,
+  voidedAt,
+  voidedWhy,
+} from "../agents/lifecycle";
 import type { AgentActor } from "../agents/profile-types";
 import type { AgentChannel, ChannelStore } from "../channels/routes";
 import { HeadlessToolSuspension } from "../computer/headless-tools";
@@ -35,6 +42,7 @@ import { QuotaExceeded, type QuotaService } from "../quota/limits";
 import type { TurnRunner } from "../routines/runner";
 import { deliverableRefOf, type TaskProjector } from "../tasks/projector";
 import { assertPersonTenant, runAsTenant } from "../tenant/context";
+import { VOIDED_REASON } from "../tenant/voided";
 import {
   askAgainIn,
   conversationBusy,
@@ -43,6 +51,7 @@ import {
   type Try,
   WAIT_AT_MOST_MS,
 } from "../threads/one-at-a-time";
+import { untilRecorded } from "../threads/stopped-runs";
 import { markUntrusted } from "../untrusted-content";
 import { automationFlowInputs } from "../wakerflows/plan";
 import type { WakerFlowStore } from "../wakerflows/store";
@@ -55,14 +64,17 @@ import {
   WORK_CUT_REASON,
   withWorkSignIn,
 } from "../xiongbao-account/sign-in";
-import { automationFiringInitiator } from "./initiator";
+import { automationFiringInitiator, firingOfInitiator } from "./initiator";
 import {
   type AutomationFiring,
+  type AutomationFlowFiring,
   type AutomationStore,
   exhausted,
 } from "./store";
 import type { AutomationEvent } from "./sweep";
 import { AutomationRefusedError, type AutomationTargetExecutor } from "./types";
+
+export { automationFiringInitiator, firingOfInitiator };
 
 /** Consecutive failed firings after which an automation stops being fired (C3). */
 export const AUTOMATION_BREAKER_LIMIT = 10;
@@ -83,6 +95,12 @@ export const AUTOMATION_FLOW_GONE =
 export const AUTOMATION_FLOW_NOT_READY =
   "这个 WakerFlow 还没有保存成可运行的版本，请先在 WakerFlow 里保存。";
 export const AUTOMATION_FLOW_NOT_STARTED = "WakerFlow 没能启动。";
+/** A run that failed without a step saying why. */
+export const AUTOMATION_FLOW_FAILED = "WakerFlow 没有跑完。";
+export const AUTOMATION_FLOW_ABORTED =
+  "这次 WakerFlow 被中止了，后面的步骤没有做。";
+export const AUTOMATION_FLOW_WAITING =
+  "WakerFlow 停下来等你处理，你处理以后才会往下做。";
 /** D4: the Flow was changed after the automation was saved, and its saved inputs no longer fit. */
 export const AUTOMATION_FLOW_INPUTS_CHANGED =
   "WakerFlow 的输入已变更，请编辑自动任务";
@@ -122,7 +140,12 @@ export type AutomationBoard = {
 export type WakerAutomationExecutorDeps = {
   store: Pick<
     AutomationStore,
-    "finishFiring" | "consecutiveFailures" | "tripBreaker" | "startFiring"
+    | "finishFiring"
+    | "consecutiveFailures"
+    | "tripBreaker"
+    | "startFiring"
+    | "flowFirings"
+    | "recordFlowFiring"
   > &
     // Asked again after a wait: whether the automation is still switched on.
     Partial<Pick<AutomationStore, "get">>;
@@ -137,11 +160,15 @@ export type WakerAutomationExecutorDeps = {
   hold?: HoldConversation;
   board?: AutomationBoard;
   quota?: Pick<QuotaService, "assertCapacity">;
-  accessRevokedOf?: (userId: string) => Promise<boolean>;
+  accessRevokedOf?: (userId: string, since?: number) => Promise<boolean>;
   /** 这件活凭哪种登录安排的，是不是因为熊宝账号断开了不能跑（`xiongbao-account/sign-in.ts`）。 */
   signInOf?: SignInOfWork;
   isBotPaused?: (ownerUserId: string, agentId: string) => Promise<boolean>;
-  deviceIdOf?: (agentId: string) => Promise<string | null>;
+  deviceIdOf?: (
+    agentId: string,
+    taskRef?: undefined,
+    channelId?: string,
+  ) => Promise<string | null>;
   /**
    * How often a firing waiting for its thread says it is still alive (`startFiring` restarts its
    * clock), so the abandoned-firing reaper never takes a queued firing for a dead one. Default a
@@ -238,13 +265,31 @@ export function breakerMessage(name: string): string {
   return `自动任务「${name}」已连续失败 ${AUTOMATION_BREAKER_LIMIT} 次，已自动停用。请排查原因后重新启用。`;
 }
 
+/** What the card of the firing that tripped the breaker carries: `breakerOf` in the app's tasks route reads it. */
+function breakerRef(automationId: string, failures: number, reason: string) {
+  return {
+    kind: "circuit_breaker",
+    // It tells the board's reader that the switched-off thing is an automation, not a routine.
+    automationId,
+    failures,
+    reason: shorten(reason),
+  };
+}
+
 export function createWakerAutomationExecutor(
   deps: WakerAutomationExecutorDeps,
-): { run(firing: AutomationFiring, event?: AutomationEvent): Promise<void> } {
+): {
+  run(firing: AutomationFiring, event?: AutomationEvent): Promise<void>;
+  /** Write how the WakerFlow runs firings started have ended, or now stand, on those firings. */
+  settleFlows(): Promise<void>;
+} {
   const { store, channels, board } = deps;
   const isBotPaused = deps.isBotPaused ?? defaultIsBotPaused;
 
-  function log(type: string, firing: AutomationFiring, error: unknown) {
+  /** As much of a firing as its log lines and the breaker need. */
+  type Fired = { id: string; automation: { id: string } };
+
+  function log(type: string, firing: Fired, error: unknown) {
     console.error(
       JSON.stringify({
         type,
@@ -253,6 +298,73 @@ export function createWakerAutomationExecutor(
         reason: reasonOf(error),
       }),
     );
+  }
+
+  /**
+   * One more failed firing for the breaker: how many in a row now, and whether this is the one that
+   * switched the automation off. Of failures racing past the limit, one is (`tripBreaker`).
+   */
+  async function countFailure(firing: Fired) {
+    let failures = 0;
+    let tripped = false;
+    try {
+      failures = await store.consecutiveFailures(firing.automation.id);
+      if (failures >= AUTOMATION_BREAKER_LIMIT) {
+        tripped = await store.tripBreaker(
+          firing.automation.id,
+          firing.id,
+          AUTOMATION_BREAKER_LIMIT,
+        );
+      }
+    } catch (error) {
+      log("automation-breaker-failed", firing, error);
+    }
+    return { failures, tripped };
+  }
+
+  /**
+   * One firing whose WakerFlow run has moved on, in its owner's frame. Only a failed run is a failure: one
+   * stopped for its person waits, and one they stopped by hand is no sign that anything is broken.
+   */
+  async function settleFlow(firing: AutomationFlowFiring): Promise<void> {
+    const { automation, outcome, tenantId } = firing;
+    // Nothing is written while they are banned. The first look after they are back writes how it ended, and
+    // counts it then like any other.
+    if (await deps.accessRevokedOf?.(tenantId)) return;
+    const reason = {
+      running: null,
+      waiting: AUTOMATION_FLOW_WAITING,
+      succeeded: null,
+      failed: firing.error ?? AUTOMATION_FLOW_FAILED,
+      aborted: AUTOMATION_FLOW_ABORTED,
+    }[outcome];
+    // Another server wrote it first, and counts it.
+    if (!(await store.recordFlowFiring(firing.id, outcome, reason))) return;
+    if (outcome !== "failed" || reason === null) return;
+    const { failures, tripped } = await countFailure(firing);
+    if (!tripped || !board) return;
+    // The run has its own card. This one says the automation was switched off, under the automation's name.
+    let runRef = firing.id;
+    try {
+      await board.opened({
+        tenantId,
+        title: automation.name,
+        executorAgentId: null,
+        source: "routine",
+        triggerSource: `automation:${firing.triggerKind}`,
+        runRef,
+      });
+    } catch (error) {
+      // The run may have used up the month's cards: then it is said on the run's.
+      log("automation-board-open-failed", firing, error);
+      runRef = firing.runId;
+    }
+    await board.finished({
+      tenantId,
+      runRef,
+      failed: true,
+      deliverableRef: breakerRef(automation.id, failures, reason),
+    });
   }
 
   async function runAsOwner(
@@ -337,14 +449,21 @@ export function createWakerAutomationExecutor(
         triggerSource: `automation:${firing.triggerKind}`,
         ...(channel ? { channelRef: channel.id } : {}),
         runRef,
-        deviceId: agentId ? ((await deps.deviceIdOf?.(agentId)) ?? null) : null,
+        deviceId: agentId
+          ? ((await deps.deviceIdOf?.(agentId, undefined, channel?.id)) ?? null)
+          : null,
       });
       carded = true;
       taken.card = "now";
     }
 
     async function closeCard(
-      input: { failed?: boolean; deliverableRef?: unknown } = {},
+      input: {
+        failed?: boolean;
+        deliverableRef?: unknown;
+        voided?: "begun" | "not begun";
+        onlyUnsettled?: boolean;
+      } = {},
     ) {
       if (!carded || !board) return;
       try {
@@ -357,22 +476,7 @@ export function createWakerAutomationExecutor(
     /** A failure: recorded, counted by the breaker, and the card closed accordingly. */
     async function fail(reason: string): Promise<void> {
       await store.finishFiring(firing.id, "failed", reason);
-      let failures = 0;
-      let tripped = false;
-      try {
-        failures = await store.consecutiveFailures(automation.id);
-        if (failures >= AUTOMATION_BREAKER_LIMIT) {
-          // Single winner: of failures racing past the limit, only the one that trips it goes on to
-          // close the card as the breaker and say so; the rest are ordinary failures.
-          tripped = await store.tripBreaker(
-            automation.id,
-            firing.id,
-            AUTOMATION_BREAKER_LIMIT,
-          );
-        }
-      } catch (error) {
-        log("automation-breaker-failed", firing, error);
-      }
+      const { failures, tripped } = await countFailure(firing);
       if (tripped) {
         // C3 needs a card to show: a firing that failed before its card was opened gets one now.
         if (!carded) {
@@ -384,14 +488,7 @@ export function createWakerAutomationExecutor(
         }
         await closeCard({
           failed: true,
-          deliverableRef: {
-            kind: "circuit_breaker",
-            automationId: automation.id,
-            // The board's reader (`breakerOf` in the app's tasks route) reads `failures`, and
-            // `automationId` tells it the switched-off thing is an automation, not a routine.
-            failures,
-            reason: shorten(reason),
-          },
+          deliverableRef: breakerRef(automation.id, failures, reason),
         });
         await say(breakerMessage(automation.name));
         return;
@@ -422,8 +519,9 @@ export function createWakerAutomationExecutor(
      * AUT3: one WakerFlow run, started through the WakerFlow run-start path as the owner (this whole
      * function runs in the owner's frame, from the claimed firing). The same ledger as a Waker
      * firing: a ban or a full month is `skipped`; a flow that is gone, unsaved, refuses its inputs or
-     * could not be started is a failure the breaker counts; registered and driving is `succeeded`.
-     * The firing's id is the request id, so a repeat of this firing can never start a second run.
+     * could not be started is a failure the breaker counts; registered and driving leaves the firing
+     * `running` until `settleFlows` finds how the run ended. The firing's id is the request id, so a
+     * repeat of this firing can never start a second run, and the run can be found again from it.
      *
      * WF8 (D4): the saved inputs go to the run exactly as saved. A Flow changed since, so that they
      * no longer fit (a new required input, a removed one, a value its new type refuses), fails the
@@ -480,7 +578,7 @@ export function createWakerAutomationExecutor(
             inputs,
           });
         ({ status, error: reason } = await (signIn
-          ? withWorkSignIn(ownerUserId, signIn.via, start)
+          ? withWorkSignIn(ownerUserId, signIn, start)
           : start()));
       } catch (error) {
         if (error instanceof QuotaExceeded) {
@@ -490,11 +588,8 @@ export function createWakerAutomationExecutor(
         await fail(reasonOf(error));
         return;
       }
-      if (status === "completed") {
-        await store.finishFiring(firing.id, "succeeded");
-        return;
-      }
-      await fail(reason ?? AUTOMATION_FLOW_NOT_STARTED);
+      if (status !== "completed")
+        await fail(reason ?? AUTOMATION_FLOW_NOT_STARTED);
     }
 
     let signIn: Awaited<ReturnType<SignInOfWork>> | undefined;
@@ -627,12 +722,16 @@ export function createWakerAutomationExecutor(
           cardOwnedByCaller: carded,
         });
       ({ replyText, ...produced } = await (signIn
-        ? withWorkSignIn(ownerUserId, signIn.via, turn)
+        ? withWorkSignIn(ownerUserId, signIn, turn)
         : turn()));
       // Stopped half-way by its person: what it had said is not this firing's result.
       if (produced.stopped) throw new Error(RUN_ENDED_EARLY);
     } catch (error) {
-      if (error instanceof HeadlessToolSuspension) {
+      // Its owner's account was disabled while it ran, back already or not.
+      const voided = await deps
+        .accessRevokedOf?.(ownerUserId)
+        .catch(() => false);
+      if (error instanceof HeadlessToolSuspension && !voided) {
         if (waitsAtComputer(error.waiting)) {
           /*
            * Not done, but nothing is broken: its person may come later and the Bot then finishes, day after
@@ -649,16 +748,34 @@ export function createWakerAutomationExecutor(
         await say(error.message);
         return;
       }
+      // Void, whatever it had stopped for, and nothing for the breaker to count.
+      if (voided) {
+        await store.finishFiring(
+          firing.id,
+          "skipped",
+          voidedAt(error) === "begun"
+            ? await voidedWhy(ownerUserId, runRef)
+            : VOIDED_REASON,
+        );
+        await closeCard({ failed: true, voided: voidedAt(error) });
+        return;
+      }
       // The person wrote in the conversation as this was about to start: theirs goes first.
       if (conversationBusy(error)) return inUse();
       await fail(reasonOf(error));
       return;
     }
 
-    await say(replyText);
+    // Empty when it ended by handing its card in: that is on the card, not a line to say.
+    if (replyText) await say(replyText);
     await store.finishFiring(firing.id, "succeeded");
     const deliverableRef = deliverableRefOf(produced);
-    await closeCard(deliverableRef ? { deliverableRef } : {});
+    // Its owner's account was disabled and is back since it answered: the card says void, and so does
+    // the firing.
+    await closeCard({
+      onlyUnsettled: true,
+      ...(deliverableRef ? { deliverableRef } : {}),
+    });
   }
 
   /*
@@ -682,6 +799,19 @@ export function createWakerAutomationExecutor(
   }
 
   return {
+    async settleFlows() {
+      for (const firing of await store.flowFirings()) {
+        try {
+          await runAsTenant(assertPersonTenant(firing.tenantId), () =>
+            settleFlow(firing),
+          );
+        } catch (error) {
+          // One firing's trouble is its own; it is found again on the next pass if it is still open.
+          log("automation-flow-unsettled", firing, error);
+        }
+      }
+    },
+
     async run(firing, event) {
       try {
         const ownerUserId = assertPersonTenant(firing.automation.tenantId);
@@ -722,20 +852,31 @@ export function createWakerAutomationExecutor(
                     runRef: firing.id,
                     failed: true,
                     onlyUnsettled: true,
+                    // Void, when its owner's account was disabled while it waited: it says so, and is not counted.
+                    ...((await deps
+                      .accessRevokedOf?.(ownerUserId, since)
+                      .catch(() => false))
+                      ? { voided: "not begun" as const }
+                      : {}),
                   })
                   .catch((error: unknown) =>
                     log("automation-board-close-failed", firing, error),
                   );
               };
               try {
-                outcome = await runAsOwner(
-                  firing,
-                  ownerUserId,
-                  event,
-                  since,
-                  queued || since !== undefined,
-                  taken,
-                );
+                const fire = () =>
+                  runAsOwner(
+                    firing,
+                    ownerUserId,
+                    event,
+                    since,
+                    queued || since !== undefined,
+                    taken,
+                  );
+                // A WakerFlow only starts here: its steps go on past this, and each records its own end.
+                outcome = await (target.kind === "waker"
+                  ? untilRecorded(fire)
+                  : fire());
               } finally {
                 await taken.held?.release();
                 // Also when it could not be read whether it is still wanted: nobody else closes that card.

@@ -16,15 +16,24 @@
  * reads to the person as the Bot ignoring them.
  */
 import { createHash } from "node:crypto";
+import { approvedDecisionUnderway } from "../approvals/service";
 import { type AuditStore, recordAuditEvent } from "../audit";
+import { steadyRunId } from "../threads/one-at-a-time";
 import type { WorkQueue } from "../work/queue";
 import type { RunAssertion } from "./callback-token";
-import { BOT_PAUSED_REASON, botPauseReason } from "./lifecycle";
+import { BOT_PAUSED_REASON, whyNotRun } from "./lifecycle";
 import type { AgentProfileStore } from "./profile-store";
 import type { AgentActor, AgentProfile } from "./profile-types";
 
 /** The kind of work a hop is, on the shared queue. */
 export const HANDOFF_KIND = "bot.message";
+/** The turn a hop's attempt runs as: told again from the hop alone, so that one can be stopped by its hop. */
+export const handoffRunId = (key: string, attempt: number) =>
+  steadyRunId(HANDOFF_KIND, key, attempt);
+/** What a hop ended with whose card its person cancelled, or gave to another, before its work had reached anybody. */
+export const TAKEN_BACK_ON_CARD = "Taken back by the person on its card";
+/** The same where they had the work go on from the card: what came of it is that card's to say. */
+export const GOES_ON_FROM_CARD = "Goes on from its card";
 
 /** The kind of grant that lets one Bot address another. */
 export const HANDOFF_GRANT = "bot";
@@ -140,6 +149,8 @@ export type HandoffDesk = {
     /** The Bot being addressed, as the model named it. */
     target: string;
     envelope: HandoffEnvelope;
+    /** When the person allowed this hop, where they were asked about it. */
+    allowedAt?: Date;
   }) => Promise<HandoffOutcome>;
   /**
    * What the tool answers when the Bot it names is the one asking, or null for any other Bot.
@@ -188,6 +199,12 @@ export function createHandoffDesk(options: {
    * says only that there is no such Bot.
    */
   addressable?: (fromBotId: string) => Promise<readonly string[]>;
+  /** Whether this computer of the person's was removed, or was another account's, since then. */
+  computerChanged?: (
+    userId: string,
+    deviceId: string,
+    since: Date,
+  ) => Promise<boolean>;
   auditStore: AuditStore;
   caps: HandoffCaps;
   /**
@@ -203,6 +220,7 @@ export function createHandoffDesk(options: {
     mayAddress,
     actorFor,
     addressable,
+    computerChanged,
     auditStore,
     caps,
     onOffered,
@@ -289,7 +307,7 @@ export function createHandoffDesk(options: {
         return null;
       }
     },
-    async send({ from, target, envelope }) {
+    async send({ from, target, envelope, allowedAt }) {
       const task = envelope.task?.trim() ?? "";
       if (!task) {
         return refuse(
@@ -417,7 +435,7 @@ export function createHandoffDesk(options: {
         );
       }
       // Paused by this person: say so now rather than queue a hop that will be dropped.
-      const paused = await botPauseReason(from.actorId, found.id);
+      const paused = await whyNotRun(from.actorId, found.id);
       if (paused) {
         return refuse(
           from,
@@ -426,6 +444,24 @@ export function createHandoffDesk(options: {
           paused === BOT_PAUSED_REASON
             ? `${found.name} is paused, so nothing was sent. The person can resume it from its profile.`
             : paused,
+        );
+      }
+
+      // An external employee starts on the person's computer, and may not ask before it acts there: what
+      // they approved for it is for that computer as it was, as with a step approved for it.
+      const approvedAt = approvedDecisionUnderway()?.decidedAt;
+      const on = found.externalRun;
+      if (
+        approvedAt &&
+        on &&
+        on.runtime !== "cloud" &&
+        (await computerChanged?.(from.actorId, on.deviceId, approvedAt))
+      ) {
+        return refuse(
+          from,
+          target,
+          "computer_changed",
+          `批准以后，${found.name}工作的那台电脑移除过或者重新配对过，所以没有交出去。还需要的话请重新发起。`,
         );
       }
 
@@ -482,6 +518,7 @@ export function createHandoffDesk(options: {
            */
           depth: depth + 1,
           ...(from.initiator ? { initiator: from.initiator } : {}),
+          ...(allowedAt ? { allowedAt: allowedAt.toISOString() } : {}),
           /*
            * The asking Bot's display name, resolved here against the same roster the target was.
            *

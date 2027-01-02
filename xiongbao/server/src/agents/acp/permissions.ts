@@ -10,6 +10,7 @@ import {
   WITHDRAWN_APPROVALS_OFF,
   WITHDRAWN_RULE_ALLOWS,
 } from "../../../../shared/approval-outcomes";
+import { listCutNote } from "../../../../shared/approval-shown";
 import {
   ONCE_ONLY_SOURCES,
   offersStandingRule,
@@ -31,6 +32,7 @@ import type { Database } from "../../db/client";
 import { agentProfiles, agents, approvalRequests } from "../../db/schema";
 import type { TaskProjector } from "../../tasks/projector";
 import { runAsTenant } from "../../tenant/context";
+import { isVoided } from "../../tenant/voided";
 import { ownerTenantOfBot } from "../bot-owner";
 import type { AcpPermissionRequest } from "./agent";
 import {
@@ -109,6 +111,9 @@ const record = (value: unknown): Loose | null =>
 
 const str = (value: unknown): string | null =>
   typeof value === "string" && value !== "" ? value : null;
+
+/** How many of the turn's changed files a permission card lists; more than that says how many more. */
+const CARD_FILES = 50;
 
 const clip = (text: string, limit: number) =>
   text.length > limit ? `${text.slice(0, limit)}…` : text;
@@ -783,7 +788,7 @@ function answerOf(
   request: Pick<ApprovalRecord, "status" | "decision" | "result">,
 ): "allow_once" | "allow_always" | "reject_once" | null {
   if (request.status === "pending") return null;
-  if (request.decision === "deny") return "reject_once";
+  if (request.decision === "deny" || isVoided(request)) return "reject_once";
   if (request.decision === "allow_conversation") return "allow_always";
   if (request.decision) return "allow_once";
   // Closed without a decision: withdrawn because the person's rules or switch now let it through,
@@ -1294,7 +1299,16 @@ export function createAcpPermissionBridge(
               .map((step) => clip(step, 120))
               .join("；")}`
           : "这一轮还没有完成别的步骤。",
-      files: progress.files.slice(0, 50),
+      files:
+        progress.files.length > CARD_FILES
+          ? [
+              ...progress.files.slice(0, CARD_FILES),
+              listCutNote(
+                progress.files.length,
+                progress.files.length - CARD_FILES,
+              ),
+            ]
+          : progress.files,
       offerConversation: decided.offerConversation,
       deviceId: request.deviceId,
       requestId: entry.requestId,
@@ -1337,9 +1351,25 @@ export function createAcpPermissionBridge(
     if (turnEnded(entry)) await unpark(entry);
   }
 
+  /**
+   * Whether the turn is over by its row, which a disable or another server writes without telling this
+   * one. Then nothing more is allowed in it, by a rule or by an answer that had not reached the computer.
+   */
+  async function turnIsOver(turn: { tenantId: string; turnId: string }) {
+    const row = await runAsTenant(turn.tenantId, () =>
+      deps.turns.get(turn.tenantId, turn.turnId),
+    );
+    return row === null || isFinalAcpTurnStatus(row.status);
+  }
+
   async function decide(entry: Entry) {
     entry.state = "resolving";
     try {
+      if (await turnIsOver(entry.request)) {
+        answer(entry, optionFor(entry.options, "reject_once"));
+        await endTurn(entry.request.turnId);
+        return;
+      }
       await inTenant(entry, () => resolve(entry));
     } catch (error) {
       if (entry.state === "resolving") entry.state = "retry";
@@ -1401,6 +1431,10 @@ export function createAcpPermissionBridge(
 
   /** A request reported again: the device reconnected while it still waits. */
   async function again(entry: Entry) {
+    if (await turnIsOver(entry.request)) {
+      await endTurn(entry.request.turnId);
+      return;
+    }
     if (entry.state === "unsent" || entry.state === "answered") {
       await resend(entry, true);
       return;
@@ -1458,6 +1492,11 @@ export function createAcpPermissionBridge(
     if (polling) return;
     polling = true;
     try {
+      // A turn ended where this server was not told (stopped while its computer was away). Before
+      // anything is sent: an answer still on its way to such a turn is not given any more.
+      for (const turn of [...watched.values()])
+        if (await turnIsOver(turn).catch(() => false))
+          await endTurn(turn.turnId);
       for (const entry of [...entries.values()]) {
         if (entry.state === "unsent") await resend(entry, false);
         else if (entry.state === "retry") await decide(entry);
@@ -1465,14 +1504,6 @@ export function createAcpPermissionBridge(
           const request = await standing(entry, entry.approvalId, false);
           if (request) await settle(entry, request);
         }
-      }
-      // A turn ended where this server was not told (stopped while its computer was away).
-      for (const turn of [...watched.values()]) {
-        const row = await runAsTenant(turn.tenantId, () =>
-          deps.turns.get(turn.tenantId, turn.turnId),
-        ).catch(() => undefined);
-        if (row === null || (row && isFinalAcpTurnStatus(row.status)))
-          await endTurn(turn.turnId);
       }
       // Answered (or refused) and nothing heard back: forgotten once their turn is.
       for (const entry of [...entries.values()])
@@ -1500,9 +1531,8 @@ export function createAcpPermissionBridge(
       const key = keyOf(request, requestId);
       const known = entries.get(key);
       if (known) {
-        // Reported first with no run to carry it, now by the run that follows the turn: its voice.
-        if (!known.request.say && request.say)
-          known.request = { ...known.request, say: request.say };
+        // By the run that follows the turn now: its voice, whoever had it before.
+        if (request.say) known.request = { ...known.request, say: request.say };
         await again(known).catch((error: unknown) =>
           log(
             `acp permissions: ${error instanceof Error ? error.message : String(error)}`,

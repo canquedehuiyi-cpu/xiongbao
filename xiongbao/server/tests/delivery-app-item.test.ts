@@ -254,6 +254,7 @@ describe("员工侧提示：汇总表写口径、用代码算", () => {
       board: {} as never,
       ownerUserId: "o",
       agentId: "a",
+      copies: undefined,
     });
     const text = deliver?.description ?? "";
     expect(text).toContain("recompute");

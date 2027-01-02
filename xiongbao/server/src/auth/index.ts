@@ -1,3 +1,7 @@
+import {
+  getCurrentAdapter,
+  runWithTransaction,
+} from "@better-auth/core/context";
 import { drizzleAdapter } from "@better-auth/drizzle-adapter";
 import { electron } from "@better-auth/electron";
 import { expo } from "@better-auth/expo";
@@ -7,7 +11,7 @@ import { LEGACY_NATIVE_APP_SCHEME } from "@xiongbao/shared/legacy-names";
 import { betterAuth, type DBAdapter } from "better-auth";
 import { APIError, createAuthMiddleware } from "better-auth/api";
 import { genericOAuth, okta } from "better-auth/plugins";
-import { and, eq, sql } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import { decodeJwt } from "jose";
 import { createEnterpriseStore } from "../admin/settings-store";
 import type { AuditEventInput, AuditStore } from "../audit";
@@ -17,6 +21,8 @@ import type { DeploymentConfig } from "../config";
 import type { Database } from "../db/client";
 import {
   accounts,
+  directoryClaims,
+  directoryStops,
   revokedAccess,
   scimConnectionBindings,
   scimGroupMembers,
@@ -58,9 +64,11 @@ import {
 } from "../xiongbao-account/session";
 import { markSession } from "../xiongbao-account/sign-in";
 import { denyListTable } from "./deny-list";
+import { createDirectoryClaims } from "./directory-claims";
 import { directoryRefusals } from "./directory-refusal";
 import {
   createDirectorySignIn,
+  DIRECTORY_AGAIN_MESSAGE,
   type DirectoryArrival,
   type DirectoryRefusal,
 } from "./directory-sign-in";
@@ -89,6 +97,13 @@ import {
   scimStatus,
   withDirectoryChanges,
 } from "./scim";
+import {
+  addressOf,
+  addressRule,
+  createSignInTries,
+  SIGN_IN_WAIT_CODE,
+  signInWaitMessage,
+} from "./sign-in-limits";
 import { signInPage } from "./sign-in-page";
 import { SIGN_UP_CLOSED_CODE, SIGN_UP_CLOSED_MESSAGE } from "./sign-up-closed";
 import { createSignUpGate, type SignUpArrival } from "./sign-up-gate";
@@ -115,6 +130,15 @@ const FORMER_LINK_REFUSAL = {
  */
 /** How long one uninvited account stays quiet in the audit after a row about it, where a program may keep asking. */
 const REFUSAL_AGAIN_MS = 3_600_000;
+/**
+ * Rows an hour that whoever finds the sign-in page can add to the trail by typing into it. Nobody can
+ * delete a row, so a flood must not fill the trail; past this, one row says the rest are not listed.
+ */
+const TYPED_ROWS = 200;
+const TYPED_ROWS_MS = 3_600_000;
+/** The cookie that gives a browser somebody signed in with before tries of its own (`sign-in-limits.ts`). */
+const KNOWN_BROWSER = "known_browser";
+const KNOWN_BROWSER_SECONDS = 180 * 24 * 3600;
 const NATIVE_APP_ORIGINS = ["xiongbao://", LEGACY_NATIVE_APP_SCHEME];
 
 export const SSO_REQUIRED_MESSAGE =
@@ -198,6 +222,27 @@ function passwordArrival(body: unknown): SignUpArrival {
     invitationCode:
       typeof invitation === "string" && invitation ? invitation : undefined,
   };
+}
+
+/** The address in a password request, as typed. */
+function typedEmail(body: unknown): string | undefined {
+  const { email } = (body ?? {}) as { email?: unknown };
+  return typeof email === "string" ? email : undefined;
+}
+
+/** What this browser was left with by the last sign-in here, when this server wrote it. */
+async function knownBrowser(context: {
+  context: {
+    createAuthCookie: (name: string) => { name: string };
+    secret: string;
+  };
+  getSignedCookie: (
+    name: string,
+    secret: string,
+  ) => Promise<string | false | null>;
+}): Promise<string | null> {
+  const { name } = context.context.createAuthCookie(KNOWN_BROWSER);
+  return (await context.getSignedCookie(name, context.context.secret)) || null;
 }
 
 export async function stampSignIn(
@@ -328,6 +373,8 @@ export function createAuth(
      * nothing to agree to.
      */
     legal?: LegalConsent;
+    /** Told once somebody has signed in, whichever way. Not waited for. */
+    signedIn?: (userId: string) => void;
   } = {},
 ) {
   const authConfig = config.auth;
@@ -355,7 +402,14 @@ export function createAuth(
       microsoft: authConfig.microsoft?.tenantId,
     },
   };
-  const scimPlugins = scimOptions(scimDeps);
+  const claims = createDirectoryClaims(
+    database,
+    scimStatus(process.env).connectionId,
+  );
+  const scimPlugins = scimOptions({
+    ...scimDeps,
+    claims,
+  });
   const adapterDatabase = scimPlugins
     ? withDirectoryChanges(database)
     : database;
@@ -481,6 +535,7 @@ export function createAuth(
           ...(authConfig.okta ? ["okta"] : []),
           ...addressVouchingProviders,
         ],
+        claims,
         onRefused: recordDirectoryRefusal,
       })
     : undefined;
@@ -515,13 +570,17 @@ export function createAuth(
     const key = { issuer, accountId };
     if (await internalAdapter.findAccountByKey(key)) return;
     try {
-      const userId = await adapter.transaction((database) =>
-        directory.personOf(arrival, database),
-      );
-      if (userId) {
-        await internalAdapter.createAccount({ ...key, providerId, userId });
-        return;
-      }
+      // In one transaction: once recognised, nobody else is given their entry before that shows here.
+      const joined = await runWithTransaction(adapter, async () => {
+        const userId = await directory.personOf(
+          arrival,
+          await getCurrentAdapter(adapter),
+        );
+        if (userId)
+          await internalAdapter.createAccount({ ...key, providerId, userId });
+        return userId;
+      });
+      if (joined) return;
     } catch (error) {
       // Said here because the refusal itself will not say why.
       console.error(
@@ -580,7 +639,9 @@ export function createAuth(
     /*
      * SCIM 2.0 at /api/auth/scim/v2, only when SCIM_BEARER_TOKEN is set. See scim.ts.
      */
-    ...(scimPlugins ? [scim(scimPlugins.options), scimPlugins.recorder] : []),
+    ...(scimPlugins
+      ? [scim(scimPlugins.options), scimPlugins.catchUp, scimPlugins.recorder]
+      : []),
     ...(refusals ? [refusals.plugin, denyListTable] : []),
     ...(config.xiongbaoAccount ? [accountSignInPlugin()] : []),
     electron({ clientID: "xiongbao-desktop", codeExpiresIn: 120 }),
@@ -670,25 +731,51 @@ export function createAuth(
     return false;
   };
 
-  /** The one refusal for a sign-up nobody let in, said the same whether or not the address has an account. */
-  const recordSignUpRefusal = async (arrival: SignUpArrival) => {
-    if (refusedLately(arrival)) return;
+  let typed = { rows: 0, until: 0 };
+  /** A refusal of something anybody can type: {@link TYPED_ROWS} an hour, and a word when that is used up. */
+  const recordTyped = async (
+    email: string | undefined,
+    refusal: Record<string, unknown>,
+  ) => {
+    const now = Date.now();
+    if (now >= typed.until) typed = { rows: 0, until: now + TYPED_ROWS_MS };
+    typed.rows += 1;
+    if (typed.rows > TYPED_ROWS) return;
+    const { until } = typed;
+    const last = typed.rows === TYPED_ROWS;
     await record(auditStore, {
       eventType: "session.refused",
       targetType: "person",
       payload: {
         // Typed by anybody, before anything has checked it: a row nobody can delete holds no more of it
         // than an address can be long.
-        email:
-          arrival.email && arrival.email.length <= 254
-            ? arrival.email
-            : undefined,
-        provider: arrival.providerId ?? arrival.method,
-        reason:
-          "public sign-up is closed, and this address was not invited or arrived without its invitation",
+        email: email && email.length <= 254 ? email : undefined,
+        ...refusal,
       },
     });
+    if (last)
+      await record(auditStore, {
+        eventType: "session.refused",
+        targetType: "person",
+        payload: {
+          refusal: "more_not_listed",
+          until: new Date(until).toISOString(),
+          reason: `${TYPED_ROWS} sign-ins and sign-ups were refused within an hour; more of them before this time are not listed`,
+        },
+      });
   };
+
+  /** The one refusal for a sign-up nobody let in, said the same whether or not the address has an account. */
+  const recordSignUpRefusal = async (arrival: SignUpArrival) => {
+    if (refusedLately(arrival)) return;
+    await recordTyped(arrival.email, {
+      provider: arrival.providerId ?? arrival.method,
+      reason:
+        "public sign-up is closed, and this address was not invited or arrived without its invitation",
+    });
+  };
+
+  const signInTries = createSignInTries(database, config.keyEncryptionKey);
 
   const auth = betterAuth({
     hooks: {
@@ -698,6 +785,31 @@ export function createAuth(
        * sign-up would still tell anybody which addresses have accounts here.
        */
       before: createAuthMiddleware(async (context) => {
+        if (context.path === "/sign-in/email") {
+          const email = typedEmail(context.body);
+          if (email === undefined) return;
+          const wait = await signInTries.count(
+            email,
+            await knownBrowser(context),
+          );
+          if (!wait) return;
+          if (wait.first)
+            await recordTyped(email, {
+              provider: "password",
+              ...addressOf(context.headers),
+              refusal: "too_many_tries",
+              reason:
+                "too many wrong passwords in a row for this address; until the wait is over it can only be signed in to from a browser used before",
+            });
+          throw new APIError(
+            "TOO_MANY_REQUESTS",
+            {
+              code: SIGN_IN_WAIT_CODE,
+              message: signInWaitMessage(wait.waitMs),
+            },
+            { "retry-after": String(Math.ceil(wait.waitMs / 1000)) },
+          );
+        }
         if (context.path !== "/sign-up/email") return;
         const arrival = passwordArrival(context.body);
         if (!(await signUpGate.admit(arrival)).allowed) {
@@ -715,6 +827,38 @@ export function createAuth(
           throw new APIError("BAD_REQUEST", {
             code: "legal_consent_required",
             message: refusal,
+          });
+      }),
+      after: createAuthMiddleware(async (context) => {
+        if (!isPasswordPath(context)) return;
+        const email = typedEmail(context.body);
+        if (email === undefined) return;
+        if (context.context.newSession) {
+          if (context.path === "/sign-in/email")
+            await signInTries.forget(email, await knownBrowser(context));
+          const { name, attributes } = context.context.createAuthCookie(
+            KNOWN_BROWSER,
+            { maxAge: KNOWN_BROWSER_SECONDS },
+          );
+          await context.setSignedCookie(
+            name,
+            signInTries.browserCookie(email),
+            context.context.secret,
+            attributes,
+          );
+          return;
+        }
+        const { returned } = context.context;
+        if (
+          context.path === "/sign-in/email" &&
+          returned instanceof APIError &&
+          returned.status === "UNAUTHORIZED"
+        )
+          await recordTyped(email, {
+            provider: "password",
+            ...addressOf(context.headers),
+            refusal: "wrong_password",
+            reason: "wrong password, or nobody here has this address",
           });
       }),
     },
@@ -780,10 +924,14 @@ export function createAuth(
             email: typeof user.email === "string" ? user.email : undefined,
           };
           const known = source.action === "sign-in";
-          const refusal = await (known ? directory.stopped : directory.refusal)(
-            arrival,
-            (await storage()).adapter,
-          );
+          const { adapter } = await storage();
+          const refusal = known
+            ? await directory.stopped(
+                arrival,
+                adapter,
+                typeof user.id === "string" ? user.id : undefined,
+              )
+            : await directory.refusal(arrival, adapter);
           if (refusal) {
             // The company's own were recorded when the account was looked for, before this.
             if (known || (providerId !== "okta" && providerId !== "microsoft"))
@@ -855,9 +1003,24 @@ export function createAuth(
         };
       },
     },
+    /*
+     * Better Auth reads a hundred rows when a query names no limit, and does not say that it left some
+     * out. The SCIM plugin names none where it reads a group's members and people's memberships, so
+     * people past the hundredth row lost groups they are in, or kept one that was deleted.
+     */
+    advanced: { database: { defaultFindManyLimit: 100_000 } },
     baseURL: authConfig.baseUrl,
+    /*
+     * Nothing here takes a sign-in off an account or joins one to it on request. Left open, somebody in
+     * an account that is not theirs could take the owner's off, or their own, by which what they set
+     * up there is told from the owner's when they are put out (`directory-eviction.ts`).
+     */
+    disabledPaths: ["/unlink-account", "/link-social"],
     onAPIError: { errorURL: signInPage(config, authConfig.baseUrl) },
     secret: authConfig.secret,
+    rateLimit: {
+      customRules: { "/**": (request, rule) => addressRule(request, rule) },
+    },
     trustedOrigins: [
       ...authConfig.trustedOrigins,
       ...(nativeApp ? NATIVE_APP_ORIGINS : []),
@@ -883,6 +1046,9 @@ export function createAuth(
           scimIdentityTombstones,
           scimSubjects,
           scimUsers,
+          directoryStops,
+          // Read inside its transactions, as is the deny list below.
+          directoryClaims,
           scimProjectionGrants,
           scimGroups,
           scimGroupMembers,
@@ -975,31 +1141,33 @@ export function createAuth(
            * a password by whoever typed the address first; linking would hand the real person's
            * provider sign-in the squatter's account and leave the squatter's password working. A
            * row whose address nobody verified and which holds a password is therefore not joined:
-           * the person signs in with the password they set, or an administrator removes the row.
+           * the person signs in with the password they set, or an administrator removes the row, or
+           * confirms whose it is when the company's directory asks (`directory-claims.ts`).
            */
           before: async (account) => {
             if (account.providerId === "credential") return;
-            const [holder] = await database
-              .select({
-                email: users.email,
-                emailVerified: users.emailVerified,
-              })
-              .from(users)
-              .where(eq(users.id, account.userId))
-              .limit(1);
+            // Where it is being written: a second connection, asked for with one in hand, may never come.
+            const { adapter } = await storage();
+            const rows = await getCurrentAdapter(adapter);
+            const holder = await rows.findOne<{
+              email: string;
+              emailVerified: boolean;
+            }>({
+              model: "user",
+              where: [{ field: "id", value: account.userId }],
+            });
             if (!holder || holder.emailVerified === true) return;
-            const [password] = await database
-              .select({ id: accounts.id })
-              .from(accounts)
-              .where(
-                and(
-                  eq(accounts.userId, account.userId),
-                  eq(accounts.providerId, "credential"),
-                ),
-              )
-              .limit(1);
+            const password = await rows.findOne({
+              model: "account",
+              where: [
+                { field: "userId", value: account.userId },
+                { field: "providerId", value: "credential" },
+              ],
+            });
             if (!password) return;
-            await record(auditStore, {
+            // Unless an administrator has made sure of who that is, and this is the sign-in they meant.
+            if (await directory?.confirmed(account, rows)) return;
+            const recorded = record(auditStore, {
               eventType: "session.refused",
               targetType: "person",
               targetId: account.userId,
@@ -1010,6 +1178,8 @@ export function createAuth(
                   "an unverified password account already holds this address; the provider was not linked to it",
               },
             });
+            // That is a second connection too, and stays on the trail although this is rolled back.
+            if (rows === adapter) await recorded;
             throw new APIError("FORBIDDEN", {
               message: LINK_REFUSAL_MESSAGE,
             });
@@ -1259,6 +1429,10 @@ export function createAuth(
               });
             }
 
+            if (directory && (await claims.overtaken(session)))
+              throw new APIError("FORBIDDEN", {
+                message: DIRECTORY_AGAIN_MESSAGE,
+              });
             const by = isAccountSignIn()
               ? "xiongbao"
               : await desktopSignIn(database, context);
@@ -1325,6 +1499,7 @@ export function createAuth(
               },
               session.userId,
             );
+            options.signedIn?.(session.userId);
           },
         },
       },
@@ -1336,17 +1511,19 @@ export function createAuth(
   return Object.assign(auth, {
     /**
      * Whether the company's directory has stopped the person a provider set in the environment calls
-     * `personId`. For whoever takes that provider's word outside a sign-in here (`entra.ts`).
+     * `personId`, or this account is not theirs. For whoever takes that provider's word outside a sign-in here (`entra.ts`).
      */
     async directoryStopped(
       providerId: string,
       personId: string,
+      userId: string,
     ): Promise<boolean> {
       if (!directory) return false;
       const { adapter } = await storage();
       const refusal = await directory.stopped(
         { via: "oauth", providerId, personId, email: undefined },
         adapter,
+        userId,
       );
       return refusal !== undefined;
     },

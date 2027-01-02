@@ -1,11 +1,13 @@
 import type { Message } from "@ag-ui/client";
 import {
   type ApprovalContinuation,
+  ApprovalRefusedError,
   withApprovalContext,
 } from "../approvals/types";
 import type { AuditInitiator } from "../audit";
 import { HeadlessToolSuspension } from "../computer/headless-tools";
-import { GROUP_RUN_PREFIX } from "./initiator";
+import { PluginRefusedError } from "../plugins/store-types";
+import { GROUP_RUN_PREFIX, stepThreadId } from "./initiator";
 import type { StepResult } from "./store";
 
 /**
@@ -112,7 +114,7 @@ export type ActionStepDependencies = {
     botId: string;
     actorId: string;
     initiator: AuditInitiator;
-  }): Promise<{ text: string; isError: boolean }>;
+  }): Promise<{ text: string; isError: boolean; outcomeUnknown?: true }>;
   /** One audit row for a refusal before `callTool` (which writes its own rows). */
   audit?(event: {
     tool: string;
@@ -145,6 +147,22 @@ function message(error: unknown): string {
   const text = error instanceof Error ? error.message : String(error);
   return (text.split("\n")[0] ?? "").slice(0, 400);
 }
+
+/** 发出去了，没有得到能读懂的答复：说「没有执行」，会让人从这一步再来一遍。 */
+const MAY_HAVE_RUN =
+  "没有答复，可能已经执行了（请先看看，再决定要不要从这一步重来）";
+
+/** 还没有调用就被我们自己挡下了。 */
+const turnedAway = (error: unknown): boolean =>
+  error instanceof PluginRefusedError || error instanceof ApprovalRefusedError;
+
+/** 一步没做成的原因里，是调用过以后的：应用自己报的失败，或者没有答复。 */
+export const answeredByApp = (error: string): boolean =>
+  /^工具 \S+ (?:报告失败|没有答复)/.test(error);
+
+/** 一步没做成的原因里，是我们自己挡下的、根本没有调用的那些。应用说的不算，不管里面写了什么。 */
+export const turnedAwayUncalled = (error: string): boolean =>
+  /没有执行/.test(error) && !answeredByApp(error);
 
 export function createActionStepRunner(
   deps: ActionStepDependencies,
@@ -211,7 +229,7 @@ export function createActionStepRunner(
      */
     const continuation: ApprovalContinuation = {
       runId: input.stepRunRef,
-      threadId: `group-run-${input.stepRunRef}`,
+      threadId: stepThreadId(input.stepRunRef),
       toolCallId: input.stepId,
       toolName: input.tool,
       args: filled.args,
@@ -234,7 +252,7 @@ export function createActionStepRunner(
       if (result.isError)
         return {
           status: "failed",
-          error: `工具 ${input.tool} 报告失败：${result.text.slice(0, 400)}`,
+          error: `工具 ${input.tool} ${result.outcomeUnknown ? MAY_HAVE_RUN : "报告失败"}：${result.text.slice(0, 400)}`,
         };
       return { status: "done", output: result.text };
     } catch (error) {
@@ -251,7 +269,7 @@ export function createActionStepRunner(
       }
       return {
         status: "failed",
-        error: `工具 ${input.tool} 没有执行：${message(error)}`,
+        error: `工具 ${input.tool} ${turnedAway(error) ? "没有执行" : MAY_HAVE_RUN}：${message(error)}`,
       };
     }
   };

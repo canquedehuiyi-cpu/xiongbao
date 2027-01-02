@@ -12,6 +12,7 @@ import {
   or,
   sql,
 } from "drizzle-orm";
+import { askedForIn } from "../agents/hop-of-run";
 import type { Database } from "../db/client";
 import {
   groupBotThreads,
@@ -21,6 +22,9 @@ import {
   threadRunEvents,
 } from "../db/schema";
 import { runAsTenant } from "../tenant/context";
+import { reasonsOfWork } from "../tenant/void-actions";
+import { VOIDED_REASON } from "../tenant/voided";
+import { workOf } from "../threads/stopped-runs";
 import {
   canReview,
   endedAtCut,
@@ -29,12 +33,18 @@ import {
 } from "../xiongbao-account/sign-in";
 import {
   ACCOUNT_CUT,
+  askedLineGone,
+  askedOnCardFace,
+  askedRoundOver,
   CARD_CUT_REASON,
+  cutLineGone,
   cutOnCardFace,
   heldSinceCut,
   holdCards,
   holdUnseen,
   ROUND_CUT,
+  voidedRound,
+  withoutVoid,
 } from "./account-cut";
 import { type DueRefusal, readDueTime } from "./due-time";
 import { appendTaskEvent, type TaskEventActor } from "./events";
@@ -66,6 +76,14 @@ export const RETURN_CLAIM_MS = 2 * 60_000;
 const PROGRESS_CHARS = 60;
 /** How long `last_error` may be: one sentence, not a stack trace. */
 const ERROR_CHARS = 200;
+/** On a card that a round took on and broke off before it had begun. */
+const NOT_BEGUN_ON_CARD = "员工接下以后出错停了，还没开始做，什么都没有改动。";
+/** 同上，这段对话里更早动过手：那是不是这件活，只能看话，所以不说什么都没有改动（`work-began.ts`）。 */
+const NOT_BEGUN_THIS_ON_CARD =
+  "员工接下以后出错停了，这次交代的还没开始做；以前做过的不用再交代。";
+/** 同上，停下来等本人的时候另外动过手：可能就是这件活，他换了个办法叫员工做的。 */
+const NOT_BEGUN_ACTED_MEANWHILE =
+  "员工接下以后出错停了；停下来等你的时候，它可能另外动过手，请先看看做到哪了，再决定要不要重新交代。";
 /** Said when a round failed without a message of its own. */
 const UNNAMED_FAILURE = "这一轮出错了";
 
@@ -104,6 +122,7 @@ export type Delivery = {
    * or a question raised in the round (filed under the run id) parks this card. The round's own
    * history line is written by {@link Delivery.runEnded}, with its run id. A round the column still
    * names, which never reported its end, is replaced and logged `run_failed {reason: "superseded"}`.
+   * A card held since its person's account was disabled says so no longer: somebody is at it again.
    * False when nothing was hung: the card is not followed and open, or `keepIfRunning` kept the round
    * it names.
    */
@@ -121,9 +140,20 @@ export type Delivery = {
   ): Promise<boolean>;
   /**
    * Take back an `attachRun` of a round that then did not start: `active_run_ref` is cleared while it
-   * still names `runId`. Nothing is written to the history; the round never ran.
+   * still names `runId`. Nothing is written to the history; the round never ran. A card that was held
+   * says so again.
    */
   detachRun(tenantId: string, taskId: string, runId: string): Promise<void>;
+  /**
+   * A round of a followed card waits for its computer: a card held where it was (`holdAskedCard`) no longer
+   * tells its person to ask for one.
+   */
+  roundQueued(tenantId: string, taskId: string): Promise<void>;
+  /**
+   * What this round took on as its person's account was disabled and let back, unseen by the restore that
+   * holds every followed card (`tenant/void-waiting.ts`), is held as those are.
+   */
+  holdTakenOn(tenantId: string, runId: string): Promise<void>;
   /**
    * A round on the card ended. The card's status is not moved: a round ending is not a delivery
    * (`deliver_task` is), and a round failing is not the work failing (spec §3). A failure records
@@ -144,10 +174,27 @@ export type Delivery = {
     round: {
       runId: string;
       failed: boolean;
+      /**
+       * What the work goes by when that is not this run: a turn that carries another on is a run of its own,
+       * and what the first one was allowed to do is filed under this (`lastRounds`, tenant/void-waiting.ts).
+       */
+      workRef?: string;
       error?: string;
       firstSentence?: string;
+      /** It had said everything before its person's account was disabled: it ended, though its card is held. */
+      inTime?: boolean;
       /** The round's events, when the caller has them: the last of them may not be stored yet. */
       events?: readonly BaseEvent[];
+      /**
+       * It took this card on and broke before it had begun, and its person is told so and asked to hand
+       * the work out anew (`passwords/resume.ts`): a card of the coworker's own making is closed as not
+       * done and not followed any more, or the work would be chased on it as well.
+       */
+      notBegun?: boolean;
+      /** With `notBegun`: something was done in this conversation before they said this. */
+      earlier?: boolean;
+      /** With `notBegun`: something was done in it while this waited for its person. */
+      meanwhile?: boolean;
     },
   ): Promise<void>;
   /**
@@ -260,7 +307,14 @@ export type Delivery = {
       threadId: string;
       cardRef?: string;
     },
-  ): Promise<(RunCard & { dueReported: boolean }) | null>;
+  ): Promise<
+    | (RunCard & {
+        dueReported: boolean;
+        createdAt: Date;
+        runRef: string | null;
+      })
+    | null
+  >;
   /**
    * The due time an external employee said in its reply (「预计 16:00」, spec §9), the first one only:
    * on an accepted, open followed card that has no reported time yet, `due_reported` becomes true,
@@ -290,6 +344,8 @@ export type Delivery = {
       agentId: string;
       actor: TaskEventActor;
       deliverable: DeliverableRef;
+      /** Also when a later round has the card by now: work done on its own computer goes on behind its run. */
+      behindItsRun?: true;
       /**
        * The computer the hand-in's files and programs are on (`computerKeyText` of the seat the server
        * works out for the coworker and the card's person), kept on the card as `deliverable_ref.seat`
@@ -422,6 +478,8 @@ export type Delivery = {
     threadRef: string | null;
     agentId: string | null;
     runId: string | null;
+    /** The run the work began with: an external employee may be at it still, with no round on the card. */
+    runRef: string | null;
   } | null>;
   /**
    * The person's answer to the coworker's 延期申请 (`POST /api/tasks/:id/extension`), only while the
@@ -516,8 +574,12 @@ export type Delivery = {
           agentId: string | null;
           threadRef: string | null;
           runId: string | null;
+          /** As in `cancelTask`. */
+          runRef: string | null;
         };
         title: string;
+        /** As `askedOn` has it. */
+        asked: string | null;
         criteria: string | null;
         deliverable: DeliverableRef | null;
         /** The first coworker's latest progress line. */
@@ -547,6 +609,7 @@ export type Delivery = {
   ): Promise<{
     pendingAt: Date;
     title: string;
+    asked: string | null;
     criteria: string | null;
     deliverable: DeliverableRef | null;
     progress: string | null;
@@ -655,6 +718,8 @@ export function createDelivery(database: Database): Delivery {
             criteria: tasks.criteria,
             parentTaskId: tasks.parentTaskId,
             dueReported: tasks.dueReported,
+            createdAt: tasks.createdAt,
+            runRef: tasks.runRef,
           })
           .from(tasks)
           .where(
@@ -748,6 +813,8 @@ export function createDelivery(database: Database): Delivery {
                 ) then ${tasks.criteria} else ${input.criteria} end`,
               ...(input.title ? { title: input.title.slice(0, 200) } : {}),
               activeRunRef: input.runId,
+              // An external employee's round reaches the card here and nowhere else: as in `attachRun`.
+              lastError: withoutVoid,
               updatedAt: now,
             })
             .where(
@@ -810,7 +877,14 @@ export function createDelivery(database: Database): Delivery {
                 inArray(tasks.status, ["running", "awaiting_review"]),
                 // The card's coworker, in the card's round: not one the work was taken from.
                 eq(tasks.executorAgentId, input.agentId),
-                eq(tasks.activeRunRef, input.runId),
+                or(
+                  eq(tasks.activeRunRef, input.runId),
+                  ...(input.behindItsRun
+                    ? [
+                        sql`exists (select 1 from ${taskEvents} where ${taskEvents.tenantId} = ${tenantId} and ${taskEvents.taskId} = ${taskId} and ${taskEvents.detail}->>'runId' = ${input.runId})`,
+                      ]
+                    : []),
+                ),
               ),
             )
             .for("update");
@@ -832,13 +906,19 @@ export function createDelivery(database: Database): Delivery {
               updatedAt: new Date(),
             })
             .where(and(eq(tasks.tenantId, tenantId), eq(tasks.id, taskId)));
+          const work = workOf(input.runId);
           await appendTaskEvent(transaction, {
             id: input.eventId,
             tenantId,
             taskId,
             kind: "delivered",
             actor: input.actor,
-            detail: { runId: input.runId, deliverable: input.deliverable },
+            detail: {
+              runId: input.runId,
+              // Carried on after a wait, it has a run of its own: whose work it is, is asked for by this.
+              ...(work && work !== input.runId ? { workRef: work } : {}),
+              deliverable: input.deliverable,
+            },
           });
           return merged;
         }),
@@ -934,7 +1014,11 @@ export function createDelivery(database: Database): Delivery {
             return false;
           await transaction
             .update(tasks)
-            .set({ activeRunRef: runId, updatedAt: new Date() })
+            .set({
+              activeRunRef: runId,
+              lastError: withoutVoid,
+              updatedAt: new Date(),
+            })
             .where(and(eq(tasks.tenantId, tenantId), eq(tasks.id, taskId)));
           /*
            * A round still named here never reported its end -- its process died, or a newer turn on the
@@ -953,11 +1037,25 @@ export function createDelivery(database: Database): Delivery {
         }),
       ),
 
-    detachRun: (tenantId, taskId, runId) =>
+    roundQueued: (tenantId, taskId) =>
       runAsTenant(tenantId, async () => {
         await database
           .update(tasks)
-          .set({ activeRunRef: null, updatedAt: new Date() })
+          .set({ lastError: askedLineGone })
+          .where(and(eq(tasks.tenantId, tenantId), eq(tasks.id, taskId)));
+      }),
+
+    detachRun: (tenantId, taskId, runId) =>
+      runAsTenant(tenantId, async () => {
+        // Cleared when it was attached (`withoutVoid`), and this round did not go on with it after all.
+        const held = await voidedRound(database, tenantId, taskId);
+        await database
+          .update(tasks)
+          .set({
+            activeRunRef: null,
+            lastError: sql`coalesce(${tasks.lastError}, ${held})`,
+            updatedAt: new Date(),
+          })
           .where(
             and(
               eq(tasks.tenantId, tenantId),
@@ -967,6 +1065,29 @@ export function createDelivery(database: Database): Delivery {
           );
       }),
 
+    holdTakenOn: (tenantId, runId) =>
+      runAsTenant(tenantId, () =>
+        database.transaction(async (transaction) => {
+          const cards = await transaction
+            .select({ id: tasks.id })
+            .from(tasks)
+            .where(
+              and(
+                eq(tasks.tenantId, tenantId),
+                eq(tasks.activeRunRef, runId),
+                eq(tasks.tracked, true),
+              ),
+            )
+            .for("update");
+          if (cards.length === 0) return;
+          const why =
+            (await reasonsOfWork(transaction, tenantId, [runId])).get(runId) ??
+            VOIDED_REASON;
+          for (const { id } of cards)
+            await holdUnseen(transaction, tenantId, id, runId, why);
+        }),
+      ),
+
     runEnded: async (tenantId, taskId, round) => {
       // 只有熊宝账号这一种登录的，整个人都停了，没有原来的登录来看过：不停在这里等，恢复以后照常接着做。
       const endedByCut =
@@ -974,33 +1095,80 @@ export function createDelivery(database: Database): Delivery {
         (await canReview(database, tenantId));
       return runAsTenant(tenantId, () =>
         database.transaction(async (transaction) => {
-          // 断开时停下的：卡上写断开的原因，等本人看过再接着做。赶在停下以前自己说完的，照实记说完了，卡一样等着。
-          const cut =
-            endedByCut &&
-            ((await heldSinceCut(transaction, tenantId, taskId)) ||
-              (await holdUnseen(transaction, tenantId, taskId, round.runId)));
-          const error = !round.failed
-            ? null
-            : cut
-              ? CARD_CUT_REASON
-              : (round.error?.trim() || UNNAMED_FAILURE).slice(0, ERROR_CHARS);
           /*
            * The row first, locked: two ends of the same round (the runner's and an entry's own, for a
            * card taken on mid-turn) queue here, and the second one's check below then sees the lines the
-           * first wrote. For a card nobody follows this matches nothing, which is what most turns are.
+           * first wrote. So does a restore that is just holding the card: asked before it, whether the card is
+           * held would be answered as it was. For a card nobody follows this matches nothing, which is what
+           * most turns are.
            */
           const [open] = await transaction
-            .select({ id: tasks.id })
+            .select({ status: tasks.status })
             .from(tasks)
             .where(openTracked(tenantId, taskId))
             .for("update");
           if (!open) return;
+          const held = await voidedRound(
+            transaction,
+            tenantId,
+            taskId,
+            round.runId,
+          );
+          const voided = round.inTime && !round.failed ? null : held;
+          // 断开时停下的：卡上写断开的原因，等本人看过再接着做。赶在停下以前自己说完的，照实记说完了，卡一样等着。
+          const cut =
+            held !== null ||
+            (endedByCut &&
+              ((await heldSinceCut(transaction, tenantId, taskId)) ||
+                (await holdUnseen(
+                  transaction,
+                  tenantId,
+                  taskId,
+                  round.runId,
+                ))));
+          const broke =
+            voided ??
+            (!round.failed
+              ? null
+              : cut
+                ? CARD_CUT_REASON
+                : (round.error?.trim() || UNNAMED_FAILURE).slice(
+                    0,
+                    ERROR_CHARS,
+                  ));
+          // One the person sent out to be followed stays followed, and so does one that waits on them.
+          const notBegun =
+            broke !== null &&
+            !cut &&
+            round.notBegun === true &&
+            open.status === "running" &&
+            !(await wasDispatched(transaction, tenantId, taskId));
+          const error = !notBegun
+            ? broke
+            : round.meanwhile
+              ? NOT_BEGUN_ACTED_MEANWHILE
+              : round.earlier
+                ? NOT_BEGUN_THIS_ON_CARD
+                : NOT_BEGUN_ON_CARD;
+          // The round a colleague's cut let go on to its end: the card stops here now.
+          const lastRound =
+            error === null &&
+            (await askedRoundOver(transaction, tenantId, taskId, round.runId));
           // The card is followed and open, and this run has not already been recorded on it.
           const [card] = await transaction
             .update(tasks)
             .set({
               // Handed in, or waiting on the person, it waits for them as any other does.
-              lastError: cut ? cutOnCardFace(null) : error,
+              lastError:
+                held ??
+                (cut
+                  ? cutOnCardFace(null)
+                  : lastRound
+                    ? askedOnCardFace(null)
+                    : error),
+              ...(notBegun
+                ? { status: "failed" as const, tracked: false }
+                : {}),
               // The round is over; a later round of the card writes its own.
               activeRunRef: sql`case when ${tasks.activeRunRef} = ${round.runId} then null else ${tasks.activeRunRef} end`,
               updatedAt: new Date(),
@@ -1030,6 +1198,11 @@ export function createDelivery(database: Database): Delivery {
               actor: card.agentId ? `agent:${card.agentId}` : "system",
               detail: { runId: round.runId, text: sentence },
             });
+          const { runId, workRef } = round;
+          const of = {
+            runId,
+            ...(workRef && workRef !== runId ? { workRef } : {}),
+          };
           await appendTaskEvent(transaction, {
             tenantId,
             taskId,
@@ -1038,11 +1211,11 @@ export function createDelivery(database: Database): Delivery {
             detail:
               error === null
                 ? {
-                    runId: round.runId,
-                    ...(cut ? { reason: ACCOUNT_CUT } : {}),
+                    ...of,
+                    ...(cut || lastRound ? { reason: ACCOUNT_CUT } : {}),
                   }
                 : {
-                    runId: round.runId,
+                    ...of,
                     ...(cut
                       ? {
                           reason: ACCOUNT_CUT,
@@ -1052,7 +1225,8 @@ export function createDelivery(database: Database): Delivery {
                       : { error }),
                   },
           });
-          if (error === null) return;
+          // Nothing of a round that never began is there to go on from.
+          if (error === null || notBegun) return;
           /*
            * What the next round is told about this one: the round's events, read without a model.
            * Optional, unlike the lines above: built and written in a savepoint of its own, so a hand-over
@@ -1200,6 +1374,7 @@ export function createDelivery(database: Database): Delivery {
             .select({
               tracked: tasks.tracked,
               status: tasks.status,
+              source: tasks.source,
               channelRef: tasks.channelRef,
               executorAgentId: tasks.executorAgentId,
               runRef: tasks.runRef,
@@ -1227,6 +1402,16 @@ export function createDelivery(database: Database): Delivery {
               ? card.runRef
               : null;
           if (live) roundOnCard(live, tenantId, taskId);
+          // Handed over, it was given in another conversation than the one its rounds are on from here.
+          const asked =
+            card.source === "handoff" && card.runRef
+              ? await askedForIn(
+                  transaction,
+                  tenantId,
+                  card.executorAgentId,
+                  card.runRef,
+                )
+              : null;
           await transaction
             .update(tasks)
             .set({
@@ -1247,9 +1432,14 @@ export function createDelivery(database: Database): Delivery {
             taskId,
             kind: "dispatched",
             actor,
-            detail: { via: "track", ...(threadRef ? { threadRef } : {}) },
+            detail: {
+              via: "track",
+              ...(threadRef ? { threadRef } : {}),
+              ...(asked ? { asked } : {}),
+            },
           });
-          if (held) await holdCards(transaction, tenantId, taskId);
+          if (held)
+            await holdCards(transaction, tenantId, { onlyTask: taskId });
           return { ok: true, threadRef } as const;
         }),
       ),
@@ -1376,6 +1566,7 @@ export function createDelivery(database: Database): Delivery {
               threadRef: tasks.threadRef,
               agentId: tasks.executorAgentId,
               runId: tasks.activeRunRef,
+              runRef: tasks.runRef,
             })
             .from(tasks)
             .where(openTracked(tenantId, taskId))
@@ -1387,8 +1578,7 @@ export function createDelivery(database: Database): Delivery {
             .set({
               status: "cancelled",
               activeRunRef: null,
-              // 断开时留的「点再催就接着做」，取消了就不再作数。
-              lastError: sql`nullif(${tasks.lastError}, ${CARD_CUT_REASON})`,
+              lastError: cutLineGone,
               updatedAt: new Date(),
             })
             .where(and(eq(tasks.tenantId, tenantId), eq(tasks.id, taskId)));
@@ -1573,6 +1763,7 @@ export function createDelivery(database: Database): Delivery {
               threadRef: tasks.threadRef,
               channelRef: tasks.channelRef,
               runId: tasks.activeRunRef,
+              runRef: tasks.runRef,
               status: tasks.status,
               title: tasks.title,
               criteria: tasks.criteria,
@@ -1674,8 +1865,10 @@ export function createDelivery(database: Database): Delivery {
               agentId: card.agentId,
               threadRef: card.threadRef,
               runId: card.runId,
+              runRef: card.runRef,
             },
             title: card.title,
+            asked: await askedOn(transaction, tenantId, taskId),
             criteria: card.criteria,
             deliverable: isDeliverableRef(card.deliverableRef)
               ? card.deliverableRef
@@ -1719,6 +1912,7 @@ export function createDelivery(database: Database): Delivery {
         return {
           pendingAt: card.pendingAt,
           title: card.title,
+          asked: await askedOn(database, tenantId, taskId),
           criteria: card.criteria,
           deliverable: isDeliverableRef(card.deliverableRef)
             ? card.deliverableRef
@@ -1754,6 +1948,7 @@ export function createDelivery(database: Database): Delivery {
             .update(tasks)
             .set({
               nudges: sql`${tasks.nudges} + 1`,
+              lastError: cutLineGone,
               lastNudgedAt: input.at,
               nudgedCount: sql`case when ${tasks.nudgedOn} = ${input.day}::date then ${tasks.nudgedCount} + 1 else 1 end`,
               nudgedOn: input.day,
@@ -1868,9 +2063,11 @@ async function reviewTrackedCard(
  * link, file path or line not twice.
  */
 export function mergeDeliverables(
-  held: DeliverableRef | undefined,
+  before: DeliverableRef | undefined,
   added: DeliverableRef,
 ): DeliverableRef {
+  // 「只答了一段话，还没有做完」 said of an earlier turn is no longer so.
+  const held = before?.wordsOnly ? undefined : before;
   const unique = <T>(items: T[], key: (item: T) => string) => {
     const seen = new Set<string>();
     return items.filter((item) => {
@@ -1880,7 +2077,9 @@ export function mergeDeliverables(
       return true;
     });
   };
-  const both = <K extends Exclude<keyof DeliverableRef, "kind">>(key: K) =>
+  const both = <K extends Exclude<keyof DeliverableRef, "kind" | "wordsOnly">>(
+    key: K,
+  ) =>
     [...(held?.[key] ?? []), ...(added[key] ?? [])] as NonNullable<
       DeliverableRef[K]
     >;
@@ -1931,6 +2130,13 @@ export function mergeDeliverables(
   // 「已核算」 or 「核算不一致」 was about contents that may have changed since. Other files keep
   // their lines, once per file and kind.
   const redelivered = new Set(added.workspaceFiles ?? []);
+  // The same for the copy kept of it: a file handed in again that could not be read this time has none,
+  // rather than the earlier hand-in's.
+  const keptFiles = [
+    ...(held?.keptFiles ?? []).filter((file) => !redelivered.has(file.path)),
+    ...(added.keptFiles ?? []),
+  ];
+  if (keptFiles.length) merged.keptFiles = keptFiles;
   const fileChecks = [
     ...new Map(
       [
@@ -2071,6 +2277,26 @@ async function storedRunEvents(
   );
 }
 
+/** Whether its person sent the card out to be followed, rather than a coworker taking it on. */
+async function wasDispatched(
+  database: Pick<Database, "select">,
+  tenantId: string,
+  taskId: string,
+): Promise<boolean> {
+  const [line] = await database
+    .select({ id: taskEvents.id })
+    .from(taskEvents)
+    .where(
+      and(
+        eq(taskEvents.tenantId, tenantId),
+        eq(taskEvents.taskId, taskId),
+        eq(taskEvents.kind, "dispatched"),
+      ),
+    )
+    .limit(1);
+  return line !== undefined;
+}
+
 /** The card's latest progress line (at or before `until`, when given): its words, or null. */
 async function latestProgress(
   database: Pick<Database, "select">,
@@ -2093,6 +2319,30 @@ async function latestProgress(
     .limit(1);
   const said = latest?.detail.text;
   return typeof said === "string" && said.trim() ? said : null;
+}
+
+/**
+ * What a followed card's work was asked for in full, where that was handed over by another coworker: kept as the
+ * card was followed (`track`), for the rounds of the card are on another conversation than the one that has it.
+ */
+export async function askedOn(
+  database: Pick<Database, "select">,
+  tenantId: string,
+  taskId: string,
+): Promise<string | null> {
+  const [followed] = await database
+    .select({ asked: sql<string>`${taskEvents.detail}->>'asked'` })
+    .from(taskEvents)
+    .where(
+      and(
+        eq(taskEvents.tenantId, tenantId),
+        eq(taskEvents.taskId, taskId),
+        eq(taskEvents.kind, "dispatched"),
+        sql`${taskEvents.detail} ? 'asked'`,
+      ),
+    )
+    .limit(1);
+  return followed?.asked ?? null;
 }
 
 /** The card, when it is followed and has not ended. */

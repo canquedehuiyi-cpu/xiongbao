@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import { buildAGUITextResponse } from "@copilotkit/aimock";
 import { AGUIMock } from "@copilotkit/aimock/agui";
 import { ɵGLOBAL_STORE } from "@copilotkit/runtime/v2";
+import { HISTORY_UNREAD } from "@xiongbao/shared/history-unread";
 import { eq, inArray } from "drizzle-orm";
 import { createActorAgentResolver } from "../src/agents/agent-resolver";
 import { createRuntimeAgentLoader } from "../src/agents/runtime-agents";
@@ -976,6 +977,149 @@ describe("after a restart a person's stored threads are theirs again, and nobody
     for (const event of ["RUN_STARTED", "RUN_FINISHED", "frames answer"])
       expect(ran.text).not.toContain(event);
     expect(runsInMemory(legacy)).toBe(1);
+  });
+});
+
+/*
+ * The store holds a thousand conversations for the whole deployment together and lets go of the one used
+ * longest ago. A person's older conversation then read as empty on the page, and what they said next was
+ * written back over its history.
+ */
+describe("a conversation the store let go of is the person's as before", () => {
+  const limits = ɵGLOBAL_STORE.ɵlimits;
+
+  /** Others' conversations came since: the runtime's own limit, and its own letting go. */
+  function letGo(threadId: string) {
+    ɵGLOBAL_STORE.setLimits({ ...limits, maxThreads: 0 });
+    ɵGLOBAL_STORE.getOrCreate(`rtf-filler-${randomUUID()}`);
+    ɵGLOBAL_STORE.setLimits(limits);
+    expect(ɵGLOBAL_STORE.peek(threadId)).toBeUndefined();
+  }
+
+  const read = async (
+    threadId: string,
+    what: "messages" | "events",
+    person = alice,
+  ) =>
+    ((await get(`/api/runtime/threads/${threadId}/${what}`, person)).body?.[
+      what
+    ] ?? []) as { id?: string; content?: string }[];
+
+  const stored = (threadId: string) =>
+    runAsTenant(alice, async () => {
+      const [row] = await database
+        .select({ messages: threads.messagesSnapshot })
+        .from(threads)
+        .where(eq(threads.id, threadId));
+      return (row?.messages ?? []) as { id: string; content?: string }[];
+    });
+
+  async function spoken(): Promise<string> {
+    const threadId = `rtf let go/${randomUUID()}`;
+    threadIds.push(threadId);
+    const ran = await post(
+      `/api/runtime/agent/${bots.aliceRemote}/run`,
+      alice,
+      runInput(threadId),
+    );
+    expect(ran.text).toContain("RUN_FINISHED");
+    await eventually(() => stored(threadId));
+    return threadId;
+  }
+
+  test("its messages, its events and its replay, each by itself; nobody else gets them", async () => {
+    const threadId = await spoken();
+    const path = encodeURIComponent(threadId);
+    const before = {
+      messages: await read(path, "messages"),
+      events: await read(path, "events"),
+    };
+    expect(before.messages.length).toBeGreaterThan(1);
+    expect(before.events.length).toBeGreaterThan(0);
+
+    letGo(threadId);
+    expect(await read(path, "messages", bob)).toEqual([]);
+    expect(ɵGLOBAL_STORE.peek(threadId)).toBeUndefined();
+    expect(await read(path, "messages")).toEqual(before.messages);
+    letGo(threadId);
+    expect(await read(path, "events")).toEqual(before.events);
+    letGo(threadId);
+    const connected = await post(
+      `/api/runtime/agent/${bots.aliceRemote}/connect`,
+      alice,
+      runInput(threadId),
+    );
+    expect(connected.text).toContain("frames answer");
+  });
+
+  test("said one thing more, all that was said before is still stored and shown", async () => {
+    const threadId = await spoken();
+    const before = await stored(threadId);
+    letGo(threadId);
+    const next = runInput(threadId);
+    next.messages = [{ id: randomUUID(), role: "user", content: "and then?" }];
+    const again = await post(
+      `/api/runtime/agent/${bots.aliceRemote}/run`,
+      alice,
+      next,
+    );
+    expect(again.text).toContain("RUN_FINISHED");
+    await eventually(async () =>
+      (await stored(threadId)).filter(({ content }) => content === "and then?"),
+    );
+    expect((await stored(threadId)).slice(0, before.length + 1)).toEqual([
+      ...before,
+      expect.objectContaining({ content: "and then?" }),
+    ]);
+    letGo(threadId);
+    expect(
+      (await read(encodeURIComponent(threadId), "messages")).map(
+        ({ id }) => id,
+      ),
+    ).toEqual((await stored(threadId)).map(({ id }) => id));
+  });
+
+  test("while its history cannot be read it says so, on the page and to what is said next, and is not taken for a new one", async () => {
+    const threadId = await spoken();
+    const before = await stored(threadId);
+    letGo(threadId);
+    const unread = new Proxy(database, {
+      get(target, property) {
+        if (property === "select")
+          return (fields: never) => ({
+            from(table: never) {
+              if (table === threads) throw new Error("connection refused");
+              return target.select(fields).from(table);
+            },
+          });
+        const value = Reflect.get(target, property, target);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+    // Through a variable: the query is Bun's, and TypeScript resolves only a literal path.
+    const freshRunner = "../src/threads/postgres-runner.ts?let-go-unread";
+    const fresh = (await import(
+      freshRunner
+    )) as typeof import("../src/threads/postgres-runner");
+    const down = mountApp(new fresh.PostgresAgentRunner(unread));
+
+    const shown = await get(
+      `/api/runtime/threads/${encodeURIComponent(threadId)}/messages`,
+      alice,
+      down,
+    );
+    expect(shown.status).toBe(500);
+    for (const what of ["connect", "run"]) {
+      const answered = await post(
+        `/api/runtime/agent/${bots.aliceRemote}/${what}`,
+        alice,
+        runInput(threadId),
+        down,
+      );
+      expect(answered.text).toContain(HISTORY_UNREAD);
+      expect(answered.text).not.toContain("RUN_STARTED");
+    }
+    expect(await stored(threadId)).toEqual(before);
   });
 });
 

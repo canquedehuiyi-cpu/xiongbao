@@ -128,3 +128,27 @@ test("a turn stopped by the watcher is stopped as the tenant it was started in",
   await runAsTenant("grace", () => checkRunningTurnsForTests());
   expect(heardAs).toEqual(["ada"]);
 });
+
+test("a turn that has said everything is stopped once it is known not to have been in time, and not before", async () => {
+  const { database, state } = flakyDatabase();
+  configureBotLifecycle({ database });
+  const said = Promise.withResolvers<boolean>();
+  const late = Promise.withResolvers<boolean>();
+  const guarded = (ownerUserId: string, over: () => Promise<boolean>) =>
+    runAsTenant(ownerUserId, () =>
+      guardBotTurn({ ownerUserId, agentId: "bot", over }),
+    );
+  const inTime = await guarded("ada", () => said.promise);
+  const tooLate = await guarded("grace", () => late.promise);
+  const heardAs: string[] = [];
+  tooLate.addEventListener("abort", () => heardAs.push(currentTenant()));
+  state.pausedAt = new Date();
+  await checkRunningTurnsForTests();
+  expect([inTime.aborted, tooLate.aborted]).toEqual([false, false]);
+
+  said.resolve(true);
+  late.resolve(false);
+  await Bun.sleep(0);
+  expect([inTime.aborted, tooLate.aborted]).toEqual([false, true]);
+  expect(heardAs).toEqual(["grace"]);
+});

@@ -858,6 +858,32 @@ describe("工作台首页", () => {
     );
   });
 
+  test("员工只答了一段话就交了的：不写「已提交」「完成了」，照写只答了一段话", async () => {
+    answers.set("GET /api/tasks", {
+      tasks: [
+        card({
+          title: "昨天有几单",
+          status: "awaiting_review",
+          open: { kind: "channel", id: "c-words" },
+          deliverableRef: {
+            kind: "deliverable",
+            wordsOnly: true,
+            notes: ["员工接着做的这一轮只答了一段话，没有动手。", "12 单。"],
+          },
+        }),
+      ],
+    });
+    const { view } = renderHome();
+    const stats = within(await view.findByRole("region", { name: "今日数据" }));
+    fireEvent.click(await stats.findByRole("button", { name: "可验收 1" }));
+    const accept = within(stats.getByRole("region", { name: "可验收" }));
+    accept.getByRole("link", {
+      name: "代码熊 只答了一段话「昨天有几单」，待你看够不够",
+    });
+    const feed = within(await view.findByRole("region", { name: "今日动态" }));
+    await feed.findByText("今天还没有做完的任务。");
+  });
+
   test("今日动态最多 10 条", async () => {
     answers.set("GET /api/tasks", {
       tasks: Array.from({ length: 14 }, (_, index) =>

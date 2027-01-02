@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { findInvalidTrustedProxies } from "@better-auth/core/utils/ip";
 import { envName } from "@xiongbao/shared/env-name";
 import { listenPort } from "@xiongbao/shared/listen-port";
 import {
@@ -137,6 +138,11 @@ export type AuthConfig = {
    * `auth/email-domain.ts` for why the provider's own answer is not this question.
    */
   allowedEmailDomains: string[];
+  /**
+   * The reverse proxies in front of this server, as addresses or ranges: whose `X-Forwarded-For` says who
+   * is asking. Anybody else's is the caller's own word. See `clientAddress` in `request-trust.ts`.
+   */
+  trustedProxies?: string[];
   google?: OAuthClient;
   /**
    * `tenantId` decides who may sign in at all, so it is not a detail. `common` admits any Microsoft
@@ -459,6 +465,12 @@ export type DeploymentConfig = {
    */
   selfHostBanner: boolean;
   /**
+   * Where a person gets the desktop app for their own computer (XIONGBAO_DEVICE_DOWNLOAD_URL), as
+   * 电脑与设备 links to it. Unset, the page says to ask an administrator for the installer: this
+   * server does not know where its operator keeps one, and a guessed link would be a broken one.
+   */
+  deviceDownloadUrl?: string;
+  /**
    * Whether a chat in the browser may have its computer tools run by the server, from the first step
    * to the last, so that closing the page does not stop the work. On unless
    * XIONGBAO_CHAT_SERVER_COMPUTER_TOOLS is `off` (期九·六; `off` stays one release as the way back). Even on, only a run that says so itself (a
@@ -546,10 +558,15 @@ export type DeploymentConfig = {
    * The secret the worker presents when it hands a routine run back to this server.
    *
    * Absent means the internal routines endpoint refuses everything, which is the correct state of a
-   * deployment with no worker — a deployment that has not asked for scheduled turns should not have a
-   * door for them standing open.
+   * deployment with no worker: the routines the server fires itself do not come in by that door, so it
+   * should not stand open.
    */
   workerSharedSecret?: string;
+  /**
+   * Whether this server fires due routines itself (`routines/clock.ts`): on unless
+   * `XIONGBAO_ROUTINE_SWEEP=off`. The Helm chart sets that, because its CronJob does the same pass.
+   */
+  routineSweep: boolean;
 };
 
 type Environment = Record<string, string | undefined>;
@@ -986,6 +1003,14 @@ function optionalHttpUrl(
   return parsed;
 }
 
+/** Present only when set, so a deployment without one has the configuration it always had. */
+function deviceDownloadConfig(
+  environment: Environment,
+): Pick<DeploymentConfig, "deviceDownloadUrl"> {
+  const url = optionalHttpUrl(environment, "XIONGBAO_DEVICE_DOWNLOAD_URL");
+  return url ? { deviceDownloadUrl: url.toString() } : {};
+}
+
 /**
  * The Bot in the box, if this deployment has one.
  *
@@ -1108,6 +1133,17 @@ function signUpMode(environment: Environment): SignUpMode {
   throw new Error(
     `SIGNUP_MODE is "${value}". It must be "invite" (new accounts need an invitation) or "open" (anybody can register), or unset for "invite".`,
   );
+}
+
+/** `TRUSTED_PROXIES`. An entry that is no address would trust nobody and say nothing, so it does not start. */
+function trustedProxies(environment: Environment): string[] {
+  const named = commaSeparated(environment, "TRUSTED_PROXIES");
+  const wrong = findInvalidTrustedProxies(named);
+  if (wrong.length > 0)
+    throw new Error(
+      `TRUSTED_PROXIES names ${wrong.join(", ")}, which is not an IP address or a range. Write the address your reverse proxy connects from, such as 172.18.0.1 or 10.42.0.0/16.`,
+    );
+  return named;
 }
 
 /**
@@ -1240,6 +1276,8 @@ function authConfig(
     );
   }
 
+  const proxies = trustedProxies(environment);
+
   return {
     baseUrl,
     secret,
@@ -1254,6 +1292,7 @@ function authConfig(
     initialAdminEmails,
     signUp: signUpMode(environment),
     allowedEmailDomains,
+    ...(proxies.length > 0 ? { trustedProxies: proxies } : {}),
     ...(google ? { google } : {}),
     ...(microsoft ? { microsoft } : {}),
     ...(okta ? { okta } : {}),
@@ -1743,6 +1782,18 @@ function chatServerComputerToolsEnabled(environment: Environment): boolean {
 }
 
 /**
+ * XIONGBAO_ROUTINE_SWEEP: `on` or `off`, on when unset. Refused rather than coerced: a typo that quietly
+ * meant off would leave every routine with a next run time and none of them run.
+ */
+function routineSweepEnabled(environment: Environment): boolean {
+  const name = "XIONGBAO_ROUTINE_SWEEP";
+  const value = optional(environment, name)?.toLowerCase();
+  if (value === undefined || value === "on") return true;
+  if (value === "off") return false;
+  throw new Error(`${name} must be "on" or "off"`);
+}
+
+/**
  * The content origin settings. Refused rather than coerced, like the switches around it: a port that
  * quietly collided with the API's, or a domain with a scheme on it, would fail far from where it was
  * written.
@@ -2015,6 +2066,7 @@ export function loadConfig(
     accessibility: accessibilityEnabled(environment),
     generativeUi: generativeUiEnabled(environment),
     selfHostBanner: selfHostBannerEnabled(environment),
+    ...deviceDownloadConfig(environment),
     chatServerComputerTools: chatServerComputerToolsEnabled(environment),
     content: contentConfig(environment, [
       publicUrl,
@@ -2048,6 +2100,7 @@ export function loadConfig(
       ? { agentToolToken: optional(environment, "AGENT_TOOL_TOKEN") as string }
       : {}),
     ...(workerSecret ? { workerSharedSecret: workerSecret } : {}),
+    routineSweep: routineSweepEnabled(environment),
   };
   // Read once the rest has been, so a deployment missing something more basic is told that first.
   const config: DeploymentConfig = {

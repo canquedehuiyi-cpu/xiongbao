@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { bothAllow, coversAllowed } from "@xiongbao/shared/rule-match";
 import { HeadlessToolSuspension } from "@xiongbao/toolkit/headless-tools";
 import {
   createCoordinationTools,
@@ -18,6 +19,7 @@ import {
   refusedOutright,
   reviewAction,
   reviewPrompt,
+  ruleMatches,
   SHARE_ACCESS_REASON,
   safetyRequirement,
   securityFloor,
@@ -1147,14 +1149,18 @@ describe("delegation is gated", () => {
 
 describe("handing work to another person's Bot checks private sharing first", () => {
   const sends: string[] = [];
+  const allowed: (Date | undefined)[] = [];
   const desk = {
-    send: async () => {
+    send: async ({ allowedAt }: { allowedAt?: Date }) => {
       sends.push("sent");
+      allowed.push(allowedAt);
       return { ok: true as const, toName: "Priya's Bot" };
     },
   } as unknown as Parameters<typeof handoffTool>[0]["desk"];
-  const share = (decision?: "denied") => {
-    const { store } = memoryStore({});
+  const share = (
+    decision?: "denied",
+    { store }: Pick<ReturnType<typeof memoryStore>, "store"> = memoryStore({}),
+  ) => {
     const open = store.open;
     store.open = async (action) => {
       const row = await open(action);
@@ -1203,6 +1209,32 @@ describe("handing work to another person's Bot checks private sharing first", ()
     expect(sends).toEqual([]);
   });
 
+  // The turn that goes on may have had to wait, and what they took back in between is about this.
+  test("once they allow it, it is sent as theirs from when they did", async () => {
+    allowed.length = 0;
+    const { store, requests } = memoryStore({});
+    const send = (toolCallId: string) =>
+      withApprovalContext(
+        { ...context, toolCallId },
+        () =>
+          share(undefined, { store })?.execute({
+            bot: "Priya's Bot",
+            task: "Review my notes",
+          }) as Promise<string>,
+      );
+    await send("asks").catch(() => undefined);
+    const decidedAt = new Date(Date.now() - 60_000);
+    for (const row of requests.values())
+      Object.assign(row, {
+        status: "approved",
+        decision: "allow_once",
+        decidedAt,
+      });
+    // By the same call, and by the turn that goes on, which calls the tool again.
+    for (const call of ["asks", "asks again"]) await send(call);
+    expect(allowed).toEqual([decidedAt, decidedAt]);
+  });
+
   test("a person's own turn tells the model to wait, and a no is not sent", async () => {
     sends.length = 0;
     const waiting = await withApprovalContext(
@@ -1237,6 +1269,7 @@ describe("handing work to another person's Bot checks private sharing first", ()
         }) as Promise<string>,
     );
     expect(sends).toEqual(["sent"]);
+    expect(allowed.at(-1)).toBeUndefined();
   });
 });
 
@@ -1778,6 +1811,34 @@ describe("SEC1: the floors in the decision (§4.2)", () => {
     ).toBe("allow");
   });
 
+  test("a floor that asks after every rule offers no standing answer, whichever asked first", async () => {
+    // Asked by the floor over an allow rule, and by the person's own "ask before changes" with the
+    // floor behind it: 总是允许 or 在这段对话里都允许 would be saved and then never read.
+    for (const over of [
+      { personal: [rule("allow", { toolRef: "computer_run_command" })] },
+      { askBeforeChanges: true },
+    ]) {
+      const outcome = await decideAction({
+        ...base,
+        candidate: command("rm -rf ~"),
+        ...over,
+        security,
+      });
+      expect(outcome).toMatchObject({ behaviour: "ask", closed: true });
+      expect(offersStandingRule({ policy: outcome })).toBe(false);
+    }
+    // An ordinary command asked about only by the person's own setting still offers one.
+    const ordinary = await decideAction({
+      ...base,
+      candidate: command("ls -la"),
+      askBeforeChanges: true,
+      security,
+    });
+    expect(ordinary.behaviour).toBe("ask");
+    expect(ordinary.closed).toBeUndefined();
+    expect(offersStandingRule({ policy: ordinary })).toBe(true);
+  });
+
   test("the floor only raises: a hand-off rule keeps the hand-off", async () => {
     const outcome = await decideAction({
       ...base,
@@ -2080,7 +2141,7 @@ describe("device apps: the app-tool floor", () => {
       await decideAction({ ...base, candidate: appCall(undefined, spoofed) }),
     ).toMatchObject({ behaviour: "ask", source: "app_tool" });
   });
-  test("the card masks secrets by name before cutting an app call's arguments to 2 KB", () => {
+  test("the card shows all of an app call's arguments, with secrets by name masked", () => {
     const shown = approvalArgsPreview({
       toolRef: "computer_app_call",
       args: {
@@ -2095,12 +2156,10 @@ describe("device apps: the app-tool floor", () => {
       tool: "write_note",
       description: "Write a note",
     });
-    expect(shown.args).not.toContain("tok-SECRET");
-    expect(shown.args).toContain("[private value]");
-    expect(new TextEncoder().encode(shown.args).length).toBeLessThanOrEqual(
-      2048,
-    );
-    expect(shown.args.endsWith("…")).toBeTrue();
+    expect(JSON.parse(shown.args)).toEqual({
+      token: "[private value]",
+      note: "长".repeat(5000),
+    });
     // Every other tool keeps the ordinary preview.
     expect(
       approvalArgsPreview({
@@ -4739,5 +4798,93 @@ describe("the reasons a person reads are in Chinese", () => {
       expect(outcome.behaviour).toBe("ask");
       chinese(outcome.reason);
     }
+  });
+});
+
+describe("which allows overlap, as Settings says beside each one", () => {
+  const patterns = {
+    botId: ["*", "bot", "other"],
+    toolRef: ["*", "mcp/gmail/*", "mcp/gmail/create_label", "computer_*"],
+    effect: ["*", "write"],
+    scope: ["*", "gmail", "mail.example.com"],
+    account: [null, "dana@work.example"],
+  };
+  const allows = patterns.botId.flatMap((botId) =>
+    patterns.toolRef.flatMap((toolRef) =>
+      patterns.effect.flatMap((effect) =>
+        patterns.scope.flatMap((scope) =>
+          patterns.account.map((account) =>
+            rule("allow", { botId, toolRef, effect, scope, account }),
+          ),
+        ),
+      ),
+    ),
+  );
+  const actions = ["bot", "other", "third"].flatMap((botId) =>
+    [
+      "mcp/gmail/create_label",
+      "mcp/gmail/label_mail",
+      "computer_click",
+    ].flatMap((toolRef) =>
+      ["write", "read"].flatMap((effect) =>
+        ["gmail", "mail.example.com"].flatMap((scope) =>
+          [undefined, "dana@work.example"].map((account) =>
+            candidate({
+              botId,
+              toolRef,
+              effect,
+              scope,
+              ...(account ? { account, accountBinding: account } : {}),
+            }),
+          ),
+        ),
+      ),
+    ),
+  );
+  const reached = new Map(
+    allows.map((allow) => [
+      allow,
+      new Set(actions.filter((action) => ruleMatches(allow, action))),
+    ]),
+  );
+
+  test("two that let the same action through are said to overlap, and one said to cover another lets through all it does", () => {
+    let overlapping = 0;
+    let covering = 0;
+    for (const one of allows)
+      for (const other of allows) {
+        const [mine, theirs] = [reached.get(one), reached.get(other)];
+        if (!mine || !theirs) throw new Error("not weighed");
+        const shared = [...mine].some((action) => theirs.has(action));
+        // Nothing the gate still lets through goes unsaid.
+        if (shared && !bothAllow(one, other))
+          throw new Error(`unsaid: ${JSON.stringify([one, other])}`);
+        if (coversAllowed(one, other)) {
+          covering += 1;
+          if (![...theirs].every((action) => mine.has(action)))
+            throw new Error(`not covered: ${JSON.stringify([one, other])}`);
+        }
+        if (shared) overlapping += 1;
+      }
+    expect(overlapping).toBeGreaterThan(allows.length);
+    expect(covering).toBeGreaterThan(allows.length);
+  });
+
+  test("a rule about saving files covers replacing a passage of one, as the gate has it", () => {
+    const saving = rule("allow", { toolRef: "computer_write_file" });
+    const passage = rule("allow", { toolRef: "computer_edit_file" });
+    expect(coversAllowed(saving, passage)).toBe(true);
+    expect(coversAllowed(passage, saving)).toBe(false);
+    expect(bothAllow(passage, saving)).toBe(true);
+  });
+
+  test("different apps, employees, places or accounts do not overlap", () => {
+    const mail = rule("allow", { toolRef: "mcp/gmail/*", botId: "bot" });
+    for (const other of [
+      rule("allow", { toolRef: "mcp/slack/*" }),
+      rule("allow", { toolRef: "mcp/gmail/*", botId: "other" }),
+      rule("allow", { toolRef: "mcp/gmail/*", account: "dana@work.example" }),
+    ])
+      expect(bothAllow(mail, other)).toBe(false);
   });
 });

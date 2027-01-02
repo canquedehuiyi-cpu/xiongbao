@@ -68,6 +68,10 @@ import {
   acpRuntimeFrom,
   codexCannotRunInCloud,
 } from "../../shared/acp";
+import {
+  isConnectComputerDeclineTurn,
+  OFFER_CONNECT_COMPUTER_TOOL,
+} from "../../shared/connect-computer";
 import { mediaGuidance } from "../../shared/media";
 import { planGuidance } from "../../shared/plan";
 import { READ_SKILL_TOOL, selfSkillGuidance } from "../../shared/self-skills";
@@ -81,6 +85,11 @@ import {
   PROMPT_SECTION_TOOLS,
   verifyGuidance,
 } from "../../shared/verify";
+import {
+  WEB_CRAWL_TOOL,
+  WEB_FETCH_TOOL,
+  WEB_SEARCH_TOOL,
+} from "../../shared/web-tools";
 import {
   ACP_UNAVAILABLE_REASON,
   type DeviceAcpEmployee,
@@ -237,6 +246,7 @@ import { isProjectWikiInitiator } from "./project-wiki/turn-scope";
 import { type ProjectForPrompt, projectGuidance } from "./projects/context";
 import { withQuotaRunErrors } from "./quota/limits";
 import { corsOrigin } from "./request-trust";
+import { toldSinceTheStop } from "./routines/since-the-stop";
 import { acceptedDelivery, deliverEndsTurnOn } from "./tasks/delivery-end";
 import { deliveryProtocolGuidance } from "./tasks/delivery-tools";
 import { noteAttachedFastPath } from "./tasks/fastpath-gate";
@@ -261,7 +271,10 @@ import {
   stoppingCompactionOnAbort,
 } from "./threads/compaction";
 import type { RecordContextBreakdown } from "./threads/context-usage";
-import type { PostgresAgentRunner } from "./threads/postgres-runner";
+import {
+  noteOnTheirWay,
+  type PostgresAgentRunner,
+} from "./threads/postgres-runner";
 import { withoutServerOnlyEvents } from "./threads/run-side-events";
 import { runsElsewhere } from "./threads/stopped-runs";
 import { keepStreamAlive } from "./threads/stream-keep-alive";
@@ -1475,6 +1488,7 @@ export function builtInAgentConfiguration(
                       ? { signal: execution.abortSignal }
                       : {}),
                   }),
+                onlyReads(tools.find((granted) => granted.name === tool.name)),
               ),
           })),
           // Each search is a step of its own, so a run that searches gets two more.
@@ -1490,6 +1504,16 @@ export function builtInAgentConfiguration(
         }
       : {}),
   };
+}
+
+/** 只读、不改东西的一步：半路断了，再读一次就是。 */
+function onlyReads(tool: GrantedTool | undefined): boolean {
+  return (
+    tool?.reads === true ||
+    tool?.name === WEB_SEARCH_TOOL ||
+    tool?.name === WEB_FETCH_TOOL ||
+    tool?.name === WEB_CRAWL_TOOL
+  );
 }
 
 /** One of the computer's own tools, which the surface offers by these names (`computer/schema.ts`). */
@@ -2914,7 +2938,8 @@ async function buildAgent(
     !model.plan &&
     !holdsTools &&
     !holdsInstructions &&
-    !granted.some((tool) => tool.searchable)
+    !granted.some((tool) => tool.searchable) &&
+    !granted.some((tool) => tool.name === OFFER_CONNECT_COMPUTER_TOOL)
   )
     return whole;
 
@@ -2953,11 +2978,23 @@ async function buildAgent(
       const pickedSkill = pickedSkillForBuiltIn(input);
       // 重活分流（期 4）：先按规则看消息，有命中才查难任务模型和固定的 Codex、Claude Code 员工。
       const heavyFacts = await loadHeavyTaskFacts(agent.id, input.messages);
+      const declineContinuation = isConnectComputerDeclineTurn(input.messages);
       const selected = narrowing
         ? await selectionFor(input, signal)
         : { offered: granted, pinned: new Set<string>() };
-      const offered = yieldingReadSkill(selected.offered, input);
-      const { pinned } = selected;
+      const keptOffered = declineContinuation
+        ? selected.offered.filter(
+            (tool) => tool.name !== OFFER_CONNECT_COMPUTER_TOOL,
+          )
+        : selected.offered;
+      const offered = yieldingReadSkill(keptOffered, input);
+      const pinned = declineContinuation
+        ? new Set(
+            [...selected.pinned].filter(
+              (name) => name !== OFFER_CONNECT_COMPUTER_TOOL,
+            ),
+          )
+        : selected.pinned;
       signal.throwIfAborted();
       /*
        * The tool for handing work to another Bot is made per run, not per request.
@@ -3665,6 +3702,8 @@ function remoteAgentWithStandingRole(
              * closing it.
              */
             ...promptSection("routine_checklist", routineChecklistOf(messages)),
+            // 停下以后对话里又做过的（`sinceTheStop`）：在别处运行的员工大多不读 `context`，在这里说。
+            ...promptSection("since_the_stop", toldSinceTheStop(input.context)),
             ...promptSection(
               "model_and_date",
               [
@@ -4317,6 +4356,36 @@ export function createRequestAgents(
   };
 }
 
+/** Notes the messages a run's request brings as on their way (`noteOnTheirWay`); answers how to take it back. */
+async function arrivedWith(
+  request: Request,
+  tenant: string,
+): Promise<() => void> {
+  const path = new URL(request.url).pathname.split("/").filter(Boolean);
+  if (request.method !== "POST" || path.at(-1) !== "run") return () => {};
+  const body: unknown = await request
+    .clone()
+    .json()
+    .catch(() => null);
+  if (
+    !isPlainObject(body) ||
+    typeof body.threadId !== "string" ||
+    typeof body.runId !== "string" ||
+    !Array.isArray(body.messages)
+  )
+    return () => {};
+  return noteOnTheirWay(
+    tenant,
+    body.threadId,
+    body.runId,
+    body.messages.flatMap((message: unknown) =>
+      isPlainObject(message) && typeof message.id === "string"
+        ? [message.id]
+        : [],
+    ),
+  );
+}
+
 /**
  * Whether a runtime request runs a turn in a chat app group thread's own conversation, by the thread
  * its body names. A body that is not a run's, or names no thread, is not; a check that fails is not
@@ -4715,15 +4784,23 @@ export function mountCopilotRuntime(
      * endpoints and connect replay answer synchronously out of the in-memory store, which a restart
      * empties while the rows stay; so the person's first request that can touch a thread loads their
      * stored threads, in their frame, and every later one finds that load done. `/info` touches none.
+     * A request that reads one conversation names it: that load brings back the newest only, and the
+     * store lets go of what was not used for long. A run and a reconnect ask for theirs in the runner.
      */
     /*
      * What arrives here is a person's own chat, and the runner is told so (`asPersonChat`): it is what
      * makes a turn "a person's chat" for whoever watches turns end (automatic memory), instead of
      * guessing from what the turn did or did not file.
      */
+    // What the person sent is on its way from here on, before the thread is loaded or an agent is ready.
+    const arrived = await arrivedWith(request, actor.id);
+    // The page went, and the server heard: a turn the runner has not taken by now never starts, and one it
+    // has taken has a note of its own.
+    if (request.signal.aborted) arrived();
+    else request.signal.addEventListener("abort", arrived, { once: true });
     return runAsRuntimeActor(actor, () =>
       asPersonChat(async () => {
-        if (!describesItself) await runner.hydrate();
+        if (!describesItself) await runner.hydrate(threadRead(request.url));
         /*
          * A run or a reconnect can say nothing for longer than `Bun.serve` lets a response (a long
          * command the server runs, a model thinking, a card waiting for the person), so a stream that
@@ -4740,6 +4817,18 @@ export function mountCopilotRuntime(
             )
           : answer;
       }),
+    ).then(
+      (answer) => {
+        // The runtime answers before it asks the runner, which keeps a note of its own from there.
+        if (answer.headers.get("content-type")?.includes("text/event-stream"))
+          return endOnSignOut(answer, () => arrived);
+        arrived();
+        return answer;
+      },
+      (error) => {
+        arrived();
+        throw error;
+      },
     );
   });
 
@@ -4798,11 +4887,24 @@ export function mountCopilotRuntime(
      * that read safe to hand to a hop.
      */
     history: async (input: { threadId: string; actorId: string }) => {
-      // After a restart the store is cold until this tenant's threads are loaded (G01-E P18).
-      await runner.hydrate();
+      // The store is cold after a restart (G01-E P18), and lets go of what was not used for long.
+      await runner.hydrate(input.threadId);
       return runner.getThreadMessages(input.threadId);
     },
   };
+}
+
+/** The conversation a request to the runtime's own thread endpoints reads, which answer from memory. */
+function threadRead(url: string): string | undefined {
+  const id = /\/threads\/([^/]+)\/+(?:messages|events|state)\/*$/.exec(
+    new URL(url).pathname,
+  )?.[1];
+  try {
+    return id && decodeURIComponent(id);
+  } catch {
+    // The runtime answers an id it cannot read itself.
+    return undefined;
+  }
 }
 
 /** The checklist a routine's firing in these messages carries, as words, or nothing. */

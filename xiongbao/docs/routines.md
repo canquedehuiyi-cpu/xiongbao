@@ -82,12 +82,11 @@ one night's attempt will fix that — only switching it off, and saying so, does
 
 ## Missed windows are skipped, not replayed
 
-A routine's next run is a stamp, not a queue. If nothing was watching the clock — a worker that was
-never started, or one that was down for a month — a routine's stamp falls behind, and the deployment
-does not owe it every occurrence it missed: catching up is a silent drain, not a burst. A deployment
-whose worker comes back after a quiet month drains that backlog by advancing the stamp forward without
-firing anything for it, occurrence by occurrence, until it is current again — not by firing thirty
-stale summaries of thirty different mornings.
+A routine's next run is a stamp, not a queue. If nothing was watching the clock — a deployment that was
+down for a month, or one from before the server fired routines itself — a routine's stamp falls behind,
+and the deployment does not owe it every occurrence it missed. The first pass after a quiet month moves
+the stamp to the next occurrence from now without firing anything for the ones in between — not by
+firing thirty stale summaries of thirty different mornings.
 
 A firing that is still recent enough to be worth having does still happen. A server pod that restarts
 loses at most the one occurrence that was in flight when it stopped; the next one fires on schedule,
@@ -95,40 +94,43 @@ because the clock had already moved on before that firing was attempted. A serve
 loses more than that: every occurrence whose stamp ages past the grace window while nothing can
 carry it out is skipped, not just the one that was in flight.
 
-## The worker requirement
+## What fires them
 
-Nothing above happens without a second process. The API server answers `/internal/routines/run` when
-it is handed a run, but nothing hands it one on its own — that is a separate worker's whole job, and a
-deployment that never started one schedules nothing.
+The API server does. Every thirty seconds it looks for routines that are due and runs them, so one starts
+at most about half a minute after its time, with nothing to configure and nothing to run beside the
+server (`server/src/routines/clock.ts`). It is the same kind of loop that server already runs for
+automations, follow-ups and heartbeats.
 
-This used to fail silently. A routine created in chat is stored, its schedule is computed, and the
-Routines page shows it sitting there with a next run time like any other — because as far as that
-page knows, it is correct. A deployment with no worker looked identical to one running normally,
-right up until nobody's standup notes ever arrive.
+**Any number of them may run.** Each firing is offered to the shared work queue under the routine's id
+and the minute it was due, and the queue hands an item to one claimer, so three replicas that all notice
+the 09:00 summary post it once. So does a server with something else beside it that still fires routines:
+a host's cron set up for an earlier version, a CronJob, the worker below. Those can go; leaving them
+costs nothing but the process.
 
-Each sweep now records that it happened, in `routine_sweeps`, and the Routines page reads it. A
-person with standing routines and nothing sweeping is told so: that no worker has ever checked in,
-or when the last one did. The window is `MINIMUM_INTERVAL_MS` — fifteen minutes, the floor a
-routine's own schedule already has, so a gap longer than that is one no routine could have wanted.
-A CronJob scheduled less often than that will read as quiet between runs.
+Each pass records that it happened, in `routine_sweeps`, and the Routines page reads it. A person with
+standing routines and nothing looking for them is told so, rather than shown a next run time nothing
+will keep. The window is `MINIMUM_INTERVAL_MS` — fifteen minutes, the floor a routine's own schedule
+already has, so a gap longer than that is one no routine could have wanted. A CronJob scheduled less
+often than that will read as quiet between runs.
 
-Two settings carry this:
+**`XIONGBAO_ROUTINE_SWEEP=off`** stops the server looking, for a deployment where something else does. On
+Kubernetes the chart sets it: there a CronJob of `fire-routines.ts` runs on `routines.schedule`, on by
+default, and `routines.enabled` and `routines.suspend` are the switches an operator has (see
+[the chart's routines sweep](../charts/xiongbao/README.md#the-routines-sweep)). Off with nothing else
+firing them, a routine is kept, shown with a next run time, and never runs, and the Routines page says so.
 
-- **`WORKER_SHARED_SECRET`** — the credential the worker presents to `/internal/routines/run`. The API
-  server refuses every handoff without it configured on both sides, and the worker refuses to start
-  without it at all, rather than firing routines nobody could ever prove came from it.
-- **`SERVER_INTERNAL_URL`** — where the worker reaches this deployment's own API server. It is a fact
-  about where the worker process runs rather than a fact about the deployment, so it is read from the
-  environment directly rather than from the rest of the deployment's configuration.
+Something outside the server that fires routines hands each run to it at `/internal/routines/run`, and
+two settings carry that:
 
-On Kubernetes, the chart runs a CronJob of `fire-routines.ts` on `routines.schedule`, on by default
-(`routines.enabled`), and generates the shared secret for it and the API server unless one is
-supplied (see [the chart's routines sweep](../charts/xiongbao/README.md#the-routines-sweep)). It is a
-CronJob the same way the computer culler is a CronJob rather than a timer inside the API: a timer fires in
-every replica, and a CronJob's single run does the whole sweep once. On a laptop, `scripts/start.sh`
-starts a worker process that runs that same sweep in a loop instead of once and exiting, so the two
-shapes are the same code doing the same thing on two different clocks, not two implementations to keep
-in sync.
+- **`WORKER_SHARED_SECRET`** — the credential it presents. The API server refuses every handoff without it
+  configured on both sides, and the script refuses to start without it at all, rather than firing
+  routines nobody could ever prove came from it. The chart generates one unless one is supplied.
+- **`SERVER_INTERNAL_URL`** — where it reaches this deployment's own API server. It is a fact about where
+  that process runs rather than a fact about the deployment, so it is read from the environment directly
+  rather than from the rest of the deployment's configuration.
+
+A server that fires its own routines uses neither. On a laptop, `scripts/start.sh` still starts a worker
+process that runs that same sweep in a loop.
 
 ## Who a routine runs as
 
@@ -143,7 +145,7 @@ separate, because as far as the channel is concerned, that is exactly what it is
 ## Scope
 
 This ships the core: creating, listing, changing and deleting routines from chat; the schedule, the
-cap and the fatigue rule; the worker that fires them. Four follow-ups were listed; the first of them
+cap and the fatigue rule; the loop that fires them. Four follow-ups were listed; the first of them
 has been built. Audit rows now say what started the run they came out of, so a
 routine's action is told apart from the same person's own by reading the row rather than by
 correlating timestamps against `routine_runs`. See [Architecture](architecture.md#what-started-a-run). Still open:
@@ -157,4 +159,5 @@ limit; and a tenant package cannot yet ship routines the way it ships agents, ch
 - [Architecture](architecture.md) — where the routines sweep sits beside the computer culler on the
   shared work queue.
 - [Coworkers](coworkers.md) — durable Bot profiles and channels, which a routine posts into.
-- [Configuration](configuration.md) — `WORKER_SHARED_SECRET`, `SERVER_INTERNAL_URL`.
+- [Configuration](configuration.md) — `XIONGBAO_ROUTINE_SWEEP`, `WORKER_SHARED_SECRET`,
+  `SERVER_INTERNAL_URL`.

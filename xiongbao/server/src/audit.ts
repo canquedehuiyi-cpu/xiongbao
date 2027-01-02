@@ -1,5 +1,5 @@
 import { currentApprovalContext } from "@xiongbao/toolkit/continuation";
-import type { AuditInitiator } from "@xiongbao/toolkit/initiator";
+import type { AuditInitiator, Resumed } from "@xiongbao/toolkit/initiator";
 import {
   and,
   desc,
@@ -795,6 +795,16 @@ export const auditEventTypes = [
    */
   "person.provisioned",
   "person.provision_refused",
+  /*
+   * What an administrator found out about somebody the directory could not take over
+   * (`auth/directory-claims.ts`): the account at the address is theirs, or it is somebody else's, or the
+   * answer was taken back. Target the person whose account it is; payload `externalId`, `directory` and
+   * `account` as they were compared, and for an answer `basis` (how it was checked) and `note`. `own`
+   * when the administrator settled their own.
+   */
+  "person.directory_confirmed",
+  "person.directory_declined",
+  "person.directory_reopened",
   "person.deprovisioned",
   "person.reprovisioned",
   /* An administrator ending a member's computers, and the sweep that ends unused ones. */
@@ -948,12 +958,39 @@ export const auditEventTypes = [
 
 export type AuditEventType = (typeof auditEventTypes)[number];
 
-export type { AuditInitiator };
+export type { AuditInitiator, Resumed };
 
 export const PERSON_INITIATOR: AuditInitiator = { kind: "person" };
 
 /** The deployment acting as itself: at start-up, or refusing a caller it could not identify. */
 export const DEPLOYMENT_INITIATOR: AuditInitiator = { kind: "deployment" };
+
+/**
+ * How a turn goes on after a wait. Its person came back to it (`cameBack`): from then on they want what it
+ * does. Nobody did: it is still the turn it was, and what they have taken back since that one began stays
+ * taken back.
+ */
+export function goesOn(
+  waited: { initiator?: AuditInitiator | undefined; runId?: string },
+  cameBack: { at?: string; said?: true } | undefined,
+): Resumed | undefined {
+  const before = waited.initiator?.resumed;
+  // What they had told it by then they have told it still (`switchedOffBy` in agents/run-mode.ts).
+  if (cameBack && !cameBack.said && before?.said) {
+    const saidAt = before.saidAt ?? before.at;
+    return { ...cameBack, said: true, ...(saidAt ? { saidAt } : {}) };
+  }
+  if (cameBack) return cameBack;
+  return before ?? (waited.runId ? { turn: waited.runId } : undefined);
+}
+
+/** The initiator of a turn that is carried on: the one it had, and how it goes on ({@link goesOn}). */
+export function carriedOnBy(
+  source: AuditInitiator | undefined,
+  resumed: Resumed | undefined,
+): AuditInitiator {
+  return { ...(source ?? PERSON_INITIATOR), ...(resumed ? { resumed } : {}) };
+}
 
 /**
  * The initiator a hop from `fromBotId` runs under.

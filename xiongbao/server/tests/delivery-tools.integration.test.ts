@@ -134,6 +134,7 @@ const toolsFor = (tenantId: string, agentId: string) =>
     board: projector,
     ownerUserId: tenantId,
     agentId,
+    copies: undefined,
     timeZone: () => ZONE,
     recomputeBounces: (tenantId, taskId) =>
       rerunBouncesOf(database, tenantId, taskId, RECOMPUTE_BOUNCE_KEY),
@@ -1644,6 +1645,7 @@ describe("the person's own clock", () => {
       board: projector,
       ownerUserId: tenantId,
       agentId,
+      copies: undefined,
       now: () => monday9,
       savedTimeZone: async () =>
         (await readWorkHours(database, tenantId)).timeZone,
@@ -2747,6 +2749,7 @@ describe("deliver_task re-runs the checks it names (borrowed improvements PR 5)"
       board: projector,
       ownerUserId: card.tenantId,
       agentId: card.agentId,
+      copies: undefined,
       timeZone: () => ZONE,
       rerun: {
         cardHistory: (tenantId, taskId) => gate.cardHistory(tenantId, taskId),

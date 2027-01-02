@@ -150,6 +150,13 @@ function server(device?: string) {
         return Response.json(state);
       }
       if (path.includes("/control")) return Response.json(state);
+      if (path.endsWith("/api/devices"))
+        return Response.json({
+          devices: [
+            { id: "1", deviceId: "laptop-1", name: "笔记本" },
+            { id: "2", deviceId: "desktop-2", name: "台式机" },
+          ],
+        });
       // No polled picture: the device-backed viewer must not depend on one.
       return Response.json(
         { error: "No screenshot right now." },
@@ -158,7 +165,13 @@ function server(device?: string) {
     },
     { preconnect: originalFetch.preconnect },
   ) as typeof fetch;
-  return { calls };
+  return {
+    calls,
+    /** The Bot's person is wanted on this machine now. */
+    moveTo: (deviceId: string) => {
+      state = { ...state, device: { deviceId } };
+    },
+  };
 }
 
 test("a device-backed Bot offers 查看实时画面, which watches the device's screen without taking the wheel", async () => {
@@ -177,7 +190,9 @@ test("a device-backed Bot offers 查看实时画面, which watches the device's 
   expect(
     dialog.querySelector('canvas[aria-label="员工的屏幕，实时"]'),
   ).not.toBeNull();
-  expect(dialog.textContent).toContain("实时画面来自你的设备 laptop-1");
+  await waitFor(() =>
+    expect(dialog.textContent).toContain("实时画面来自你的设备「笔记本」"),
+  );
 
   // A coworker with no page open on the machine yet is explained, and the explanation goes when it casts.
   act(() => socket.say({ type: "status", state: "idle" }));
@@ -233,4 +248,28 @@ test("a container-backed Bot is unchanged: no 查看实时画面, and no live so
   await body().findByRole("dialog", { name: "员工的屏幕" });
   await Bun.sleep(20);
   expect(SocketDouble.opened).toHaveLength(0);
+});
+
+test("the live screen follows to the computer the person is wanted on, and keeps nothing of the other", async () => {
+  const { moveTo } = server("laptop-1");
+  view("bot-4");
+  fireEvent.click(await body().findByRole("button", { name: "查看实时画面" }));
+  const dialog = await body().findByRole("dialog", { name: "员工的屏幕" });
+  await waitFor(() => expect(SocketDouble.opened).toHaveLength(1));
+  const laptop = SocketDouble.opened[0] as SocketDouble;
+  act(() => laptop.say({ type: "status", state: "idle" }));
+  const canvas = dialog.querySelector("canvas");
+
+  // An earlier conversation of the same Bot asks for its person on the other computer.
+  moveTo("desktop-2");
+  await waitFor(() => expect(SocketDouble.opened).toHaveLength(2), {
+    timeout: 3000,
+  });
+  expect(laptop.readyState).toBe(SocketDouble.CLOSED);
+  expect(dialog.querySelector("canvas")).not.toBe(canvas);
+  await waitFor(() =>
+    expect(dialog.textContent).toContain("实时画面来自你的设备「台式机」"),
+  );
+  // What the laptop's screen said of itself is not said of the desktop's.
+  expect(dialog.textContent).not.toContain("员工还没有在这台设备上打开页面");
 });

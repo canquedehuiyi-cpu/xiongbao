@@ -675,28 +675,89 @@ describe("restoring a failed run", () => {
     expect(result.droppedAttachments).toEqual([file]);
     expect(result.restoreIfRunFails).toEqual([]);
   });
+});
 
-  test("a restore puts messages back at the front, ahead of anything parked since", () => {
-    // THE ORDER IS THE POINT. The restored message was typed before whatever was parked while the
-    // failed run was out, and running a correction after the sentence correcting it is the exact
-    // reordering this queue exists to prevent.
-    const failed = attachment("failed");
-    const later = attachment("later");
-    const drained = park([], "one", "use the invoices", [], [failed]);
-    const since = park([], "two", "actually, hold on", [], [later]);
+describe("messages that did not arrive", () => {
+  const kept = (
+    id: string,
+    text: string,
+    status: NonNullable<QueuedMessage["status"]>,
+  ): QueuedMessage => ({
+    id,
+    text,
+    commandIds: ["s1"],
+    attachments: [attachment(`file-${id}`)],
+    status,
+    reason: "账号已断开",
+  });
+  const showing = (
+    queue: readonly QueuedMessage[],
+    entries: QueuedMessage[],
+    here = queue.map((message) => message.id),
+  ) =>
+    reduceQueue(queue, {
+      type: "mirror",
+      kept: entries,
+      here: new Set(here),
+    }).queue;
 
-    const result = reduceQueue(since, { messages: drained, type: "restore" });
+  test("the end of a turn runs only what was parked", () => {
+    const waiting = showing(park([], "one", "待发送"), [
+      kept("unknown", "结果未知的消息", "unknown"),
+      kept("checking", "正在确认的", "checking"),
+      kept("unsent", "没送到的", "unsent"),
+    ]);
 
-    expect(result.queue.map((message) => message.id)).toEqual(["one", "two"]);
-    expect(result.run).toBeNull();
-    expect(result.droppedAttachments).toEqual([]);
+    const result = reduceQueue(waiting, { type: "settle" });
+
+    expect(result.run?.text).toBe("待发送");
+    expect(result.queue.map((message) => message.id)).toEqual([
+      "unknown",
+      "checking",
+      "unsent",
+    ]);
   });
 
-  test("restoring nothing leaves the queue identical, so no render is spent", () => {
-    const queue = park([], "one", "still waiting", [], []);
+  test("a new message takes none of them along", () => {
+    const waiting = showing(
+      [],
+      [
+        kept("unknown", "旧的未知消息", "unknown"),
+        kept("checking", "正在确认的", "checking"),
+        kept("refused", "服务器没收的", "unsent"),
+      ],
+    );
 
-    const result = reduceQueue(queue, { messages: [], type: "restore" });
+    const result = reduceQueue(waiting, {
+      type: "submit",
+      id: "new-1",
+      draft: draft("新提问"),
+      busy: false,
+    });
 
-    expect(result.queue).toBe(queue);
+    expect(result.run?.text).toBe("新提问");
+    expect(result.queue.map((message) => message.id)).toEqual([
+      "unknown",
+      "checking",
+      "refused",
+    ]);
+    expect(result.restoreIfRunFails).toEqual([]);
+  });
+
+  test("what is kept replaces what was shown, ahead of what is parked", () => {
+    const before = showing(park([], "q1", "后来排队的"), [
+      kept("gone", "已经送到的", "checking"),
+    ]);
+
+    const after = showing(before, [kept("left", "没送到的", "unsent")]);
+
+    expect(after.map((message) => message.id)).toEqual(["left", "q1"]);
+  });
+
+  test("a parked message this page no longer holds does not run here", () => {
+    // The computer slept, and another window took it over and sent it.
+    const queue = park(park([], "mine", "还在排"), "theirs", "别处发了");
+
+    expect(showing(queue, [], ["mine"]).map(({ id }) => id)).toEqual(["mine"]);
   });
 });

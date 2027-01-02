@@ -2,6 +2,7 @@ import { createHash, createHmac, randomBytes } from "node:crypto";
 import { and, eq, gt, inArray, isNull, or, sql } from "drizzle-orm";
 import { z } from "zod";
 import { type AuditStore, commitWithAudit, recordAuditEvent } from "../audit";
+import { countTry, forgetTries } from "../auth/password-tries";
 import type { Database } from "../db/client";
 import {
   accounts,
@@ -13,6 +14,8 @@ import {
 } from "../db/schema";
 import { SELF_CLOSURE } from "../people/self-closure";
 import { ACCOUNT_REVOKER } from "../platform/store";
+import { letBackIn } from "../tenant/access";
+import { actAs } from "../tenant/act-as";
 import { asPlatform } from "../tenant/context";
 import {
   type AccountClient,
@@ -22,6 +25,7 @@ import {
 } from "./client";
 import { voidCodes } from "./codes";
 import { isAccountEmail } from "./identity";
+import { noteCutAt } from "./sign-in";
 import { workspaceUsed } from "./workspace-use";
 
 /**
@@ -167,26 +171,9 @@ export function createAccountLinking(deps: {
   }
 
   /** 先记一次再核对，同时猜很多个也只算得到几次。 */
-  async function countTry(userId: string): Promise<void> {
-    const expired = sql`${verifications.expiresAt} <= ${now()}`;
-    const [tries] = await database
-      .insert(verifications)
-      .values({
-        id: triesId(userId),
-        identifier: triesId(userId),
-        value: "1",
-        expiresAt: new Date(now().getTime() + LINK_MS),
-      })
-      .onConflictDoUpdate({
-        target: verifications.id,
-        set: {
-          value: sql`case when ${expired} then '1' else (${verifications.value}::int + 1)::text end`,
-          expiresAt: sql`case when ${expired} then excluded.expires_at else ${verifications.expiresAt} end`,
-        },
-      })
-      .returning({ value: verifications.value });
-    if (Number(tries?.value) > PASSWORD_TRIES)
-      throw new LinkRefusedError("too_many_tries");
+  async function countPassword(userId: string): Promise<void> {
+    const { count } = await countTry(database, triesId(userId), LINK_MS, now());
+    if (count > PASSWORD_TRIES) throw new LinkRefusedError("too_many_tries");
   }
 
   return {
@@ -231,7 +218,7 @@ export function createAccountLinking(deps: {
         if (await deps.ssoRequired())
           throw new LinkRefusedError("sso_required");
         if (await hasPassword(userId)) {
-          await countTry(userId);
+          await countPassword(userId);
           if (!password || !(await deps.passwordMatches(headers, password)))
             throw new LinkRefusedError("password");
         } else if (
@@ -249,9 +236,7 @@ export function createAccountLinking(deps: {
           .insert(verifications)
           .values({ id: attemptId(userId), ...attempt })
           .onConflictDoUpdate({ target: verifications.id, set: attempt });
-        await database
-          .delete(verifications)
-          .where(eq(verifications.id, triesId(userId)));
+        await forgetTries(database, triesId(userId));
         return token;
       }),
 
@@ -360,8 +345,8 @@ export function createAccountLinking(deps: {
       const closed = (await closedForGood(bound))
         ? bound?.accountId
         : undefined;
-      // 改绑以后，断开那时该暂停却还开着的又会跑起来：先补停。
-      if (closed) await deps.pauseWork?.(userId);
+      // 绑上以后，断开那时该暂停却还开着的又会跑起来：先补停。从没断开过的，没有要停的。
+      if (closed || !bound) await deps.pauseWork?.(userId);
       const outcome = await asPlatform(() =>
         commitWithAudit(database, async (audit, transaction) => {
           const [attempt] = token
@@ -402,10 +387,6 @@ export function createAccountLinking(deps: {
 
 type Transaction = Parameters<Parameters<Database["transaction"]>[0]>[0];
 
-/** 接下来这笔事务里的语句换到谁的帧里跑。事务一结束就失效。 */
-export const actAs = (transaction: Transaction, tenant: string) =>
-  transaction.execute(sql`select set_config('app.tenant_id', ${tenant}, true)`);
-
 /**
  * 把账号对应到这个人。每个人、每个账号都只能有一条对应，由表上的主键和唯一约束把关；抢输了就重看一遍
  * 是谁占着，再决定是同一件事还是冲突。
@@ -444,6 +425,9 @@ async function claim(
     }
     // 上面都放行了才换，中途拒绝的话原来那条不动。
     if (mine) {
+      // 断开它的那个版本还不记时刻的，换掉以前补上，和恢复时一样（`service.ts`）。
+      if (mine.disabled)
+        await noteCutAt(transaction, userId, mine.checkedAt.getTime());
       await transaction
         .delete(xiongbaoAccountLinks)
         .where(eq(xiongbaoAccountLinks.userId, userId));
@@ -515,14 +499,23 @@ async function release(
     .where(eq(xiongbaoAccountLinks.userId, userId));
   // 账号以前停用过、这边还没来得及恢复的：刚换到票据，说明它好着，别把旧的停用留在这里。
   if (holder.revokedBy)
-    await transaction
-      .delete(revokedAccess)
-      .where(
-        and(
-          eq(revokedAccess.email, holder.email.toLowerCase()),
-          eq(revokedAccess.revokedBy, ACCOUNT_REVOKER),
-        ),
-      );
+    // 停用前发出去的、排着的一起作废（`letBackIn`）。
+    await letBackIn(
+      transaction as unknown as Database,
+      userId,
+      async (within) => {
+        const lifted = await within
+          .delete(revokedAccess)
+          .where(
+            and(
+              eq(revokedAccess.email, holder.email.toLowerCase()),
+              eq(revokedAccess.revokedBy, ACCOUNT_REVOKER),
+            ),
+          )
+          .returning({ email: revokedAccess.email });
+        return lifted.length > 0;
+      },
+    );
   await transaction.delete(sessions).where(eq(sessions.userId, userId));
   await voidCodes(transaction, userId);
   return undefined;

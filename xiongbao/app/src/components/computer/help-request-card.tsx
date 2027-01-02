@@ -3,7 +3,9 @@ import {
   IconCircleCheck,
   IconHandStop,
 } from "@tabler/icons-react";
+import { NO_ANSWER_YET } from "@xiongbao/shared/approval-outcomes";
 import type { HandoffStatus } from "@xiongbao/shared/computer-control";
+import { useEffect, useState } from "react";
 import { Button } from "@/components/ui/button";
 import {
   Item,
@@ -14,6 +16,7 @@ import {
   ItemTitle,
 } from "@/components/ui/item";
 import { useComputerControl } from "@/lib/computers/use-control";
+import { isStandIn } from "@/lib/copilot/approval-context";
 import { useConversation } from "@/lib/copilot/conversation";
 import { useToolPlace } from "@/lib/copilot/tool-place";
 import { ComputerView } from "./computer-view";
@@ -29,6 +32,9 @@ import { ComputerView } from "./computer-view";
  * It drew nothing before. A Bot that asked without a word and then answered the hand-back with no words either left
  * a turn with nothing in it at all, and the person could not see that anything had happened.
  */
+
+/** 没有结局的请求，问电脑问多久。 */
+const ASKING_MS = 10_000;
 
 /** What the tool returned, as far as this card reads it. */
 type HelpOutcome = {
@@ -96,8 +102,18 @@ export function HelpRequestCard({
 }) {
   const place = useToolPlace();
   const ask = useConversation()?.ask;
-  const outcome = outcomeOf(result);
-  const { control } = useComputerControl(botId, outcome === undefined);
+  // 占着位置的答复、「还没有结果」那句都不是结局：请求可能还开着。
+  const unanswered =
+    result !== undefined && (isStandIn(result) || result === NO_ANSWER_YET);
+  const outcome = unanswered ? undefined : outcomeOf(result);
+  /*
+   * 没有结局的旧请求，问一会儿电脑就不问了：很久以前的对话里，它的答案早就丢了，再问也不会有。
+   */
+  const [asking, setAsking] = useState(true);
+  const { control } = useComputerControl(
+    botId,
+    outcome === undefined && (!unanswered || asking),
+  );
   /*
    * Answered on the computer, and not here yet: the person handed back in a conversation they had left and come back
    * to, and the turn that took the answer is carrying on elsewhere in this tab. Said as done rather than drawn as a
@@ -109,7 +125,20 @@ export function HelpRequestCard({
     control?.request?.toolCallId === toolCallId &&
     control.request.status === "completed";
 
-  if (outcome === undefined && !handedBackHere)
+  const openHere =
+    toolCallId !== undefined &&
+    control?.request?.toolCallId === toolCallId &&
+    (control.request.status === "waiting" ||
+      control.request.status === "taken");
+
+  const settled = unanswered && !openHere && !handedBackHere;
+  useEffect(() => {
+    if (!settled) return;
+    const stop = setTimeout(() => setAsking(false), ASKING_MS);
+    return () => clearTimeout(stop);
+  }, [settled]);
+
+  if (outcome === undefined && !handedBackHere && (!unanswered || openHere))
     return (
       <div className="my-2" data-help-request={toolCallId}>
         <ComputerView
@@ -121,7 +150,9 @@ export function HelpRequestCard({
 
   const ended = handedBackHere
     ? { title: "已接管并交还", done: true }
-    : endedAs(outcome ?? {});
+    : outcome === undefined
+      ? { title: "还没有结果", done: false }
+      : endedAs(outcome);
   /*
    * The Bot's turn ended on the hand-back without a word. Its tool result asks it to say what it does next, and it
    * usually does; when it does not, the conversation says so and offers the nudge, rather than showing a turn with

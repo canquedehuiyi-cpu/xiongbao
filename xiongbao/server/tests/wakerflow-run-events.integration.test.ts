@@ -568,6 +568,23 @@ describe("answering and skipping a question (spec §3.3)", () => {
 });
 
 describe("whose run it is", () => {
+  test("whoever got the crew after the one who started the run does not read whose account was disabled", async () => {
+    const error = "这个账号的访问权限已被收回，没有接着做。";
+    const f = await fixture(async () => ({ status: "failed", error }));
+    const runId = await f.run();
+    const said = async () =>
+      (await f.allEvents(runId)).flatMap(({ payload }) => payload.error ?? []);
+    expect(await said()).toContain(error);
+    await runAsTenant(f.tenantId, () =>
+      database
+        .update(groupTaskRuns)
+        .set({ initiatedBy: `left-${f.tenantId}` })
+        .where(eq(groupTaskRuns.id, runId)),
+    );
+    expect(await said()).toContain("没有接着做。");
+    expect((await said()).join()).not.toMatch(/账号|停用/);
+  });
+
   test("another workspace reads neither the events nor the questions, and cannot answer one", async () => {
     const f = await fixture(askOnReview);
     const runId = await f.run();

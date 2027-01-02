@@ -38,7 +38,11 @@ import type { ComputerSeat } from "./computer-key";
 /** The turn engine's headless-tool types live in the toolkit now; re-exported for this server's callers. */
 export { type HeadlessTool, HeadlessToolSuspension };
 
-import { computerActionIdentity } from "./action-identity";
+import {
+  askedFrom,
+  computerActionIdentity,
+  noteCameBack,
+} from "./action-identity";
 // --- end desktop control ---
 // --- app discovery (sub-project 3) ---
 import { CANDIDATE_REF } from "./app-discovery";
@@ -51,6 +55,7 @@ import {
   ComputerStillStartingError,
   HumanHasControlError,
 } from "./gateway";
+import { isQueued } from "./queued";
 import { CODING_TOOL_GOVERNED_LIKE, type ControlState } from "./schema";
 import {
   type ComputerWaiting,
@@ -58,6 +63,7 @@ import {
   type Reading,
   readHandoff,
   readSecret,
+  type Waited,
   waitForPerson,
 } from "./waits";
 
@@ -310,6 +316,22 @@ function headlessComputerTools(options: {
     { forPerson }: HeadlessToolContext,
     wait: (timeUp?: AbortSignal) => Promise<T>,
   ) => (forPerson ? forPerson(wait) : wait());
+  /** Answered on the spot. Its person came back: what the turn does from here on they want (`cameBackTo`). */
+  const answered = ({
+    result,
+    handedBackAt,
+  }: Extract<Waited, { kind: "answered" }>) => {
+    if (!handedBackAt) return result;
+    const turn = currentApprovalContext();
+    // Also to the turn this one is still part of, and to the one that sent this subagent out.
+    for (const runId of [
+      turn?.runId,
+      (actor.initiator ?? turn?.initiator)?.resumed?.turn,
+      askedFrom.getStore()?.runId,
+    ])
+      if (runId) noteCameBack(runId, handedBackAt);
+    return result;
+  };
   /** Said on a wait the turn's own time limit ended, not the wait's (`nobody-came.ts`). */
   const outOfTime = (timeUp?: AbortSignal) =>
     timeUp?.aborted ? { outOfTime: true } : {};
@@ -508,12 +530,11 @@ function headlessComputerTools(options: {
         limit: lineNumber.optional(),
       }),
       async (input, { toolCallId, signal }) => {
+        const result = await gateway.readFile(seat, actor, input, signal);
+        // 只排了队：没有内容可以记账、可以截短。
+        if (isQueued(result)) return { ok: true, ...result };
         // 第一次踩坑提速：本轮整份读过、没改过的文件，只回一句短提示（`tool-output.ts`）。
-        const read = readLedger.wholeRead(
-          await gateway.readFile(seat, actor, input, signal),
-          input,
-          stepOf(toolCallId),
-        );
+        const read = readLedger.wholeRead(result, input, stepOf(toolCallId));
         if (read.unchanged) return { ok: true, ...read };
         // 期七：没指定行段、又很长的读，只给头尾（`tool-output.ts`）。
         return { ok: true, ...(await shrinkFileRead(read, input)) };
@@ -531,6 +552,8 @@ function headlessComputerTools(options: {
       async (input, { signal }) => {
         readLedger.wrote(input.path);
         const result = await gateway.editFile(seat, actor, input, signal);
+        // 只排了队：不是没改成。说成失败，员工会再改一遍，连上以后就改了两次。
+        if (isQueued(result)) return { ok: true, ...result };
         // Not found or ambiguous: answered in words for the model to retry, never thrown.
         return result.edited
           ? { ok: true, ...result }
@@ -641,7 +664,7 @@ function headlessComputerTools(options: {
             timeUp,
             read,
           });
-          if (waited.kind === "answered") return waited.result;
+          if (waited.kind === "answered") return answered(waited);
           // Stop detaches nobody who already has the wheel: only a request still waiting is withdrawn.
           const withdraw = async () => {
             const current = await gateway
@@ -711,7 +734,7 @@ function headlessComputerTools(options: {
             timeUp,
             read: () => readSecret(gateway, seat, input.label),
           });
-          if (waited.kind === "answered") return waited.result;
+          if (waited.kind === "answered") return answered(waited);
           if (waited.kind === "stopped")
             return { ok: true, result: "The request was cancelled." };
           return park({
@@ -838,6 +861,9 @@ function headlessComputerTools(options: {
               ? {
                   open: false,
                   result: signInToolResult(current) as Record<string, unknown>,
+                  ...(current.status === "signed_in" && current.resolvedAt
+                    ? { handedBackAt: current.resolvedAt.toISOString() }
+                    : {}),
                 }
               : { open: true };
           };
@@ -849,7 +875,7 @@ function headlessComputerTools(options: {
               timeUp,
               read,
             });
-            if (waited.kind === "answered") return waited.result;
+            if (waited.kind === "answered") return answered(waited);
             const over = {
               ok: false,
               stopped: true,

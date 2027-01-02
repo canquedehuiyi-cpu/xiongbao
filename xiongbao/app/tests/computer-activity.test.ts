@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, test } from "bun:test";
 import type { Message } from "@ag-ui/core";
+import { NO_ANSWER_YET } from "@xiongbao/shared/approval-outcomes";
 import {
   type ActivityDetails,
   activityFor,
@@ -9,6 +10,7 @@ import {
   outputOf,
   recordActivity,
 } from "../src/lib/computers/activity";
+import { UNANSWERED } from "../src/lib/copilot/repair-history";
 
 /**
  * What a Bot did on its computer, other than browse.
@@ -318,6 +320,21 @@ describe("reading a conversation's computer calls", () => {
         did: { kind: "write_file", subject: "notes.md", output: "19 bytes" },
       },
     ]);
+  });
+
+  test("what was filled in for a step before its answer came never takes that answer's place", () => {
+    // 先说了别的话，补上的那句存进了对话；重新读一遍，它可能排在真正的答案后面。
+    const asked = call("save", "computer_write_file", { path: "notes.md" });
+    const done = answer("save", '{"ok":true,"path":"notes.md","bytes":19}');
+    for (const filledIn of [UNANSWERED, NO_ANSWER_YET])
+      expect(
+        conversationActivity([asked, done, answer("save", filledIn, "late")]),
+      ).toEqual([
+        {
+          id: "save",
+          did: { kind: "write_file", subject: "notes.md", output: "19 bytes" },
+        },
+      ]);
   });
 
   test("a step that was not carried out says why, and is not drawn as one that ran", () => {

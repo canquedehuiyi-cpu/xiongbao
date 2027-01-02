@@ -2,12 +2,15 @@ import { randomUUID } from "node:crypto";
 import { changesNothing } from "../../../shared/runner-actions";
 import { computerActionOrigin } from "../computer/action-identity";
 import { consentDue } from "../legal/gate";
-import { arrangedNow } from "../xiongbao-account/sign-in";
+import { arrangedNow, cutSinceAsked } from "../xiongbao-account/sign-in";
 import {
+  ACTION_CUT,
+  ASKED_ACTION_CUT,
   actionFingerprint,
   DEVICE_PAUSED,
   DeviceDeliveryError,
   type DeviceQueue,
+  notDone,
 } from "./queue";
 
 /**
@@ -79,6 +82,20 @@ export type DeviceChannel = {
     credentialVersion?: string,
   ) => string;
   revoke: (target: DispatchTarget) => void;
+  /**
+   * The machine was taken away by its owner: what it is doing is stopped (`leaving`), also when it is not
+   * connected, and its connection is closed. Never throws.
+   */
+  letGo: (target: DispatchTarget) => Promise<void>;
+  /**
+   * Closes a connection that may not be used any more. `allowed` false: what the machine is doing is
+   * stopped first, unless it was only paired again (`leaving`); undefined: it could not be asked. Never throws.
+   */
+  turnAway: (
+    target: DispatchTarget,
+    connectionId: string | undefined,
+    allowed: false | undefined,
+  ) => Promise<void>;
   validateConnections: () => Promise<void>;
   flush: (target: DispatchTarget) => Promise<number>;
   /**
@@ -158,6 +175,8 @@ type Pending = {
   reject: (error: Error) => void;
   timer: ReturnType<typeof setTimeout>;
   clearAbort?: () => void;
+  /** Tells the machine to stop it. */
+  cancel: () => void;
 };
 
 export function createDeviceChannel(options?: {
@@ -174,6 +193,13 @@ export function createDeviceChannel(options?: {
     target: DispatchTarget,
     credentialVersion?: string,
   ) => Promise<boolean>;
+  /**
+   * Called before a connection is closed because `authorize` says no, while it can still be written
+   * to: the last chance to tell the computer what to stop. Not when `authorize` failed. True: its person
+   * or the machine itself is not allowed on any more, so the actions it is at are stopped too; not when
+   * it was only paired again.
+   */
+  leaving?: (target: DispatchTarget) => Promise<boolean>;
   validationIntervalMs?: number;
   /** Only for tests: {@link STOP_ANSWER_MS}. */
   stopAnswerMs?: number;
@@ -211,6 +237,59 @@ export function createDeviceChannel(options?: {
     entry.reject(error);
   };
 
+  /** Undefined: it could not be asked. */
+  const authorized = async (
+    target: DispatchTarget,
+    credentialVersion: string | undefined,
+  ): Promise<boolean | undefined> =>
+    options?.authorize
+      ? options.authorize(target, credentialVersion).catch(() => undefined)
+      : true;
+
+  const turnAway: DeviceChannel["turnAway"] = async (
+    target,
+    connectionId,
+    allowed,
+  ) => {
+    const live = () =>
+      connectionId !== undefined &&
+      byDevice.get(keyOf(target)) === connectionId;
+    if (allowed === false && live()) await stopWork(target, connectionId);
+    if (live()) self.revoke(target);
+  };
+
+  /**
+   * Stops what the machine is doing, when it may not go on: its actions and the external employees' work
+   * (`leaving`, which may take a moment). `removed`: it surely may not, so its actions do not wait for that.
+   */
+  const stopWork = async (
+    target: DispatchTarget,
+    connectionId: string | undefined,
+    removed = false,
+  ) => {
+    // Nobody hears how they ended: the connection is closed next.
+    const stopActions = () => {
+      const socket = connectionId ? sockets.get(connectionId) : undefined;
+      for (const entry of socket ? pending.values() : [])
+        if (entry.socket === socket) entry.cancel();
+    };
+    if (removed) stopActions();
+    const stop = await options?.leaving?.(target).catch(() => false);
+    // Again for a removed one: an action let through just before may have been sent meanwhile.
+    if (stop || removed) stopActions();
+  };
+
+  /** Whether this connection may still be used. One that may not is closed. */
+  const stillAllowed = async (
+    target: DispatchTarget,
+    connectionId: string | undefined,
+    credentialVersion: string | undefined,
+  ): Promise<boolean> => {
+    const allowed = await authorized(target, credentialVersion);
+    if (!allowed) await turnAway(target, connectionId, allowed);
+    return allowed === true;
+  };
+
   const sendDirect = async <T>(
     target: DispatchTarget,
     action: string,
@@ -231,14 +310,10 @@ export function createDeviceChannel(options?: {
       const version = connectionId
         ? identities.get(connectionId)?.credentialVersion
         : undefined;
-      const valid = await options.authorize(target, version).catch(() => false);
-      if (!valid) {
-        if (connectionId && byDevice.get(keyOf(target)) === connectionId)
-          self.revoke(target);
+      if (!(await stillAllowed(target, connectionId, version)))
         throw new DeviceActionError(
           "This device registration is no longer valid.",
         );
-      }
       if (socket && byDevice.get(keyOf(target)) !== connectionId)
         throw new DeviceActionError(
           "The device connection changed before dispatch.",
@@ -281,6 +356,7 @@ export function createDeviceChannel(options?: {
         resolve: (value) => resolve(value as T),
         reject,
         clearAbort: () => caller?.removeEventListener("abort", abort),
+        cancel,
         timer: setTimeout(() => {
           cancel();
           drop(
@@ -402,15 +478,24 @@ export function createDeviceChannel(options?: {
       }
     },
 
+    async letGo(target) {
+      const connectionId = byDevice.get(keyOf(target));
+      await stopWork(target, connectionId, true);
+      // Not the connection of a computer that was paired again meanwhile.
+      if (byDevice.get(keyOf(target)) === connectionId) self.revoke(target);
+    },
+
+    turnAway,
+
     async validateConnections() {
       if (!options?.authorize) return;
-      for (const [id, identity] of [...identities]) {
-        const valid = await options
-          .authorize(identity.target, identity.credentialVersion)
-          .catch(() => false);
-        if (!valid && byDevice.get(keyOf(identity.target)) === id)
-          self.revoke(identity.target);
+      const leaving: Promise<void>[] = [];
+      for (const [id, { target, credentialVersion }] of [...identities]) {
+        const allowed = await authorized(target, credentialVersion);
+        // Not waited for here: one that is slow to go does not keep the others in.
+        if (!allowed) leaving.push(turnAway(target, id, allowed));
       }
+      await Promise.all(leaving);
     },
 
     isReachable(target) {
@@ -489,26 +574,52 @@ export function createDeviceChannel(options?: {
            */
           if (queue && (await queue.uncertain(target)) > 0)
             throw new DeviceDeliveryError(DEVICE_PAUSED, false);
+          const asked = computerActionOrigin.getStore();
+          if (
+            queue &&
+            asked?.approvedAt &&
+            (await queue.outlived(target, asked))
+          )
+            throw new DeviceDeliveryError(notDone("unsure"), false);
           // `sendDirect` asks `authorize` itself before writing the frame.
           return sendDirect<T>(target, action, payload, timeoutMs, key, caller);
         })();
       }
+      const origin = computerActionOrigin.getStore();
       const offer = (): Promise<T> => {
         if (!self.isReachable(target)) {
           if (!queue)
             return Promise.reject(new DeviceOfflineError(target.deviceId));
           return (async () => {
-            const origin = computerActionOrigin.getStore();
             const signedInWith = await arrangedNow(target.tenantId);
+            const asker =
+              origin?.actorId === target.tenantId ? undefined : origin?.actorId;
+            const askedWith = asker ? await arrangedNow(asker) : undefined;
+            if (asker && askedWith && (await cutSinceAsked(asker, askedWith))) {
+              // One that is there already, and may have been done, is answered as what became of it, below.
+              if (!(await queue.receipt(target, key)))
+                throw new DeviceDeliveryError(ASKED_ACTION_CUT, false);
+            }
+            // Stopped since it was asked for: it is not left waiting for the computer.
+            if (caller?.aborted)
+              throw new DeviceActionError(
+                "The device action was stopped before dispatch.",
+              );
             await queue.enqueue(target, {
               key,
               action,
               payload,
               signedInWith,
+              ...(askedWith ? { askedWith } : {}),
               ...(origin ? { origin } : {}),
               ...(timeoutMs ? { timeoutMs } : {}),
             });
             const receipt = await queue.receipt(target, key);
+            if (receipt?.dropped)
+              throw new DeviceDeliveryError(
+                asker ? ASKED_ACTION_CUT : ACTION_CUT,
+                false,
+              );
             if (receipt?.state === "completed") return receipt.output as T;
             if (receipt?.state === "unknown" || receipt?.state === "failed")
               throw new DeviceDeliveryError(
@@ -539,7 +650,7 @@ export function createDeviceChannel(options?: {
           ? queue
               .executeOnce<T>(
                 target,
-                { key, action, payload },
+                { key, action, payload, ...(origin ? { origin } : {}) },
                 () =>
                   sendDirect<T>(
                     target,
@@ -565,19 +676,13 @@ export function createDeviceChannel(options?: {
       const version = connectionId
         ? identities.get(connectionId)?.credentialVersion
         : undefined;
-      return options
-        .authorize(target, version)
-        .catch(() => false)
-        .then((valid) => {
-          if (!valid) {
-            if (connectionId && byDevice.get(keyOf(target)) === connectionId)
-              self.revoke(target);
-            throw new DeviceActionError(
-              "This device registration is no longer valid.",
-            );
-          }
-          return offer();
-        });
+      return stillAllowed(target, connectionId, version).then((allowed) => {
+        if (!allowed)
+          throw new DeviceActionError(
+            "This device registration is no longer valid.",
+          );
+        return offer();
+      });
     },
 
     settle(from, frame, connectionId) {

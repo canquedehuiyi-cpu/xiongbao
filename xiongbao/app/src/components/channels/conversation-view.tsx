@@ -5,8 +5,11 @@ import {
   type Ref,
   useCallback,
   useEffect,
+  useLayoutEffect,
+  useMemo,
   useRef,
   useState,
+  useSyncExternalStore,
 } from "react";
 import { useBotLook } from "@/components/agents/bot-look";
 import {
@@ -22,16 +25,75 @@ import {
   Composer,
   type ComposerDraft,
   type ComposerFill,
+  type ComposerProps,
   type CrewOption,
   type DroppedAttachments,
   type QueueAction,
   type QueuedMessage,
   reduceQueue,
 } from "@/components/channels/composer";
+import { isHeldMessage } from "@/components/channels/composer/queue-recovery";
+import { ContinueLine } from "@/components/channels/step-limit-note";
 import { NotifyPrompt } from "@/components/notifications/notify-prompt";
 import { attachmentUrl } from "@/lib/channels/attachments";
+import { notStartedMessage } from "@/lib/channels/not-started";
 import type { RunStage } from "@/lib/channels/run-stage";
+import {
+  attachmentRow,
+  forgetUnsent,
+  heldHere,
+  inFrontOf,
+  inOtherHands,
+  isHereOnly,
+  keepAsking,
+  keepUnsent,
+  leaveUnsent,
+  newUnsent,
+  nothingTakenOver,
+  readyToResend,
+  type Sending,
+  type Settled,
+  sendUnsent,
+  takeUpUnsent,
+  turnsTakenOver,
+  turnsThrough,
+  type UnsentMessage,
+  type UnsentPlace,
+  unsentAt,
+  untilOver,
+  watchUnsent,
+} from "@/lib/channels/unsent";
 import { newId } from "../../lib/new-id";
+
+// Only offer optional notifications on a simple first request. A tool can ask
+// for access in its own card. Leave that decision and its retry alone.
+function firstRequestWithoutTools(messages: readonly Message[]): boolean {
+  let asked = false;
+  for (const message of messages) {
+    if (message.role === "tool") return false;
+    if (message.role === "assistant" && message.toolCalls?.length) return false;
+    if (message.role === "user") {
+      if (asked) return false;
+      asked = true;
+    }
+  }
+  return asked;
+}
+/** What is kept of a message from the moment it leaves the box. */
+const leavingBox = (
+  draft: ComposerDraft,
+  id: string,
+  status: "queued" | "sending",
+) =>
+  newUnsent({
+    id,
+    text: draft.text,
+    commandIds: [...draft.commandIds],
+    attachments: [...draft.attachments],
+    agentId: draft.agentId,
+    crewTemplateId: draft.crewTemplateId,
+    status,
+  });
 
 export function ConversationView({
   messages,
@@ -44,11 +106,14 @@ export function ConversationView({
   elapsedObserved,
   busy = false,
   notice,
+  notificationBlocked = Boolean(notice || acpApprovals),
   attached,
   agents = [],
   crews = [],
   commands,
   channelId,
+  accountId,
+  workspaceId,
   deferUploads = false,
   disabled = false,
   onSendHeld,
@@ -67,7 +132,9 @@ export function ConversationView({
   suggestion,
   fillRef,
   onEmptyChange,
+  box,
   onSubmit,
+  onSettled,
   onStop,
   voiceCall,
   modelPicker,
@@ -92,6 +159,8 @@ export function ConversationView({
   busy?: boolean;
   /** Shown above the composer. An error, or why this conversation is read-only. */
   notice?: ReactNode;
+  /** A channel mounts its notice slot and approval reader even when both draw nothing. */
+  notificationBlocked?: boolean;
   /**
    * A drawer on the composer's top edge, for what the next message answers: a little narrower than
    * the composer, and tucked under it, so the two read as one control.
@@ -110,6 +179,10 @@ export function ConversationView({
    * first send — which leaves the composer exactly as it behaved before attachments existed.
    */
   channelId?: string;
+  /** Current signed-in account id, used to isolate recoverable unsent messages and drafts. */
+  accountId?: string;
+  /** Optional workspace id paired with accountId for storage isolation. */
+  workspaceId?: string;
   /**
    * 还没有对话时附件先放在本地，发送时随草稿交出去（`ComposerDraft.files`），等对话建好再上传。原样交给输入框，
    * 见 `Composer` 的同名属性。只有新对话页的一对一对话用它。
@@ -182,7 +255,15 @@ export function ConversationView({
   fillRef?: Ref<ComposerFill>;
   /** 输入框空不空。See `Composer`. */
   onEmptyChange?: (empty: boolean) => void;
-  onSubmit: (draft: ComposerDraft) => void | Promise<void>;
+  /** 新对话页的输入框：放回来的字和文件，和它们的去向。See `Composer`. */
+  box?: Pick<
+    ComposerProps,
+    "initialValue" | "initialFiles" | "onFilesChange" | "onTakenAway"
+  >;
+  /** `sending` carries the id to send it under, which is what the server is asked about afterwards. */
+  onSubmit: (draft: ComposerDraft, sending: Sending) => void | Promise<void>;
+  /** What the server answered about messages nobody had heard back about (`lib/channels/unsent.ts`). */
+  onSettled?: (settled: Settled) => void;
   /** Stop the Bot mid-answer; forwarded to turn the send button into a stop button. */
   onStop?: () => void;
   voiceCall?: { active: boolean; supported: boolean; onStart(): void };
@@ -193,91 +274,69 @@ export function ConversationView({
   /** The Bot and conversation for the composer's routine clock. See `Composer`. */
   routine?: { agentId: string; channelId: string };
 }) {
-  /*
-   * THE QUEUE LIVES HERE BECAUSE BOTH HALVES OF IT DO.
-   *
-   * The composer is what knows a turn is in flight and is where a message is typed; the transcript
-   * is where the person has to be able to see that it landed. This is the nearest thing that owns
-   * them both, and putting the list in either one would mean handing it straight back out again.
-   *
-   * See `composer/queue.ts` for what this state is worth: it is memory in one tab, it does not
-   * survive a reload, and it is not an outbox.
-   */
   const orbs = useBotLook() === "orb";
-  const [queued, setQueued] = useState<readonly QueuedMessage[]>([]);
+  /*
+   * Where what this conversation is sending is kept until it is known to have arrived. Without an
+   * account or a conversation there is nobody to keep it for: it lives in this mount and goes with it.
+   */
+  const [mountId] = useState(newId);
+  const place = useMemo<UnsentPlace>(
+    () =>
+      accountId && channelId
+        ? { accountId, workspaceId: workspaceId ?? null, channelId }
+        : {
+            accountId: accountId ?? "",
+            channelId: `${channelId ?? ""}#${mountId}`,
+            pageOnly: true,
+          },
+    [accountId, workspaceId, channelId, mountId],
+  );
+  const placeRef = useRef(place);
+
+  const [queued, setQueued] = useState<readonly QueuedMessage[]>(() =>
+    unsentAt(place),
+  );
   const queuedRef = useRef<readonly QueuedMessage[]>(queued);
 
-  /**
-   * Files the queue left behind AND the reason it did, forwarded to the composer so it can say so
-   * rather than leaving somebody to notice on their own that a file they attached is not going to
-   * be sent. See `reduceQueue`'s `droppedAttachments` for the two ways a row gets here.
-   *
-   * Saying so is only half of it, and `releaseStagedAttachment` below is the other half: these rows
-   * are still staged server-side, and telling somebody about them without giving them back is a
-   * warning shipped alongside its own cause.
-   *
-   * The cause travels with them because `reduceQueue` cannot supply it — it reports the same
-   * `Attachment[]` whether the files were bumped off a merged draft by the cap or carried out of the
-   * queue by a message somebody removed, and the composer's sentence for one is false about the
-   * other.
-   *
-   * Only ever set, never appended to: each transition is its own event, and the composer is what
-   * turns a new object here into new rejection lines, one batch per event, rather than this file
-   * accumulating a list nobody here has any other use for.
-   */
   const [droppedAttachments, setDroppedAttachments] =
     useState<DroppedAttachments>();
 
-  /**
-   * A turn this screen started and has not seen finish.
-   *
-   * It is a backstop under `pending` rather than the thing that makes `pending` usable. A caller
-   * that reports the turn honestly already covers the gap between `onSubmit` being called and the
-   * turn showing up in its own state; one that does not leaves a gap in which a person typing
-   * quickly would have their second message read as the start of a second turn, two runs at once on
-   * one thread racing each other's history.
-   *
-   * It cannot be the whole answer, and it was a mistake to let it look like one. This only knows
-   * about turns that came in through the composer. A channel starts turns by other routes — the
-   * first message of a new channel, a button inside a rendered component — and for those the only
-   * thing standing between a parked correction and a mid-answer drain is what the caller passes as
-   * `pending`.
-   *
-   * The composer tracks the same await for its own send button. Two trackers of one promise, which
-   * is duplication, and they cannot drift: they rise in the same tick and fall on the same resolve.
-   * The alternative is a callback out of the composer announcing an edge, which is a larger surface
-   * for the same fact.
-   */
   const [running, setRunning] = useState(false);
+  const runningRef = useRef(running);
+  runningRef.current = running;
+  const [retryingId, setRetryingId] = useState<string | null>(null);
+  const retryingRef = useRef(false);
   const inFlight = pending || running;
-
+  const inFlightRef = useRef(inFlight);
+  inFlightRef.current = inFlight;
+  const mounted = useRef(true);
   /**
-   * Every change to the queue goes through here, so the ref and the state can never disagree.
-   *
-   * The ref is what the decisions read. React state is a render behind, and both callers below have
-   * to know what is actually queued at the moment they are called rather than at the moment they
-   * were last rendered — one of them is an effect firing on the same commit that emptied the list.
-   *
-   * THE WHOLE TRANSITION COMES BACK, NOT JUST THE RUN. It used to hand back `next.run` alone, which
-   * was every caller's whole interest until a failed run became something either of them had to
-   * answer for: a run can only be put back if you know which of the messages in it the queue
-   * contributed, and that is on the transition beside it. Recomputing it out here would mean
-   * re-deriving from a queue this function has already emptied.
+   * What the queue has waited for, by every id it went under, and when. Gone from the list does not mean
+   * over: whoever took it off, this page or another window, may have done so because it had arrived, and a
+   * coworker may still be at it. Only one whose own turn went through here, under whichever of its ids
+   * (`sentAs`), holds nothing back any more.
    */
+  const waitedFor = useRef(
+    new Map<string, { at: number; sentAs: readonly string[] }>(),
+  );
+  const waited = useCallback(() => {
+    const over = turnsThrough(placeRef.current.channelId);
+    for (const [id, { sentAs }] of waitedFor.current)
+      if (sentAs.some((as) => over.has(as))) waitedFor.current.delete(id);
+    return waitedFor.current;
+  }, []);
+  /** The server is being asked whether what the queue waits for is over. */
+  const askingForQueue = useRef(false);
+  /** It said no: the conversation counts as busy for the queue's sake, with no turn of this screen's going. */
+  const waitsElsewhere = useRef(false);
+  /** Rows staged by the composer on this screen: what its per-message cap counts on the server. */
+  const stagedHere = useRef(new Set<string>());
+
   const apply = useCallback((action: QueueAction) => {
     const next = reduceQueue(queuedRef.current, action);
     queuedRef.current = next.queue;
     setQueued(next.queue);
-    // Only on an actual drop, so a settle or a remove that let go of nothing does not hand the
-    // composer a fresh empty array it has no reason to react to.
     if (next.droppedAttachments.length > 0) {
-      /*
-       * THE ACTION IS WHAT SAYS WHICH OF THE TWO CAUSES THIS WAS, and this is the only place that
-       * has both halves. `reduceQueue` reports the same `Attachment[]` whether the files were
-       * bumped off a merged draft by the cap or carried out of the queue by a message somebody
-       * removed, so the cause cannot be recovered downstream — and the composer's sentence for one
-       * of them is false about the other.
-       */
       for (const attachment of next.droppedAttachments) {
         releaseStagedAttachment(attachment);
       }
@@ -292,237 +351,354 @@ export function ConversationView({
     return next;
   }, []);
 
-  /**
-   * WALKING AWAY WITH SOMETHING STILL PARKED IS THE THIRD WAY A ROW LOSES ITS LAST REFERENCE, and
-   * until this it was the one way that said nothing and gave nothing back.
-   *
-   * IT USED TO BE THE FOURTH, and the one that went was a way a row should never have lost its last
-   * reference at all: a drained turn whose send failed used to release everything it was carrying.
-   * That one is now a restore — the messages go back in the queue, still holding their rows — so
-   * the ways out are the two in `apply` above, a removal and the cap's excess, and this.
-   *
-   * The other two go through `apply` above. This one goes through React:
-   * `queue.ts` is candid that the queue "lives and dies with the component holding it" and that
-   * switching channels "takes anything parked in it with it" — but that paragraph is about the
-   * person's WORDS, which they watched land on screen and can retype. It was never a statement
-   * about the staged rows underneath them, and `releaseStagedAttachment` is explicit that a parked
-   * entry holds the only reference anything has to those.
-   *
-   * WHAT IT COSTS TO SKIP, stated because it is smaller than the other two and the fix should be
-   * priced honestly: the upload cap is scoped by `uploadGroup`, minted per composer mount, so this
-   * orphan does not refuse anybody's next pick the way a removal's would — the composer that staged
-   * it is gone and its group with it. It is storage held for up to a day by
-   * `cull-staged-attachments.ts`, not a 409. Worth releasing anyway, because the row is bytes in a
-   * table nobody will ever ask for again and the release is two lines.
-   *
-   * BEST-EFFORT IN THE STRICTEST SENSE. This runs during teardown, so the requests go out into a
-   * component that is already gone and nothing here could act on an answer even in principle —
-   * which is exactly what `releaseStagedAttachment` already is. A tab CLOSING is not this path at
-   * all and is not chased: the page is going, `fetch` on the way out is not reliable, and the
-   * sweeper is the honest answer for that one.
-   *
-   * The ref rather than the state, for the reason `apply` records: on an unmount that follows a
-   * transition in the same commit, the state is a render behind and the ref is not. Empty on
-   * StrictMode's development double-mount, which makes that pass a no-op.
-   */
-  useEffect(
-    () => () => {
-      for (const message of queuedRef.current) {
-        for (const attachment of message.attachments) {
-          releaseStagedAttachment(attachment);
-        }
-      }
-    },
-    [],
-  );
+  /** The queue as what is kept says it stands, this page's own changes and other windows' alike. */
+  const mirror = useCallback(() => {
+    const kept = unsentAt(placeRef.current);
+    const here = heldHere(placeRef.current);
+    const held = queuedRef.current.filter(isHeldMessage);
+    if (
+      JSON.stringify(kept) === JSON.stringify(held) &&
+      queuedRef.current.every(
+        (message) => isHeldMessage(message) || here.has(message.id),
+      )
+    )
+      return;
+    apply({ type: "mirror", kept, here });
+  }, [apply]);
 
-  /**
-   * A RUN BUILT OUT OF THIS QUEUE FAILED, SO THE DRAIN WAITS FOR A TURN BEFORE TRYING AGAIN.
-   *
-   * Without it the restore below is a spin. The drain effect reads `queuedRef` rather than the
-   * state, so the restored messages are visible to it the instant `apply` writes them — and the
-   * commit that clears `running` schedules that effect with no ordering guarantee against the
-   * rejection that restores. The two land in either order, so on a server that is refusing every
-   * request the queue could be re-sent immediately, fail, restore, and be re-sent again, as fast as
-   * the round trip allows. A retry the person did not ask for is not a retry, it is a loop.
-   *
-   * A REF AND NOT STATE, for the reason `queuedRef` is one: the effect that reads this runs on the
-   * commit that clears `running`, and a state update made in the rejection is a render behind. It
-   * also must not itself cause a render — nothing on screen changes when a queue is held back; the
-   * entries are drawn as parked either way.
-   */
-  const heldBack = useRef(false);
+  const settledRef = useRef(onSettled);
+  settledRef.current = onSettled;
+  const tell = useCallback((settled: Settled) => {
+    if (mounted.current) settledRef.current?.(settled);
+  }, []);
 
-  /**
-   * PUT A FAILED RUN'S MESSAGES BACK WHERE THEY CAME FROM, and hold the drain until somebody asks.
-   *
-   * The one answer to a failed send, used by both paths that can produce a run. See the drain's
-   * `catch` for why restoring rather than releasing, and `heldBack` for why the hold.
-   */
-  const restoreFailedRun = useCallback(
-    (messages: readonly QueuedMessage[]) => {
-      if (messages.length === 0) {
-        return;
-      }
-      // Before the restore, not after: the effect reads both off refs, and the guard has to be
-      // true by the moment the queue is non-empty again rather than one statement later.
-      heldBack.current = true;
-      apply({ messages, type: "restore" });
-    },
-    [apply],
-  );
+  /* The account became known, or changed, under an open conversation. Before it is painted. */
+  useLayoutEffect(() => {
+    const before = placeRef.current;
+    if (before === place) return;
+    const queue = queuedRef.current;
+    const claimed = before.accountId === "" && !place.pageOnly;
+    // Nobody knew whose these were: they are this account's. Kept there before the queue looks there.
+    if (claimed)
+      for (const message of queue)
+        keepUnsent(place, newUnsent({ status: "queued", ...message }));
+    placeRef.current = place;
+    if (claimed) for (const message of queue) forgetUnsent(before, message.id);
+    else leaveBehind(before, queue);
+    mirror();
+  }, [mirror, place]);
 
-  const start = async (draft: ComposerDraft) => {
-    setRunning(true);
-    try {
-      await onSubmit(draft);
-    } finally {
-      setRunning(false);
-    }
-  };
+  useEffect(() => {
+    const off = watchUnsent(mirror);
+    mirror();
+    const stopAsking = keepAsking(place, tell);
+    return () => {
+      off();
+      stopAsking();
+    };
+  }, [mirror, place, tell]);
+
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+      leaveBehind(placeRef.current, queuedRef.current);
+    };
+  }, []);
+
   /** Read through a ref so an inline `onSubmit` from the route does not re-run the drain effect. */
-  const startRef = useRef(start);
-  startRef.current = start;
+  const submitRef = useRef(onSubmit);
+  submitRef.current = onSubmit;
 
   /**
-   * Send now, or park it. Which one is the composer's call: it holds the only accurate view of
-   * whether a turn is in flight, and `reduceQueue` holds what follows from the answer.
+   * One run, and the messages it is made of. They are kept until it is known to have arrived: a
+   * connection that goes before the answer leaves them on the queue, asked after and never sent again
+   * by themselves. `box` is the one the composer puts back itself when the send is refused.
    */
+  const send = useCallback(
+    async (
+      draft: ComposerDraft,
+      parts: readonly QueuedMessage[],
+      box?: string,
+    ) => {
+      setRunning(true);
+      try {
+        await sendUnsent(
+          placeRef.current,
+          parts.map((part) => newUnsent({ ...part, status: "sending" })),
+          (sending) => submitRef.current(draft, sending),
+          {
+            box: () => (mounted.current ? box : undefined),
+            // The server starts nothing twice under one id where it is handed to another coworker.
+            sameId: draft.agentId !== null,
+            tell,
+          },
+        );
+      } finally {
+        setRunning(false);
+      }
+    },
+    [tell],
+  );
+
+  /** The coworker this conversation is with: naming anybody else hands them the message. */
+  const workerRef = useRef(typist?.agentId);
+  workerRef.current = typist?.agentId;
+
   const submit = useCallback(
-    (draft: ComposerDraft, whileBusy: boolean) => {
+    (draft: ComposerDraft, busy: boolean) => {
+      const id = newId();
+      // Another window may have sent or removed one of these since.
+      mirror();
+      /*
+       * The queue waits for something this screen does not see going: sent with it now, this one would cut
+       * that off. Not where what it waits for is drawn here as not sent: sending is the person's answer to it.
+       * Nor one for another coworker, which the queue would not remember.
+       */
+      const handsOff =
+        draft.agentId !== null && draft.agentId !== workerRef.current;
+      // Handed over as it always was where this screen has no turn going, though the composer lets go of it.
+      const handedOver =
+        busy && handsOff && waitsElsewhere.current && !runningRef.current;
+      const whileBusy =
+        (busy && !handedOver) ||
+        (draft.crewTemplateId === null &&
+          !handsOff &&
+          (askingForQueue.current ||
+            queuedRef.current.some(
+              (message) =>
+                !isHeldMessage(message) &&
+                inFrontOf(placeRef.current, message.id).some((one) =>
+                  inOtherHands(placeRef.current, one.id),
+                ),
+            )));
+      if (whileBusy)
+        keepUnsent(placeRef.current, leavingBox(draft, id, "queued"));
+      for (const attachment of draft.attachments) {
+        const row = attachmentRow(attachment);
+        if (row) stagedHere.current.add(row);
+      }
       const next = apply({
         busy: whileBusy,
         draft,
-        id: newId(),
+        id,
         type: "submit",
+        handsOff,
       });
       if (!next.run) {
         return undefined;
       }
-      const started = startRef.current(next.run);
-      /*
-       * A SEND THAT TOOK THE QUEUE WITH IT AND THEN FAILED LEAVES THE PARKED HALF HELD BY NOBODY,
-       * which is the same shape the drain effect below answers, and with the same line.
-       *
-       * The ordinary send is not this. Its run IS the draft in the box, and the composer's `catch`
-       * puts those words and those chips straight back — so `restoreIfRunFails` is empty for it and
-       * this branch never runs. It is only the join, where `reduceQueue` empties the queue into an
-       * outgoing draft, that produces a run carrying messages the composer never had.
-       *
-       * WHICH MESSAGES IS THE QUEUE'S ANSWER AND NOT ONE COMPUTED HERE. By the time this rejects,
-       * the queue that knew where each message came from is empty; `restoreIfRunFails` was decided
-       * on the transition that emptied it. Restoring the composer's own as well would queue a
-       * second copy of the words that are back in somebody's box.
-       *
-       * `started` IS WHAT GOES BACK TO THE COMPOSER, not the promise this `catch` derives from it.
-       * The composer needs the rejection to restore the words, so the failure must still be its to
-       * handle; the derived promise exists only to hang the restore off, is settled by the `catch`
-       * itself, and is deliberately dropped.
-       */
-      if (next.restoreIfRunFails.length > 0) {
-        const carried = next.restoreIfRunFails;
-        void started.catch(() => {
-          restoreFailedRun(carried);
-        });
-      }
-      return started;
+      const { attachments } = next.run;
+      return send(
+        next.run,
+        [
+          ...next.restoreIfRunFails,
+          leavingBox(
+            {
+              ...draft,
+              attachments: draft.attachments.filter((attachment) =>
+                attachments.includes(attachment),
+              ),
+            },
+            id,
+            "sending",
+          ),
+        ],
+        // The composer has emptied already, and puts nothing back: refused, it stays here as not sent.
+        handedOver ? undefined : id,
+      );
     },
-    [apply, restoreFailedRun],
+    [apply, mirror, send],
   );
 
-  /**
-   * The turn ended. Whatever was waiting for it goes now, as one message.
-   *
-   * KEYED ON THE TURN BEING OVER AND NOT ON HOW IT ENDED, which is what makes Stop useful rather
-   * than final: a person who parks a correction and then presses Stop has said "not that, this",
-   * and this is the line that hears the second half of it. A finished run, a failed one and a
-   * stopped one all arrive here the same way, so there is no stop path to forget.
-   *
-   * The one edge it watches is `inFlight` falling, and it does not watch the queue. Nothing can be
-   * parked while the conversation is idle: the composer only parks when it believes a turn is in
-   * flight, and it believes that from the same value this effect reads. A queue that grew here
-   * without a turn to wait for would be a queue that never drains, so if that ever becomes possible
-   * this dependency list is where it will show up.
-   *
-   * IT REFUSES WHILE THE CONVERSATION IS DISABLED, which is the one thing "however it ended" must
-   * not be read to cover. A coworker deleted mid-turn takes the channel with it: the composer stops
-   * accepting messages and the notice under it says the conversation can no longer reply, and a
-   * queue that drained anyway would post one more user turn into a channel the screen has already
-   * said is finished. The cost is that anything parked when that happens stays on screen unrun,
-   * under a notice that explains why, which is the honest half of the trade.
-   *
-   * AND IT REFUSES ONCE A DRAIN HAS FAILED, until a turn starts. See `heldBack`.
-   */
-  useEffect(() => {
-    if (inFlight) {
-      /*
-       * A TURN STARTING IS WHAT LETS A HELD-BACK QUEUE GO AGAIN, and it is the only thing that
-       * does. Every way a turn starts is somebody asking for one — a send, a parked message joined
-       * to it, a button inside a rendered card — so the retry is always something a person did,
-       * never this effect trying again on its own.
-       */
-      heldBack.current = false;
-      return;
-    }
-    if (disabled || heldBack.current || queuedRef.current.length === 0) {
-      return;
-    }
+  const retryQueued = useCallback(
+    (id: string) => {
+      // 同步锁防连点：同一条或当前已有请求在飞时绝不重复发出。
+      if (retryingRef.current || inFlightRef.current || disabled) return;
+      retryingRef.current = true;
+      setRetryingId(id);
+      void (async () => {
+        // Asked once more first: what has arrived since is not sent again.
+        const target = await readyToResend(placeRef.current, id, tell);
+        if (!target) return;
+        if (!mounted.current || inFlightRef.current) {
+          leaveUnsent(placeRef.current, id);
+          return;
+        }
+        await send(
+          {
+            text: target.text,
+            agentId: target.agentId ?? null,
+            crewTemplateId: target.crewTemplateId ?? null,
+            commandIds: [...target.commandIds],
+            isEmpty: target.text.trim().length === 0,
+            attachments: [...target.attachments],
+          },
+          [target],
+        );
+      })()
+        .catch(() => undefined)
+        .finally(() => {
+          retryingRef.current = false;
+          if (mounted.current) setRetryingId(null);
+        });
+    },
+    [disabled, send, tell],
+  );
+
+  const waitsForOne = useCallback(() => {
+    const ahead = queuedRef.current.flatMap((message) =>
+      isHeldMessage(message) ? [] : inFrontOf(placeRef.current, message.id),
+    );
+    const ids = waited();
+    // One whose turn went through here is only still to be taken off the list: it is not waited for again.
+    const over = turnsThrough(placeRef.current.channelId);
+    for (const { sentAs, at } of ahead)
+      if (!sentAs.some((id) => over.has(id)))
+        for (const id of sentAs) ids.set(id, { at, sentAs });
+    return ahead.length > 0;
+  }, [waited]);
+  /** Read as it changes: the one it waits for may be in another window's hands, and is not in the queue here. */
+  const held = useSyncExternalStore(watchUnsent, waitsForOne, () => false);
+  /** Send what is in line, if nothing is in its way now. */
+  const drain = useCallback(() => {
+    // The server may have taken a while to answer: another window may have taken one of these over since.
+    mirror();
+    if (inFlightRef.current || waitsForOne()) return;
     const next = apply({ type: "settle" });
     if (!next.run) {
       return;
     }
-    const carried = next.restoreIfRunFails;
-    void startRef.current(next.run).catch(() => {
-      /*
-       * Swallowed on purpose, and only here. A failed send from the composer throws so the composer
-       * can put the words back in the box; the box for these is the queue they came out of, and the
-       * screen already reports the failed turn through its own notice.
-       *
-       * IT USED TO DELETE THE STAGED ROWS INSTEAD, AND THAT WAS DATA LOSS. The reasoning was that
-       * the queue had emptied to build this draft and nothing retried it, so the rows behind
-       * `run.attachments` were referenced by nothing and might as well be given back rather than
-       * waiting for the sweep. The second half of that sentence was never true: `channel-chat.tsx`
-       * adds the user message to the transcript BEFORE the run and leaves it there when the run
-       * fails, so the files were referenced by a message the person is looking at. Releasing them
-       * emptied the tiles under a message that stayed on screen, with nothing said and no way back.
-       *
-       * SO THE MESSAGES GO BACK IN THE QUEUE, WHOLE. Their words, their `/` chips and the rows the
-       * run actually carried return as parked entries — visible in the transcript, carried by the
-       * next turn, and released only if somebody takes one back by hand. Deleting on an explicit
-       * removal is the one gesture that has ever justified it; a run that failed is not that.
-       *
-       * `restoreIfRunFails` RATHER THAN THE QUEUE THIS DRAINED, WHICH FOR A DRAIN IS NEARLY THE
-       * SAME LIST AND IS NOT THE SAME CLAIM. The cap may have bumped attachments off the joined
-       * draft on the way out, and `apply` released those as the run was built; restoring the
-       * original entries would re-queue messages pointing at rows that are gone. Spelling it as the
-       * queue's own answer is also what lets `submit` — where the two are further apart still — use
-       * the identical line.
-       *
-       * NOT INSIDE `start`, AND THAT IS LOAD-BEARING. `start` is also called from `submit`, where
-       * the promise goes back to the composer and the composer restores its own draft. Restoring
-       * everything a run carries from inside `start` would queue a second copy of the words that
-       * are back in the box, so the decision belongs to the call sites — this one, and the join in
-       * `submit`, which answers the same question from the same list.
-       */
-      restoreFailedRun(carried);
+    void send(next.run, next.restoreIfRunFails).catch(() => undefined);
+  }, [apply, mirror, send, waitsForOne]);
+
+  useEffect(() => {
+    if (inFlight || disabled) return;
+    waitsElsewhere.current = false;
+    if (!queued.some((message) => !isHeldMessage(message))) {
+      waited().clear();
+      return;
+    }
+    mirror();
+    // What was sent from here and did not arrive, wherever from: what was typed behind it waits until it
+    // is gone from the queue and no turn is going on it, or until another turn has begun.
+    if (held || waitsForOne()) return;
+    const over = turnsTakenOver(place.channelId);
+    const ids = new Map([
+      ...[...waited()].map(([id, { at }]) => [id, at] as const),
+      ...over,
+    ]);
+    if (ids.size === 0 || place.pageOnly) {
+      drain();
+      return;
+    }
+    askingForQueue.current = true;
+    const stop = untilOver(place.channelId, ids, (answer) => {
+      const missing = answer.missing.filter((id) => !over.has(id));
+      if (!answer.idle) {
+        waitsElsewhere.current = true;
+        // The conversation counts as busy from here on, and asks on by itself until that turn is over.
+        tell({
+          taken: [],
+          missing,
+          waiting: [],
+          running: false,
+          idle: false,
+          elsewhere: true,
+        });
+        return;
+      }
+      tell({ ...answer, missing });
+      askingForQueue.current = false;
+      waited().clear();
+      nothingTakenOver(place.channelId);
+      drain();
     });
-  }, [apply, disabled, inFlight, restoreFailedRun]);
+    return () => {
+      askingForQueue.current = false;
+      stop();
+    };
+  }, [
+    disabled,
+    drain,
+    held,
+    inFlight,
+    mirror,
+    place,
+    queued,
+    tell,
+    waited,
+    waitsForOne,
+  ]);
+
+  const drawn = useMemo(
+    () => new Set(messages.map((message) => message.id)),
+    [messages],
+  );
+  /*
+   * One being asked after that the transcript already shows is not drawn twice: where it stands is said
+   * under the transcript until the answer comes. But one the browser could not store: that it goes with
+   * this page is said nowhere else.
+   */
+  const waiting = queued
+    .filter(
+      (message) =>
+        message.status !== "checking" ||
+        isHereOnly(place, message.id) ||
+        !(message as UnsentMessage).sentAs.some((id) => drawn.has(id)),
+    )
+    // One still in line goes with this page too, when the browser could not store it.
+    .map((message) =>
+      isHereOnly(place, message.id) ? { ...message, hereOnly: true } : message,
+    );
+
+  /*
+   * The conversation stands at a message the server kept and no coworker was given: 熊宝 was cut before
+   * its turn began. It can be sent from where it stands, words and files as they were. From the press on
+   * it is one that was not sent like any other: asked after first, and drawn with them if it fails.
+   */
+  const notStarted = useMemo(() => notStartedMessage(messages), [messages]);
+  const sendable =
+    notStarted !== null &&
+    !disabled &&
+    !inFlight &&
+    !restoring &&
+    !queued.some((message) => message.id === notStarted.id);
+  const placed = useMemo<readonly TranscriptNote[] | undefined>(() => {
+    if (!sendable) return notes;
+    return [
+      ...(notes ?? []),
+      {
+        key: "not-started",
+        anchor: null,
+        node: (
+          <ContinueLine
+            dataAttribute="data-not-started"
+            onContinue={() => {
+              takeUpUnsent(placeRef.current, {
+                ...notStarted,
+                at: Date.now(),
+              });
+              mirror();
+              retryQueued(notStarted.id);
+            }}
+            press="重新发送"
+            said={
+              notStarted.attachments.length > 0 ? "原文和附件都在" : "原文还在"
+            }
+          />
+        ),
+      },
+    ];
+  }, [mirror, notStarted, notes, retryQueued, sendable]);
 
   return (
     <div className="flex flex-col flex-1 min-h-0">
       <div className="flex flex-1 min-h-0">
-        {/*
-         * The commands and their names as one string, rather than the option objects.
-         *
-         * The transcript needs them only to tell a real skill chip from a message that happens to
-         * begin with a slash, and to name it; its message rows are memoised on primitives — handing them an
-         * array would give every message a new prop identity on each refetch and re-render the whole
-         * conversation to change nothing.
-         */}
         <ChatTranscript
           {...(acpApprovals ? { acpApprovals } : {})}
           compaction={compaction}
-          {...(notes ? { notes } : {})}
+          {...(placed ? { notes: placed } : {})}
           threadId={threadId}
           busy={busy}
           commandLabels={skillLabels(commands ?? [])}
@@ -532,8 +708,11 @@ export function ConversationView({
           messages={messages}
           onRemoveQueued={(id) => {
             apply({ id, type: "remove" });
+            forgetUnsent(place, id);
           }}
-          queued={queued}
+          onRetryQueued={retryQueued}
+          retryDisabled={disabled || inFlight || retryingId !== null}
+          queued={waiting}
           restoring={restoring}
           {...(stopped ? { stopped } : {})}
           {...(typist ? { typist } : {})}
@@ -562,12 +741,15 @@ export function ConversationView({
         data-slot="composer-column"
       >
         {notice}
-        {/*
-         * Notifications are offered once this person has started a task: a Bot is working for them,
-         * so what a notification is for is plain. Read off the transcript, so the conversation a
-         * first message from home opens offers it too.
-         */}
-        {messages.some((message) => message.role === "user") ? (
+        {!busy &&
+        !inFlight &&
+        !notificationBlocked &&
+        !disabled &&
+        !restoring &&
+        !stopped &&
+        !attached &&
+        queued.length === 0 &&
+        firstRequestWithoutTools(messages) ? (
           <NotifyPrompt />
         ) : null}
         {/*
@@ -599,12 +781,15 @@ export function ConversationView({
           {...(suggestion !== undefined ? { suggestion } : {})}
           {...(fillRef ? { fillRef } : {})}
           {...(onEmptyChange ? { onEmptyChange } : {})}
+          {...box}
           statusLine={statusLine}
           {...(routine ? { routine } : {})}
           agents={agents}
           crews={crews}
           autoFocus={autoFocus}
           {...(channelId ? { channelId } : {})}
+          {...(accountId ? { accountId } : {})}
+          {...(workspaceId ? { workspaceId } : {})}
           {...(deferUploads ? { deferUploads } : {})}
           {...(commands ? { commands } : {})}
           className="relative w-full mt-auto"
@@ -652,9 +837,17 @@ export function ConversationView({
            * `queued` and not `queuedRef`: this is a render, so the state is the value React is
            * drawing from, and the ref exists for the callbacks that cannot wait a render. They
            * agree here anyway — `apply` writes both on the same line.
+           *
+           * ONLY ROWS STAGED ON THIS SCREEN. One kept from an earlier visit was staged by a composer
+           * that is gone, so the server does not count its files against this one.
            */
           queuedAttachmentCount={queued.reduce(
-            (total, message) => total + message.attachments.length,
+            (total, message) =>
+              total +
+              message.attachments.filter((attachment) => {
+                const row = attachmentRow(attachment);
+                return row === undefined || stagedHere.current.has(row);
+              }).length,
             0,
           )}
           /*
@@ -668,6 +861,28 @@ export function ConversationView({
       </div>
     </div>
   );
+}
+
+/**
+ * LEAVING A CONVERSATION WITH MESSAGES PARKED IN IT. They will not run by themselves any more: each
+ * stays kept as one that was not sent, files and all. Where there was nobody to keep them for, they go
+ * with the mount and their files are given back.
+ */
+function leaveBehind(
+  place: UnsentPlace,
+  queue: readonly QueuedMessage[],
+): void {
+  for (const message of queue) {
+    if (!place.pageOnly) {
+      if (!isHeldMessage(message)) leaveUnsent(place, message.id);
+      continue;
+    }
+    forgetUnsent(place, message.id);
+    if (isHeldMessage(message)) continue;
+    for (const attachment of message.attachments) {
+      releaseStagedAttachment(attachment);
+    }
+  }
 }
 
 /**

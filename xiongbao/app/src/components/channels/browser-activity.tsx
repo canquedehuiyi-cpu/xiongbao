@@ -22,6 +22,17 @@ const LOOKS: ReadonlySet<string> = new Set([
   "computer_snapshot",
 ]);
 
+/** 只排了队、或者还没有结果的一步怎么说：未完成式，「打开页面」，不是「打开了页面」。 */
+const NOT_DONE_YET: Readonly<Record<string, string>> = {
+  computer_navigate: "打开页面",
+  computer_read: "读取页面",
+  computer_snapshot: "查看页面结构",
+  computer_click: "点击页面",
+  computer_type: "填写字段",
+  computer_key: "按键",
+  computer_scroll: "滚动页面",
+};
+
 /** Whether a tool call is one of the browser steps a tool group draws with its page link. */
 export function isBrowserStep(item: BrowserStep): boolean {
   return BROWSER_STEPS.has(item.toolCall.function.name);
@@ -79,13 +90,21 @@ export function browserStepDetails(step: BrowserStep) {
    * stopped before, and one nobody knows the end of are not drawn as done, nor as a plain failure.
    */
   const outcome = readOutcome(step.result);
-  const notDone = outcome?.ok === false || result.refused === true;
+  const queued = outcome?.queued === true;
+  // 没有答复，或者只有一条占位的：还不知道做没做。
+  const pending = outcome === null;
+  const notDone = !queued && (outcome?.ok === false || result.refused === true);
   const unknown =
     notDone &&
     outcome?.unknown === true &&
     !LOOKS.has(step.toolCall.function.name);
   return {
-    label: ownToolLabel(step.toolCall.function.name) ?? undefined,
+    label:
+      (queued || (pending && step.result !== undefined)
+        ? NOT_DONE_YET[step.toolCall.function.name]
+        : undefined) ??
+      ownToolLabel(step.toolCall.function.name) ??
+      undefined,
     href: url?.href,
     title:
       navigation && typeof result.title === "string" && result.title.trim()
@@ -93,12 +112,13 @@ export function browserStepDetails(step: BrowserStep) {
         : url?.hostname,
     failed: notDone && !unknown,
     unknown,
+    queued,
     // The SDK's own `Error: <message>` is about the page's code, not something a person can act on.
     reason:
       typeof outcome?.reason === "string" && !step.result?.startsWith("Error:")
         ? outcomeForPerson(outcome.reason)
         : undefined,
-    visited: navigation && result.ok === true,
-    pending: step.result === undefined,
+    visited: navigation && result.ok === true && !queued,
+    pending,
   };
 }

@@ -1,5 +1,6 @@
 import { IconFingerprint, IconShieldLock } from "@tabler/icons-react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { Link } from "@tanstack/react-router";
 import { PageRows } from "@/components/layout/page-shell";
 import { SettingsSection } from "@/components/settings/settings-section";
 import {
@@ -12,6 +13,10 @@ import {
 } from "@/components/ui/item";
 import { Separator } from "@/components/ui/separator";
 import { Switch } from "@/components/ui/switch";
+import {
+  directoryClaimsQueryOptions,
+  isOpen,
+} from "@/lib/directory-claims/queries";
 import { setEnterpriseSettingMutationOptions } from "@/lib/enterprise/mutations";
 import { enterpriseOverviewQueryOptions } from "@/lib/enterprise/queries";
 
@@ -37,6 +42,11 @@ function SignInRows() {
   const setSetting = useMutation(
     setEnterpriseSettingMutationOptions(queryClient),
   );
+  const claims = useQuery({
+    ...directoryClaimsQueryOptions(),
+    enabled: overview.data?.scim.configured === true,
+  });
+  const unsettled = claims.data?.claims?.filter(isOpen).length ?? 0;
   if (overview.isPending) return null;
   if (overview.error || !overview.data?.settings) {
     return (
@@ -97,6 +107,12 @@ function SignInRows() {
               <ItemDescription className="line-clamp-none text-destructive">
                 还没设置
                 SCIM_SIGN_IN_PROVIDER，目录新建的人第一次登录会被拒。请写明他们用哪个公司登录：okta、microsoft，或登记公司登录时用的编号。
+              </ItemDescription>
+            ) : null}
+            {unsettled > 0 ? (
+              <ItemDescription className="line-clamp-none">
+                有 {unsettled} 个人目录认不出来，
+                <Link to="/settings/team/people">到成员页逐个核实</Link>。
               </ItemDescription>
             ) : null}
           </ItemContent>

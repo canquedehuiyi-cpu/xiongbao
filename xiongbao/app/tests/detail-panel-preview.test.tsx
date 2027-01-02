@@ -272,6 +272,62 @@ test("a delivery card's 预览 is scoped by its task", async () => {
   });
 });
 
+test("a delivery card's and a turn's 预览 name the version they announced", async () => {
+  const sha256 = "a".repeat(64);
+  const rows = [
+    {
+      content: (
+        <DeliveryChatCard
+          agentName="小周"
+          event={{
+            kind: "delivered",
+            taskId: "t1",
+            agentId: "bot-1",
+            deliverable: {
+              kind: "deliverable",
+              workspaceFiles: ["a/b.pdf"],
+              keptFiles: [{ path: "a/b.pdf", sha256 }],
+            },
+          }}
+        />
+      ),
+      target: { botId: "bot-1", path: "a/b.pdf", scope: { task: "t1" } },
+    },
+    {
+      content: (
+        <EventArtifacts
+          channelId="c1"
+          groups={[
+            {
+              ...group("c.pdf"),
+              files: [{ ...file("c.pdf"), runId: "r7", sha256 }],
+            } as never,
+          ]}
+        />
+      ),
+      target: {
+        botId: "b1",
+        path: "c.pdf",
+        scope: { channel: "c1", run: "r7" },
+      },
+    },
+  ];
+  for (const { content, target } of rows) {
+    const router = await openPage({}, content);
+    await act(async () => {
+      ui()
+        .getByRole("button", { name: `预览 ${target.path}` })
+        .click();
+    });
+    await waitFor(() => expect(searchOf(router).preview).toBeDefined());
+    expect(decodePreview(searchOf(router).preview)).toEqual({
+      ...target,
+      version: sha256,
+    });
+    cleanup();
+  }
+});
+
 test("a file with nothing to preview (svg) has no 预览 button", async () => {
   await openPage(
     {},

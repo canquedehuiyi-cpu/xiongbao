@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { createHash } from "node:crypto";
 import type { BaseEvent } from "@ag-ui/client";
 import type { MiddlewareHandler } from "hono";
 import { Hono } from "hono";
@@ -64,6 +65,7 @@ function build(
     allow?: boolean;
     audit?: boolean;
     frame?: SignInFrame;
+    read?: (input: { path: string }) => Promise<Uint8Array | "absent" | null>;
   } = {},
 ) {
   const audits: AuditEventInput[] = [];
@@ -105,6 +107,8 @@ function build(
         statted.push(input.path);
         return baseStat(seat, input);
       }) as never,
+      readForCheck: (async (_seat: unknown, input: { path: string }) =>
+        over.read ? over.read(input) : null) as never,
     },
     ...(over.audit === false
       ? {}
@@ -253,6 +257,69 @@ describe("POST /api/computers/:botId/open", () => {
       }),
     );
     expect(res.status).toBe(400);
+  });
+
+  /*
+   * 交付卡上的网页指明了交付时的那一版。内容源给的永远是文件夹里现在的文件，首页换过了还照开，
+   * 就成了拿别人后来写的页面冒充交付的那一份。
+   */
+  describe("a named version of the page", () => {
+    const page = new TextEncoder().encode("<h1>甲</h1>");
+    const sha256 = createHash("sha256").update(page).digest("hex");
+    const task = { task: "t1", sha256 };
+
+    test("opens while the folder's index.html is still that version", async () => {
+      const asked: string[] = [];
+      const { app, audits } = build({
+        read: async ({ path }) => {
+          asked.push(path);
+          return page;
+        },
+      });
+      const res = await open(app, dirBody("site", task));
+      expect(res.status).toBe(200);
+      expect(((await res.json()) as { url: string }).url).toContain("/__open/");
+      expect(asked).toEqual(["site/index.html"]);
+      expect(audits).toHaveLength(1);
+    });
+
+    test("another version, no answer or a failed read is a 409 and no link", async () => {
+      const cases: Parameters<typeof build>[0][] = [
+        { read: async () => new TextEncoder().encode("<h1>乙</h1>") },
+        { read: async () => "absent" },
+        { read: async () => null },
+        {
+          read: async () => {
+            throw new Error("down");
+          },
+        },
+      ];
+      for (const over of cases) {
+        const { app, audits } = build(over);
+        const res = await open(app, dirBody("site", task));
+        expect(res.status).toBe(409);
+        expect(await res.json()).toMatchObject({ version: "changed" });
+        expect(audits).toEqual([]);
+      }
+    });
+
+    test("a version that is not a digest is a 400, and without one nothing is read", async () => {
+      const { app } = build({ read: async () => page });
+      for (const bad of ["", "abc", 5, null])
+        expect(
+          (await open(app, dirBody("site", { task: "t1", sha256: bad })))
+            .status,
+        ).toBe(400);
+      let reads = 0;
+      const plain = build({
+        read: async () => {
+          reads++;
+          return page;
+        },
+      });
+      expect((await open(plain.app, dirBody())).status).toBe(200);
+      expect(reads).toBe(0);
+    });
   });
 
   describe("port mode", () => {

@@ -11,6 +11,7 @@ import {
   DELIVERY_EVENTS as FROM_TOOLS,
 } from "../src/tasks/delivery-tools";
 import { taskEventSentence } from "../src/tasks/events";
+import { VOIDED_REASON } from "../src/tenant/voided";
 
 /**
  * 交付卡的事件名只写在一个不引任何东西的模块里（`tasks/delivery-events.ts`），员工工具和群聊的状态标记
@@ -115,6 +116,7 @@ test("delivery.delivered 事件带上交付的员工 id，群聊标记也带", a
     board: {} as never,
     ownerUserId: "owner",
     agentId: "bot-1",
+    copies: undefined,
     emit: (_runId, event) => {
       said.push(event as { name?: string; value?: unknown });
     },
@@ -185,6 +187,7 @@ test("deliver_task 把文件所在的座位记到卡上，不写进对话事件�
       board: {} as never,
       ownerUserId: "owner",
       agentId: "bot-1",
+      copies: undefined,
       emit: (_runId, event) => {
         said.push(event as { name?: string; value?: unknown });
       },
@@ -260,4 +263,8 @@ test("run_failed：被停下的一轮说停下和原因，真出错的照旧说�
     "这一轮被后来的一轮接替了",
   );
   expect(said({ reason: "reassigned" })).toBe("换人接手，原来那一轮停下了");
+  // 账号停用时停下的：不是这一轮出错，只说那一句。
+  expect(said({ reason: "account_cut", error: VOIDED_REASON })).toBe(
+    VOIDED_REASON,
+  );
 });

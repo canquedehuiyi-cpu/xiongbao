@@ -13,6 +13,7 @@
  * 拷产物、判分、算指标两条路径用同一套代码。
  */
 
+import { answerToQuestion } from "../../../shared/question-answer";
 import {
   digest,
   type StoredMessage,
@@ -253,7 +254,7 @@ export function answerMessageFor(
 ): { id: string; content: string } {
   return {
     id: `person-response:${question.id}`,
-    content: `In response to your question: ${question.question}\n\n${response}`,
+    content: answerToQuestion(question.question, response),
   };
 }
 

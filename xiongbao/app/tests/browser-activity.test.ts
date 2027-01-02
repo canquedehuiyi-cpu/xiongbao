@@ -3,6 +3,7 @@ import {
   CUT_OFF_BY_STOP,
   DECLINED_BY_PERSON,
   HANDLED_BY_PERSON,
+  NO_ANSWER_YET,
   NOT_RUN_WHILE_WAITING,
 } from "@xiongbao/shared/approval-outcomes";
 import { browserStepDetails } from "../src/components/channels/browser-activity";
@@ -138,4 +139,36 @@ test("a browser step cut off before its answer came may have happened, unless it
     failed: true,
     unknown: false,
   });
+});
+
+test("a page that only queued for a computer that is away was not opened", () => {
+  const queued = '{"ok":true,"queued":true,"key":"k"}';
+  expect(browserStepDetails(step("open", "computer_navigate", queued))).toEqual(
+    expect.objectContaining({
+      label: "打开页面",
+      queued: true,
+      failed: false,
+      unknown: false,
+      visited: false,
+    }),
+  );
+  expect(
+    browserStepDetails(step("done", "computer_navigate", '{"ok":true}')),
+  ).toMatchObject({ label: "打开了页面", queued: false, visited: true });
+});
+
+test("a page step that was decided, whose result is not back yet, was not done", () => {
+  for (const nothing of ["", '{"waiting":true}', NO_ANSWER_YET]) {
+    expect(
+      browserStepDetails(step("click", "computer_click", nothing)),
+    ).toMatchObject({
+      label: "点击页面",
+      failed: false,
+      unknown: false,
+      queued: false,
+    });
+    expect(
+      browserStepDetails(step("open", "computer_navigate", nothing)),
+    ).toMatchObject({ label: "打开页面", failed: false, visited: false });
+  }
 });

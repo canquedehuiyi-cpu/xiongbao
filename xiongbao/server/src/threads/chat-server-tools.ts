@@ -15,12 +15,14 @@ import {
   SEGMENT_LIMIT_MESSAGE,
 } from "@xiongbao/toolkit/headless-tools";
 import { TURN_LIMITS } from "@xiongbao/toolkit/limits";
+import { stoppedWith } from "@xiongbao/toolkit/native-approval";
 import { Observable, type Subscription } from "rxjs";
 import {
   COMPUTER_TOOLS_PROP,
   SEGMENTS_NOTICE,
   SERVER_COMPUTER_TOOLS,
   TURN_LIMIT_EVENT,
+  type TurnLimitPayload,
   type TurnLimitReason,
   timeUpNotice,
 } from "../../../shared/turn-notices";
@@ -33,7 +35,7 @@ import {
 import type { ComputerToolsForTurn } from "../computer/turn-tools";
 import { runAsTenant } from "../tenant/context";
 import { openTracker } from "./open-tracker";
-import { stoppedOnItsOwn } from "./stopped-runs";
+import { isTimedByItself, stoppedOnItsOwn } from "./stopped-runs";
 import type { TurnEnd } from "./turn-notice";
 
 /**
@@ -125,8 +127,8 @@ export function createChatServerTools(options: {
   const turnTimeoutMs = options.turnTimeoutMs ?? TURN_LIMITS.workTurnTimeoutMs;
   const maxSegments = options.maxSegments ?? TURN_LIMITS.workToolSegments;
   const initiator = options.initiator ?? PERSON_INITIATOR;
-  /** The stop of each run the server is running tools for, by run id. */
-  const stops = new Map<string, () => void>();
+  /** The stop of each run the server is running tools for, by run id. `abort` stops its agent. */
+  const stops = new Map<string, (abort: () => void) => void>();
 
   const withoutDeclaration = (input: RunAgentInput): RunAgentInput => {
     const { [COMPUTER_TOOLS_PROP]: _declared, ...rest } =
@@ -149,6 +151,7 @@ export function createChatServerTools(options: {
       // What a notice about this turn says: its last answer, and whether it failed or stopped for somebody.
       const said = { id: "", text: "", last: "" };
       let failed = false;
+      let limit: Why | undefined;
       let waiting: { kind?: string } | undefined;
       const emit = (event: BaseEvent) => {
         seen.see(event);
@@ -175,6 +178,10 @@ export function createChatServerTools(options: {
           case EventType.RUN_ERROR:
             failed = true;
             break;
+          case EventType.CUSTOM:
+            if (e.name === TURN_LIMIT_EVENT)
+              limit = (e.value as TurnLimitPayload).reason;
+            break;
           case EventType.RUN_FINISHED: {
             // A turn that stops for a person ends as an interrupt, naming what it waits on.
             const outcome = e.outcome as
@@ -195,8 +202,14 @@ export function createChatServerTools(options: {
           }
         }
       };
+      const ranOut = (reason: Why): TurnEnd => ({
+        kind: "limit",
+        reason,
+        minutes: Math.max(1, Math.round(turnTimeoutMs / 60_000)),
+      });
       /** How the turn ended on its own, as far as telling a person goes. */
       const outcome = (): TurnEnd => {
+        if (limit) return ranOut(limit);
         if (waiting)
           return {
             kind: "needs-you",
@@ -239,13 +252,14 @@ export function createChatServerTools(options: {
         if (ended) return;
         // It ends like one that answered; whoever records the work is not to take it for done.
         stoppedOnItsOwn(input.runId);
-        inner?.unsubscribe();
+        // 一步在等本人、旁边还在做时到了时间：旁边做完的照样算数。
+        const known = stoppedWith(() => inner?.unsubscribe());
         const run = { threadId: input.threadId, runId: input.runId };
         if (!seen.started)
           emit({ type: EventType.RUN_STARTED, ...run } as BaseEvent);
         for (const event of why === "time"
-          ? seen.closing(CUT_OFF_BY_TIME, CUT_OFF_BEFORE_START)
-          : seen.closing(NOT_RUN_SEGMENTS))
+          ? seen.closing(CUT_OFF_BY_TIME, CUT_OFF_BEFORE_START, known)
+          : seen.closing(NOT_RUN_SEGMENTS, NOT_RUN_SEGMENTS, known))
           emit(event);
         const messageId = crypto.randomUUID();
         for (const event of [
@@ -267,22 +281,37 @@ export function createChatServerTools(options: {
           { type: EventType.RUN_FINISHED, ...run },
         ])
           emit(event as BaseEvent);
-        end({
-          kind: "limit",
-          reason: why,
-          minutes: Math.max(1, Math.round(turnTimeoutMs / 60_000)),
-        });
+        end(ranOut(why));
       };
-      /** A Stop: what runs is torn down, its calls answered, and the runner closes the run as stopped. */
-      const stop = () => {
-        if (ended) return;
-        inner?.unsubscribe();
-        for (const event of seen.closing(CUT_OFF_BY_STOP, CUT_OFF_BEFORE_START))
-          emit(event);
-        end();
+      /**
+       * A Stop: what runs is torn down, its calls answered, and the runner closes the run as stopped. The
+       * agent is stopped while its stream is still held: one let go of first takes the stop for nobody's
+       * (an external employee's turn went on on its computer). What it says to that is not the turn's, but
+       * for what it says of the steps done while the turn waited for the person (`stoppedWith`).
+       */
+      const stop = (abort: () => void) => {
+        if (ended) return abort();
+        ended = true;
+        if (clock) clearTimeout(clock);
+        stops.delete(input.runId);
+        let known: ReadonlyMap<string, string> | undefined;
+        try {
+          known = stoppedWith(abort);
+        } finally {
+          inner?.unsubscribe();
+          for (const event of seen.closing(
+            CUT_OFF_BY_STOP,
+            CUT_OFF_BEFORE_START,
+            known,
+          ))
+            emit(event);
+          subscriber.complete();
+        }
       };
       stops.set(input.runId, stop);
-      clock = setTimeout(() => wrapUp("time"), turnTimeoutMs);
+      clock = setTimeout(() => {
+        if (!isTimedByItself(input.runId)) wrapUp("time");
+      }, turnTimeoutMs);
       clock.unref?.();
 
       void runAsTenant(actor.id, () =>
@@ -392,11 +421,9 @@ export function createChatServerTools(options: {
         const abort = agent.abortRun;
         if (typeof abort !== "function") return;
         agent.abortRun = () => {
-          try {
-            stops.get(request.input.runId)?.();
-          } finally {
-            abort.call(agent);
-          }
+          const stop = stops.get(request.input.runId);
+          if (stop) stop(() => abort.call(agent));
+          else abort.call(agent);
         };
       };
       const run = runner.run.bind(runner);

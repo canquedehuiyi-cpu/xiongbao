@@ -4,8 +4,10 @@ import { AppOpenButton } from "@/components/channels/app-open-button";
 import type { TranscriptNote } from "@/components/channels/chat-transcript";
 import {
   ARTIFACT_DOWNLOAD_LINK,
+  NotKept,
   PreviewButton,
 } from "@/components/channels/turn-artifacts";
+import { useVersionedDownload } from "@/components/channels/versioned-download";
 import { currentUserQueryOptions } from "@/lib/auth/queries";
 import { ConversationWorkingContext } from "@/lib/channels/conversation-working";
 import { artifactHref } from "@/lib/computers/artifact";
@@ -242,10 +244,12 @@ function AcceptedCard({
    * 批准后的续跑）时不说：新一轮服务器不写「开工」行，只有对话自己知道（`ConversationWorkingContext`）。
    */
   const working = useContext(ConversationWorkingContext);
-  const blocked =
+  const ended =
     !working && mine && card?.status === "running" && history
       ? blockedRound(history)
       : null;
+  // 停下的原因写在卡上，又排了一轮或者又做起来时擦掉：那就没有停着。
+  const blocked = ended?.voided && !card?.lastError ? null : ended;
   const editable = mine && card !== undefined && index >= 0 && canExtend(card);
   const criteria = card?.criteria ?? event.criteria;
   const currentDue = card?.dueAt ?? null;
@@ -257,9 +261,11 @@ function AcceptedCard({
   return (
     <CardFrame
       ariaLabel="接活回执"
-      blocked={blocked !== null}
+      blocked={blocked !== null && !blocked.voided}
       // 受阻时卡头就说受阻，用延期申请那种提醒色，不再是绿色的「已接下」。
-      label={blocked ? "本轮结束，任务受阻" : "已接下"}
+      label={
+        blocked?.voided ? "已停下" : blocked ? "本轮结束，任务受阻" : "已接下"
+      }
       tone={blocked ? "amber" : "green"}
     >
       <span className="[overflow-wrap:anywhere]">
@@ -282,6 +288,8 @@ function AcceptedCard({
       {card && mine && card.status === "done" ? (
         <ResultLine>这件活已经验收了</ResultLine>
       ) : null}
+      {/* 停用时那个动作已经做了的、只断开熊宝账号的，卡上各有各的说法。 */}
+      {blocked?.voided ? <ResultLine>{card?.lastError}</ResultLine> : null}
       {blocked?.lastStep ? (
         <ResultLine>{`最后成功的一步：${blocked.lastStep}`}</ResultLine>
       ) : null}
@@ -464,13 +472,19 @@ function EvidenceItem({
   row: Exclude<EvidenceRow, { kind: "check" }>;
   /** 附件只有派活的人打得开（在它和员工的线程里）。 */
   linked: boolean;
-  /** 工作区文件的下载地址；交付事件没带员工 id（旧事件）时为 undefined，这行只念文件名。 */
+  /**
+   * 工作区文件的下载地址，指明交付时的那一版；交付事件没带员工 id（旧事件）时为 undefined，这行只念文件名。
+   */
   download?: string;
   /** 同一个文件的预览目标（范围是这张卡的任务）；和下载一样，没有员工 id 就没有。 */
   previewTarget?: FilePreviewTarget;
   /** 程序行的打开目标；没有员工 id 就没有。 */
   appTarget?: AppPreviewTarget;
 }) {
+  const save = useVersionedDownload(
+    download,
+    row.label.split("/").pop() || row.label,
+  );
   const link = "text-inherit underline-offset-2 hover:underline";
   const label =
     row.kind === "attachment" && linked ? (
@@ -506,7 +520,7 @@ function EvidenceItem({
     ) : (
       row.label
     );
-  return (
+  const line = (
     <span className="flex items-start gap-2">
       <span className="pt-[3px]">
         <FileIcon kind={row.kind} />
@@ -519,11 +533,26 @@ function EvidenceItem({
         <AppOpenButton label={row.label} target={appTarget} />
       ) : null}
       {row.kind === "workspace_file" && download ? (
-        <a className={ARTIFACT_DOWNLOAD_LINK} href={download}>
+        <a
+          className={ARTIFACT_DOWNLOAD_LINK}
+          href={download}
+          onClick={save.onClick}
+        >
           下载
         </a>
       ) : null}
     </span>
+  );
+  if (row.kind !== "workspace_file" || !download || !previewTarget) return line;
+  return (
+    <>
+      {line}
+      {row.version ? (
+        save.notice
+      ) : (
+        <NotKept botId={previewTarget.botId} className="pl-6" />
+      )}
+    </>
   );
 }
 
@@ -579,6 +608,7 @@ function DeliveredCard({
                   botId: event.agentId,
                   path: row.path,
                   scope: { task: event.taskId },
+                  ...(row.version ? { version: row.version } : {}),
                 })
               : undefined
           }
@@ -599,6 +629,7 @@ function DeliveredCard({
                   botId: event.agentId,
                   path: row.path,
                   scope: { task: event.taskId },
+                  ...(row.version ? { version: row.version } : {}),
                 }
               : undefined
           }

@@ -1,4 +1,5 @@
 import type { ActivityMessage, Message, ToolCall } from "@ag-ui/core";
+import { saysNothingOfTheStep } from "@xiongbao/shared/approval-outcomes";
 import { classifyAttachment } from "@/lib/channels/attachments";
 
 /**
@@ -382,7 +383,14 @@ export function toVisibleChatItems(
     // Both passes over this array are guarded, not just this one: a guard on only the first would
     // move the throw into the flatMap below rather than remove it.
     if (!isReadableMessage(message)) continue;
-    if (isToolResult(message)) results.set(message.toolCallId, message.content);
+    if (!isToolResult(message)) continue;
+    // 一步只该有一个答案。有两条时，什么都没说的那条不顶掉说了的。
+    if (
+      results.has(message.toolCallId) &&
+      saysNothingOfTheStep(message.content)
+    )
+      continue;
+    results.set(message.toolCallId, message.content);
   }
 
   return messages.flatMap((message): VisibleChatItem[] => {

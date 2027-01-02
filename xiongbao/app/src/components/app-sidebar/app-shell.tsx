@@ -1,6 +1,7 @@
 import type { ReactNode } from "react";
 import { SelfHostBanner } from "@/components/layout/self-host-banner";
 import { SidebarShell } from "@/components/layout/sidebar-shell";
+import { cn } from "@/lib/utils";
 import { AppSidebar } from "./app-sidebar";
 
 /**
@@ -18,15 +19,25 @@ import { AppSidebar } from "./app-sidebar";
 export function AppShell({
   children,
   secondary,
+  stackSecondaryOnPhone = false,
 }: {
   children: ReactNode;
   /** A column drawn between the sidebar and the main area. */
   secondary?: ReactNode;
+  /** Stack `secondary` above `main` below md so classic-skin phone settings keep the full width. */
+  stackSecondaryOnPhone?: boolean;
 }) {
   return (
     // One viewport, never scrolls: panes scroll inside it. A growable shell lets the transcript's
     // scroller size against the page, grow it, and grow again.
-    <SidebarShell className="h-svh overflow-hidden" name="app" width="300px">
+    <SidebarShell
+      className={cn(
+        "h-svh overflow-hidden",
+        stackSecondaryOnPhone && "flex-col md:flex-row",
+      )}
+      name="app"
+      width="300px"
+    >
       <AppSidebar />
       {secondary ?? null}
       <main className="relative flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">

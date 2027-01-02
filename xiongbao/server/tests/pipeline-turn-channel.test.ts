@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { RUN_ENDED_EARLY } from "@xiongbao/shared/run-stop";
 import { HeadlessToolSuspension } from "../src/computer/headless-tools";
-import { NOBODY_CAME } from "../src/computer/nobody-came";
+import { NOBODY_CAME, NOT_COMING_BACK } from "../src/computer/nobody-came";
 import type { PipelineStepRunner } from "../src/pipeline/store";
 import { createPipelineStepRunner } from "../src/pipeline/turn-channel";
 import { frameFiring } from "../src/routines/run-turn";
@@ -165,6 +165,10 @@ test.each(atTheComputer)(
   async ({ waiting }) => {
     await expect(asking(waiting)(step())).resolves.toEqual({
       status: "awaiting_action",
+      // 没有记下以后要接着做的：没人会回来做这一步，写在旁边，免得他以为点一下员工就接着做。
+      ...("waitId" in waiting || "signInRequestId" in waiting
+        ? {}
+        : { note: NOT_COMING_BACK }),
     });
     await expect(
       asking({ ...waiting, outOfTime: true })(step()),

@@ -6,6 +6,7 @@ import {
 } from "../../../shared/wakerflows";
 import type { Database } from "../db/client";
 import {
+  approvalRequests,
   groupTaskRuns,
   groupTaskTemplates,
   tasks,
@@ -32,6 +33,8 @@ import {
 } from "../xiongbao-account/sign-in";
 import type { ActionStepRunner } from "./action-step";
 import { decide, routeAfter, stepBudget } from "./decision";
+import { stepThreadId } from "./initiator";
+import { errorAtStep, noteAtStep } from "./parked";
 import { reapAbandonedPipelineRuns } from "./reap";
 
 /**
@@ -84,6 +87,8 @@ export type StepResult =
       approvalId?: string;
       /** What the coworker asked, when it stopped on a question rather than an approval (WF8). */
       question?: string;
+      /** Why nobody comes back to this step by itself: shown beside it while it waits. */
+      note?: string;
     }
   | { status: "failed"; error: string };
 
@@ -732,6 +737,7 @@ export function createPipelineStore(options: {
     runRef: string,
     failed: boolean,
     pipelineRunId?: string,
+    sameTurn?: boolean,
   ) {
     if (!runRef) return;
     await board
@@ -740,6 +746,7 @@ export function createPipelineStore(options: {
         runRef,
         failed,
         ...(pipelineRunId ? { pipelineRunId } : {}),
+        ...(sameTurn ? { sameTurn, keepFailed: true } : {}),
       })
       .catch(() => undefined);
   }
@@ -753,6 +760,20 @@ export function createPipelineStore(options: {
         failed,
         failed ? undefined : run.id,
       );
+  }
+
+  /** The card the whole run hangs under and the step's own both wait for the person on this approval. */
+  async function parkCards(
+    run: RunRow,
+    tenantId: string,
+    stepRunRef: string | undefined,
+    approvalId: string,
+  ) {
+    for (const runRef of [run.parentRunRef, stepRunRef])
+      if (runRef)
+        await board
+          .needsAction({ tenantId, runRef, approvalId, pipelineRunId: run.id })
+          .catch(() => undefined);
   }
 
   /**
@@ -1282,7 +1303,7 @@ export function createPipelineStore(options: {
         return store.abort({ ...input, reason: FLOW_CUT_REASON });
       const runAsRun = <T>(work: () => T): T =>
         runAsTenant(input.tenantId, () =>
-          withWorkSignIn(input.tenantId, signIn.via, work),
+          withWorkSignIn(input.tenantId, signIn, work),
         );
       const owner = randomUUID();
       const [claimed] = await runAsTenant(input.tenantId, async () =>
@@ -1676,6 +1697,7 @@ export function createPipelineStore(options: {
             // Leaving it would make the run claim to be waiting on a decision that has been made.
             approvalId: undefined,
             question: undefined,
+            error: undefined,
           };
           if (
             !(await writeRun(
@@ -1799,6 +1821,15 @@ export function createPipelineStore(options: {
               state: "awaiting_action",
               ...(approvalId ? { approvalId } : {}),
               ...(question ? { question } : {}),
+              ...(result.note
+                ? {
+                    error: noteAtStep(result.note, {
+                      cursor,
+                      steps: records,
+                      flowId: run.flowId,
+                    }),
+                  }
+                : {}),
             };
             if (
               !(await writeRun(
@@ -1828,26 +1859,8 @@ export function createPipelineStore(options: {
              * lane promising a decision that cannot be made — the mistake `routines/runner.ts` names for a
              * headless suspension. The run row still carries the parked cursor either way.
              */
-            if (approvalId) {
-              if (run.parentRunRef) {
-                await board
-                  .needsAction({
-                    tenantId: input.tenantId,
-                    runRef: run.parentRunRef,
-                    approvalId,
-                    pipelineRunId: input.runId,
-                  })
-                  .catch(() => undefined);
-              }
-              await board
-                .needsAction({
-                  tenantId: input.tenantId,
-                  runRef,
-                  approvalId,
-                  pipelineRunId: input.runId,
-                })
-                .catch(() => undefined);
-            }
+            if (approvalId)
+              await parkCards(run, input.tenantId, runRef, approvalId);
             return currentOutcome(input.tenantId, input.runId);
           }
 
@@ -1855,7 +1868,11 @@ export function createPipelineStore(options: {
             // biome-ignore lint/style/noNonNullAssertion: the loop condition is this array's own length
             ...records[cursor]!,
             state: "failed",
-            error: result.error,
+            error: errorAtStep(result.error, {
+              cursor,
+              steps: records,
+              flowId: run.flowId,
+            }),
           };
           if (
             !(await writeRun(
@@ -1954,7 +1971,12 @@ export function createPipelineStore(options: {
           "条件判断步骤不能跳过；运行到它时会自动判断走哪个分支。",
         );
       }
-      records[at] = { ...closed, state: "skipped", skipReason: "person" };
+      records[at] = {
+        ...closed,
+        state: "skipped",
+        skipReason: "person",
+        error: undefined,
+      };
       let cursor = run.cursor;
       if (at === run.cursor) {
         // On along the skipped step's own route, as if it had finished.
@@ -2010,12 +2032,13 @@ export function createPipelineStore(options: {
       const { reason } = input;
       const records = run.steps.map((record, at): StepRecord => {
         if (stepIsSettled(record.state)) return record;
-        if (reason === undefined) return { ...record, state: "aborted" };
+        if (reason === undefined)
+          return { ...record, state: "aborted", error: undefined };
         return at === run.cursor
           ? {
               ...record,
               state: "failed",
-              error: reason,
+              error: errorAtStep(reason, run),
               approvalId: undefined,
               question: undefined,
             }
@@ -2142,6 +2165,8 @@ export function createPipelineStore(options: {
        * driver, so a person's answer is not held open while the crew works through what follows.
        */
       drive?: boolean;
+      /** The person answered for the step themselves (「我处理完了」), not its own turn as it went on. */
+      byPerson?: boolean;
       /** WF7: answer only if the run is still parked on this step, waiting on this child. */
       parked?: { stepId: string; childRunId: string };
     }): Promise<RunOutcome> {
@@ -2175,7 +2200,11 @@ export function createPipelineStore(options: {
         records[cursor] = {
           ...parked,
           state: "failed",
-          error: input.error,
+          error: errorAtStep(input.error, {
+            cursor,
+            steps: records,
+            flowId: run.flowId,
+          }),
           approvalId: undefined,
           question: undefined,
         };
@@ -2207,6 +2236,8 @@ export function createPipelineStore(options: {
         output,
         approvalId: undefined,
         question: undefined,
+        // Why it was parked (`StepResult`'s `note`): it is not any more.
+        error: undefined,
       };
       // WF7: on along the parked step's own route, as `advance` would have gone.
       const next = routeAfter(records, cursor);
@@ -2226,7 +2257,13 @@ export function createPipelineStore(options: {
         return currentOutcome(input.tenantId, input.runId);
       }
       if (parked.runRef)
-        await closeCard(input.tenantId, parked.runRef, false, input.runId);
+        await closeCard(
+          input.tenantId,
+          parked.runRef,
+          false,
+          input.runId,
+          !input.byPerson,
+        );
       /*
        * Then the rest of the plan, through the same door the first press used.
        *
@@ -2243,6 +2280,44 @@ export function createPipelineStore(options: {
       }
       await closeParent(run, input.tenantId, false);
       return { status: "done", cursor: next, steps: records };
+    },
+
+    /**
+     * The step parked on an approval waits on this one instead, and so do its cards.
+     *
+     * The person's decision carried the coworker's turn on, and the turn stopped on another request: it
+     * had a second thing to ask for, or the first request no longer stood (the computer it was for is not
+     * the one in use, or was never written down) and was asked again. The step has not ended, so it has no
+     * answer yet; left on the first, which nobody decides twice, it would never get one.
+     *
+     * Only for the step whose conversation the request came from, while it is parked on an approval. A run
+     * stopped, skipped or answered by hand in the meantime is left as it is.
+     */
+    async waitOnNext(input: {
+      tenantId: string;
+      runId: string;
+      /** The conversation that asked: the step's own. */
+      threadId: string;
+      approvalId: string;
+    }): Promise<boolean> {
+      const { tenantId, runId, threadId, approvalId } = input;
+      for (;;) {
+        const run = await readRun(tenantId, runId);
+        const parked = run?.steps[run.cursor];
+        if (
+          run?.status !== "awaiting_action" ||
+          !parked?.approvalId ||
+          !parked.runRef ||
+          stepThreadId(parked.runRef) !== threadId ||
+          parked.approvalId === approvalId
+        )
+          return false;
+        const steps = run.steps.with(run.cursor, { ...parked, approvalId });
+        // Written over by somebody else since it was read: looked at again, as it now is.
+        if (!(await writeRun(tenantId, runId, { steps }, run))) continue;
+        await parkCards(run, tenantId, parked.runRef, approvalId);
+        return true;
+      }
     },
 
     /**
@@ -2308,16 +2383,24 @@ export function createPipelineStore(options: {
      *
      * Read in the platform frame because that is the frame the resume runs in, and a sweep that can
      * only see its own tenant's rows would find nothing and say so confidently.
+     *
+     * A server up to 0.2.28 left a step on its first request when its turn went on and asked again. Such
+     * a run is found by the later request all the same: the conversation that asked is the step's own, and
+     * what the step is parked on has been answered and carried on to its end.
      */
     async runHoldingApproval(input: {
       approvalId: string;
       /** WF7: only a run whose step holding the approval is of this kind (an action step). */
       kind?: "action";
-    }): Promise<{ tenantId: string; runId: string } | null> {
+    }): Promise<{ tenantId: string; runId: string; flowId?: string } | null> {
       const kind = input.kind;
       const [row] = await runAsTenant("platform", async () =>
         database
-          .select({ id: groupTaskRuns.id, tenantId: groupTaskRuns.tenantId })
+          .select({
+            id: groupTaskRuns.id,
+            tenantId: groupTaskRuns.tenantId,
+            flowId: groupTaskRuns.flowId,
+          })
           .from(groupTaskRuns)
           .where(
             and(
@@ -2333,12 +2416,34 @@ export function createPipelineStore(options: {
                */
               kind
                 ? sql`exists (select 1 from jsonb_array_elements(${groupTaskRuns.steps}) as step where step->>'approvalId' = ${input.approvalId} and step->>'kind' = ${kind})`
-                : sql`exists (select 1 from jsonb_array_elements(${groupTaskRuns.steps}) as step where step->>'approvalId' = ${input.approvalId})`,
+                : sql`exists (
+                    select 1 from jsonb_array_elements(${groupTaskRuns.steps}) as step
+                    where step->>'approvalId' = ${input.approvalId}
+                      or (
+                        step->>'state' = 'awaiting_action'
+                        and step->>'approvalId' is not null
+                        and coalesce(step->>'kind', '') <> 'action'
+                        and ${stepThreadId("")} || (step->>'runRef') = (
+                          select asked.action->>'threadId' from ${approvalRequests} as asked
+                          where asked.id = ${input.approvalId} and asked.tenant_id = ${groupTaskRuns.tenantId}
+                        )
+                        and not exists (
+                          select 1 from ${approvalRequests} as earlier
+                          where earlier.id = step->>'approvalId' and earlier.status <> 'completed'
+                        )
+                      )
+                  )`,
             ),
           )
           .limit(1),
       );
-      return row ? { tenantId: row.tenantId, runId: row.id } : null;
+      return row
+        ? {
+            tenantId: row.tenantId,
+            runId: row.id,
+            ...(row.flowId ? { flowId: row.flowId } : {}),
+          }
+        : null;
     },
 
     /**

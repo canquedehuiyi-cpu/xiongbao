@@ -34,6 +34,7 @@ import {
 import { attachmentModality } from "@/components/channels/chat-messages";
 import { IconWaveform } from "@/components/icons/waveform";
 import { RoutineComposerButton } from "@/components/routines/new-routine-button";
+import { onSessionEvent } from "@/lib/auth/session-watch";
 import {
   attachmentUrl,
   classifyAttachment,
@@ -60,7 +61,6 @@ import {
   canSendDraft,
   clearStashedDraft,
   enforceSingleAgent,
-  peekReturnPoint,
   readStashedDraft,
   stashDraft,
   takeReturnPoint,
@@ -218,6 +218,9 @@ export type ComposerProps = {
    * again, so a person who had clicked into something else — a search box, another channel's row —
    * had the cursor yanked back the moment a turn finished. A send of their own still returns the
    * caret, because that one they asked for.
+   *
+   * Turned off and on again by the screen, it is a new request and is honoured once more: the new
+   * conversation gives the caret up while its To: field is being answered, and wants it back after.
    */
   autoFocus?: boolean;
   /**
@@ -315,6 +318,10 @@ export type ComposerProps = {
    * that can sum this; a caller with no queue leaves it out and nothing changes.
    */
   queuedAttachmentCount?: number;
+  /** Account identifier used to isolate stashed drafts and return points across account switches. */
+  accountId?: string;
+  /** Workspace identifier paired with accountId for storage isolation. */
+  workspaceId?: string;
   /**
    * The Bot this box sends to and the conversation it is in, for the clock beside `+` that sets up
    * a routine for them. Absent draws no clock: a box with no conversation yet has nowhere for a
@@ -332,6 +339,16 @@ export type ComposerProps = {
    * 已经放进来的附件跟着带过去（`initialFiles`），不丢。
    */
   onFilesChange?: (files: readonly File[]) => void;
+  /**
+   * 没发出的字按哪段对话存（离开再回来接着写）。不给就是 `channelId`；群组的输入框不收附件，所以没有
+   * `channelId`，用这一个。
+   */
+  draftId?: string;
+  /**
+   * 账号断开或者换了人，页面马上整页跳走，输入框里还有没发的。没有对话可存的输入框（首页、新对话页）用它留一份；
+   * 有对话的自己存（见 `draftId`）。
+   */
+  onTakenAway?: (draft: ComposerDraft) => void;
   /**
    * 下一步提示里的第一句。输入框空着时它代替占位文字，右边叠一个「Tab」键帽；按 Tab 或 → 、或在手机上点这行灰字，
    * 就把它填进输入框，不发送。
@@ -447,18 +464,24 @@ export function Composer({
   droppedAttachments,
   // Nothing parked is the right answer for every caller without a queue, which is most of them.
   queuedAttachmentCount = 0,
+  accountId,
+  workspaceId,
   routine,
   onEmptyChange,
   onFilesChange,
+  draftId,
+  onTakenAway,
   suggestion,
   fillRef,
 }: ComposerProps) {
+  const draftScope = accountId ? { accountId, workspaceId } : undefined;
+  const draftAt = channelId ?? draftId;
   /*
    * 去连接、去申请授权之前存下的草稿（`draft.ts` 的返回点）：回到这段对话时从这里接着写，字和传好的附件都在。
    * 读而不清，清在下面挂载后的 effect 里：React 可能把初始化跑两遍。
    */
   const [restored] = useState(() =>
-    channelId ? readStashedDraft(channelId) : null,
+    draftAt ? readStashedDraft(draftAt, draftScope) : null,
   );
   const [value, setValue] = useState<Segment[]>(() =>
     restored
@@ -508,7 +531,7 @@ export function Composer({
     },
     disabled || voiceCall?.active === true,
   );
-  /** `autoFocus` has been honoured once, and is not owed again for the life of this composer. */
+  /** `autoFocus` has been honoured, and is not owed again until the screen turns it off and on. */
   const claimedAutoFocus = useRef(false);
   /**
    * EVERY REFUSAL THIS COMPOSER HAS EVER MADE, BECAUSE NOTHING ELSE REMEMBERS THEM.
@@ -685,19 +708,21 @@ export function Composer({
 
   /*
    * 回到了这段对话：存下的草稿已经读进来了，清掉；带回来的附件的服务器行记进 `uploadedRows`，取下时照样还给
-   * 服务器，发出时照样交给消息。返回点也取走，连接页不再提醒回来。
+   * 服务器，发出时照样交给消息。返回点也取走，设置页不再提醒回来；打开的是另一段对话时也一样，人已经不是从
+   * 原来那段过去的了（那段的草稿另存着，不受影响）。
    */
   useEffect(() => {
-    if (!channelId) return;
+    if (!draftAt) return;
+    const scope = accountId ? { accountId, workspaceId } : undefined;
     if (restored) {
-      clearStashedDraft(channelId);
+      clearStashedDraft(draftAt, scope);
       for (const attachment of restored.attachments) {
         const rowId = stagedRowId(attachment);
         if (rowId !== undefined) uploadedRows.current.add(rowId);
       }
     }
-    if (peekReturnPoint()?.channelId === channelId) takeReturnPoint();
-  }, [channelId, restored]);
+    takeReturnPoint(scope);
+  }, [draftAt, restored, accountId, workspaceId]);
 
   /**
    * 附件先放在本地、等对话建好再上传（见 `deferUploads`）。只在还没有对话时成立：有了 `channelId` 就照常
@@ -843,15 +868,49 @@ export function Composer({
    * 的字和附件要用 ref：卸载时的清理函数只看得到挂载那一刻的值。ref 在每次提交后的 effect 里更新；卸载时的清理
    * 在最后一次提交之后才跑，读到的就是屏幕上最后的样子。
    */
-  const latestDraft = useRef({ segments: value, attachments: staged });
+  const latestDraft = useRef({
+    segments: value,
+    attachments: staged,
+    files: stagedFiles,
+  });
+  const skipDraftStash = useRef(false);
+  const takenAway = useRef(onTakenAway);
+  useEffect(() => {
+    skipDraftStash.current = false;
+    return onSessionEvent((event) => {
+      // 草稿不带账号存的，换了人以后会让后来的人看到。
+      if (event === "switched" && !accountId) skipDraftStash.current = true;
+      const { segments, attachments, files } = latestDraft.current;
+      takenAway.current?.(toDraft(segments, attachments, files));
+    });
+  }, [accountId]);
   // 提交后再记，不在渲染时写 ref：被丢弃的渲染不会留下没发生过的草稿。
   useEffect(() => {
-    latestDraft.current = { segments: value, attachments: staged };
+    latestDraft.current = {
+      segments: value,
+      attachments: staged,
+      files: stagedFiles,
+    };
+    takenAway.current = onTakenAway;
   });
+  /*
+   * 卸载时存。刷新、账号断开都是整页离开，React 不卸载，所以那两个时候也存一遍。
+   */
   useEffect(() => {
-    if (!channelId) return;
-    return () => stashDraft(channelId, latestDraft.current);
-  }, [channelId]);
+    if (!draftAt) return;
+    const scope = accountId ? { accountId, workspaceId } : undefined;
+    const stash = () => {
+      if (skipDraftStash.current) return;
+      stashDraft(draftAt, latestDraft.current, scope);
+    };
+    window.addEventListener("pagehide", stash);
+    const off = onSessionEvent(stash);
+    return () => {
+      window.removeEventListener("pagehide", stash);
+      off();
+      stash();
+    };
+  }, [draftAt, accountId, workspaceId]);
 
   /**
    * Take a chip off the strip. That is all this does, and the row it stood for is deliberately
@@ -1769,6 +1828,7 @@ export function Composer({
   useEffect(() => {
     if (wasDictating.current && !dictation.busy) wantsFocus.current = true;
     wasDictating.current = dictation.busy;
+    if (!autoFocus) claimedAutoFocus.current = false;
     if (disabled || isBusy || dictation.busy) {
       return;
     }

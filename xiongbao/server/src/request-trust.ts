@@ -1,3 +1,4 @@
+import { getIPFromHeader } from "@better-auth/core/utils/ip";
 import {
   isAddressLiteral,
   isLoopbackHost,
@@ -53,6 +54,68 @@ export function callerOf(context: Context): NetworkCaller | undefined {
     ? { address: caller.address }
     : undefined;
 }
+
+/** Headers a reverse proxy adds when it passes on somebody else's request. */
+export const FORWARDING_HEADERS = [
+  "forwarded",
+  "x-forwarded-for",
+  "x-forwarded-host",
+  "x-real-ip",
+];
+
+/** Addresses no one on the internet connects from: this machine, a private network, a container's gateway. */
+const PRIVATE_NETWORKS = [
+  "127.0.0.0/8",
+  "10.0.0.0/8",
+  "172.16.0.0/12",
+  "192.168.0.0/16",
+  "169.254.0.0/16",
+  "100.64.0.0/10",
+  "::1/128",
+  "fc00::/7",
+  "fe80::/10",
+];
+
+/**
+ * Where a request came from. `shared` when many people may be behind the address: it is, or may be, a
+ * proxy's own, and who is behind it nobody said whom this server can believe.
+ */
+export type ClientAddress = { address: string | null; shared: boolean };
+
+/**
+ * The address of whoever sent this request, as far as this server can tell.
+ *
+ * `X-Forwarded-For` is a header like any other: a proxy that does not rewrite it passes on what the
+ * caller wrote, and from here that looks the same as what the proxy wrote. So it is read only when the
+ * connection comes from a proxy the operator named (`TRUSTED_PROXIES`), and then from its end, past the
+ * proxies named, to the first address none of them vouches for. Everything before that one is the
+ * caller's own word. Without a named proxy the address is the connection's.
+ *
+ * Told apart by `shared`, because what may be one person's allowance must not be a whole company's: a
+ * connection from a private address, or one that says it was forwarded, may be a proxy nobody named.
+ */
+export function clientAddress(
+  headers: Headers,
+  caller: NetworkCaller,
+  trustedProxies: string[],
+): ClientAddress {
+  const peer = caller.address && getIPFromHeader(caller.address, FULL_ADDRESS);
+  if (!peer) return { address: caller.address, shared: true };
+  const address = trustedProxies.length
+    ? getIPFromHeader(`${headers.get("x-forwarded-for") ?? ""},${peer}`, {
+        ...FULL_ADDRESS,
+        trustedProxies,
+      })
+    : peer;
+  if (!address) return { address: peer, shared: true };
+  const proxied =
+    getIPFromHeader(peer, { trustedProxies: PRIVATE_NETWORKS }) === null ||
+    FORWARDING_HEADERS.some((name) => headers.has(name));
+  return { address, shared: address === peer && proxied };
+}
+
+/** IPv6 in full: the library keeps only the network's half unless told otherwise. */
+const FULL_ADDRESS = { ipv6Subnet: 128 };
 
 /** What a page from another site is told. The person reads it when something they did not start was stopped. */
 export const CROSS_SITE_REFUSAL =

@@ -348,7 +348,8 @@ export const SCANNED: readonly Scanned[] = [
     file: "_authed/_app/channel/new.tsx",
     // 请求没回来时一个字都不画（连骨架都没有），扫「加载中」是空转：只扫读完与失败两态。
     states: ["loaded", "failed"],
-    minLines: { loaded: 7, failed: 5 },
+    // 读完时选人的列表收着（员工可以不选），只剩「发给」一行和输入框，所以底线比失败态还低。
+    minLines: { loaded: 4, failed: 5 },
   },
   {
     at: "/contacts",
@@ -363,7 +364,8 @@ export const SCANNED: readonly Scanned[] = [
   {
     at: "/settings/devices",
     file: "_authed/settings/devices.tsx",
-    minLines: { pending: 7, loaded: 8, failed: 9 },
+    // 三态实测（2026-12-26 页面精简后重量）：加载中 7 行、读完了 8 行、请求失败 8 行。
+    minLines: { pending: 7, loaded: 8, failed: 8 },
   },
   // 员工与模型：以团队版管理员量，团队的模型一节也画出来。三态实测：加载中 22 行、读完了 41 行、
   // 请求失败 33 行。
@@ -555,6 +557,17 @@ export const SCANNED: readonly Scanned[] = [
   {
     at: "/channel/$channelId",
     file: "_authed/_app/channel/$channelId.tsx",
+    // 用一段已经有往来的会话验证历史加载、回复操作与输入框。空响应会误扫到语音和历史的报错页。
+    answers: {
+      "/api/runtime/info": '{"version":"test","agents":{}}',
+      "/api/voice/sessions": '{"sessions":[],"nextCursor":null}',
+      "/api/runtime/threads/thr-scan/messages": JSON.stringify({
+        messages: [
+          { id: "scan-u1", role: "user", content: "帮我整理会议纪要" },
+          { id: "scan-a1", role: "assistant", content: "请发来会议记录。" },
+        ],
+      }),
+    },
     params: { channelId: "chn-scan" },
     minLines: { pending: 1, failed: 3 },
   },

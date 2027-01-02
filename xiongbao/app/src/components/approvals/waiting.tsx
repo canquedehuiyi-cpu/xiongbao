@@ -7,9 +7,14 @@ import {
 import { useMutation, useQuery } from "@tanstack/react-query";
 import { useNavigate } from "@tanstack/react-router";
 import { offersStandingRule } from "@xiongbao/shared/standing-rule";
-import { approvalDetails, approvalWords } from "@xiongbao/shared/tool-name";
+import {
+  approvalDetails,
+  approvalWords,
+  listedArgs,
+} from "@xiongbao/shared/tool-name";
 import { Fragment, type ReactNode, useState } from "react";
 import { BotOrb } from "@/components/agents/bot-orb";
+import { HERE_ONLY_NOTE } from "@/components/channels/composer/queue-recovery";
 import { PageRows } from "@/components/layout/page-shell";
 import { BoardRow } from "@/components/needs-you/board-row";
 import { Button } from "@/components/ui/button";
@@ -45,6 +50,7 @@ import { Separator } from "@/components/ui/separator";
 import { Textarea } from "@/components/ui/textarea";
 import { useBotNames } from "@/lib/agents/bot-names";
 import { agentListQueryOptions } from "@/lib/agents/queries";
+import { useAnswerDraft } from "@/lib/answer-drafts";
 import {
   type ApprovalDecision,
   type ApprovalInboxData,
@@ -56,6 +62,7 @@ import {
 import { relativeTime } from "@/lib/relative-time";
 import { cn } from "@/lib/utils";
 import { queryClient } from "@/query-client";
+import { FoldedLines } from "./folded";
 
 type WaitingQuestion = ApprovalInboxData["questions"][number];
 type WaitingRequest = ApprovalInboxData["requests"][number];
@@ -107,7 +114,7 @@ function QuestionRow({
   question: WaitingQuestion;
   botName: string;
 }) {
-  const [text, setText] = useState("");
+  const [text, setText, hereOnly] = useAnswerDraft(question.id);
   const answer = useMutation(answerPersonQuestionMutationOptions(queryClient));
   return (
     <Item size="sm">
@@ -132,6 +139,11 @@ function QuestionRow({
           placeholder="你的回答"
           value={text}
         />
+        {hereOnly ? (
+          <p role="alert" className="text-sm text-destructive">
+            {HERE_ONLY_NOTE}
+          </p>
+        ) : null}
         <Button
           disabled={answer.isPending || !text.trim()}
           onClick={() => answer.mutate({ id: question.id, response: text })}
@@ -154,30 +166,20 @@ function QuestionRow({
  * the title has not said already, as a click does: its ref and snapshot are handles for the model.
  */
 function ApprovalDetails({
-  args,
+  action,
   className,
 }: {
-  args: unknown;
+  action: WaitingRequest["action"];
   className?: string;
 }) {
-  const details = approvalDetails(args);
+  const details = approvalDetails(listedArgs(action));
   if (details.length === 0) return null;
   return (
     <dl
       aria-label="它要发送的内容"
-      className={cn(
-        "max-h-52 space-y-1 overflow-auto rounded bg-muted p-3 text-xs",
-        className,
-      )}
+      className={cn("space-y-2 rounded bg-muted p-3 text-xs", className)}
     >
-      {details.map((detail) => (
-        <div key={detail.label}>
-          <dt className="font-medium">{detail.label}</dt>
-          <dd className="whitespace-pre-wrap break-words text-muted-foreground">
-            {detail.value}
-          </dd>
-        </div>
-      ))}
+      <FoldedLines lines={details} />
     </dl>
   );
 }
@@ -213,7 +215,7 @@ function RequestRow({
             {request.action.policy.reason}
           </p>
         ) : null}
-        <ApprovalDetails args={request.action.args} className="mt-1" />
+        <ApprovalDetails action={request.action} className="mt-1" />
       </ItemContent>
       {request.action.policy?.behaviour === "hand_off" ? (
         <ItemFooter className="flex-wrap justify-start pl-11">
@@ -413,7 +415,7 @@ function AnswerDialog({
   open: boolean;
   onOpenChange: (open: boolean) => void;
 }) {
-  const [text, setText] = useState("");
+  const [text, setText, hereOnly] = useAnswerDraft(question.id);
   const answer = useMutation(answerPersonQuestionMutationOptions(queryClient));
   const agents = useQuery(agentListQueryOptions());
   const asker = question.conversationBotId ?? question.botId;
@@ -495,6 +497,11 @@ function AnswerDialog({
             </InputGroupButton>
           </InputGroupAddon>
         </InputGroup>
+        {hereOnly ? (
+          <p role="alert" className="text-sm text-destructive">
+            {HERE_ONLY_NOTE}
+          </p>
+        ) : null}
       </DialogContent>
     </Dialog>
   );
@@ -598,7 +605,7 @@ function RequestBoardRow({ request }: { request: WaitingRequest }) {
           </span>
         ) : null,
       ]}
-      more={<ApprovalDetails args={request.action.args} />}
+      more={<ApprovalDetails action={request.action} />}
       open
       title={action}
       waiting

@@ -3,17 +3,18 @@ import type { HeadlessTool } from "@xiongbao/toolkit/headless-tools";
 import type { IntelligenceLike } from "@xiongbao/toolkit/run-turn";
 import {
   type RunAssertion,
-  readRunAssertion,
-  runAssertionIn,
+  readApprovedRunAssertion,
 } from "../agents/callback-token";
 import type { AgentProfileStore } from "../agents/profile-store";
 import type { AgentActor } from "../agents/profile-types";
 import { type AuditInitiator, PERSON_INITIATOR } from "../audit";
 import { shortName } from "../brand";
+import { cutAtCodeUnits } from "../channels/text";
 import type { DeploymentConfig } from "../config";
 import type { Database } from "../db/client";
+import { BODY_CHARS } from "../delivery/push";
 import type { DeliveryScope } from "../delivery/types";
-import { isAccessRevoked } from "../tenant/access";
+import { accessLost } from "../tenant/access";
 import type { ReviewModel } from "./policy";
 import {
   type ApprovalQuestions,
@@ -21,10 +22,12 @@ import {
   type PersonQuestion,
 } from "./questions";
 import { createApprovalService } from "./service";
+import { signedRunOf } from "./signed-run";
 import {
   type ApprovalDecision,
   ApprovalRefusedError,
   type ApprovalStore,
+  unshownWords,
   wantsTo,
 } from "./types";
 
@@ -72,6 +75,20 @@ export async function savedToolCall(
         message.role === "tool" && message.toolCallId === snapshot.toolCallId,
     ),
   };
+}
+
+/** 通知里动作的说法至少留这么多字。 */
+const SAID_CHARS = 60;
+
+/**
+ * 「要做什么。去哪里看全」。手机通知只放得下 `BODY_CHARS` 个字：动作的说法太长（例如一个很长的路径）时先截它，写上
+ * 省略号，给后面那句留出位置，不让断掉的正好是去哪里看全。
+ */
+function notice(said: string, where: string): string {
+  const room = Math.max(SAID_CHARS, BODY_CHARS - where.length - 1);
+  return said.length > room
+    ? `${cutAtCodeUnits(said, room - 1)}…。${where}`
+    : `${said}。${where}`;
 }
 
 /**
@@ -142,23 +159,16 @@ export function createServerApprovalService(deps: {
       open: async (action) => {
         const request = await storedApprovals.open(action);
         if (request.status === "pending") {
-          const carried = runAssertionIn(action.continuation?.forwardedProps);
-          const signed =
-            carried === undefined
-              ? null
-              : readRunAssertion(carried, config.keyEncryptionKey);
-          const run =
-            signed &&
-            signed.actorId === action.actorId &&
-            signed.botId === action.botId
-              ? signed
-              : {
-                  actorId: action.actorId,
-                  botId: action.botId,
-                  runId: action.runId,
-                  threadId: action.threadId,
-                  depth: 0,
-                };
+          // Kept with the turn, which may have begun long ago: one a person answered goes on and asks again.
+          const run = signedRunOf(action, (carried) =>
+            readApprovedRunAssertion(carried, config.keyEncryptionKey),
+          ) ?? {
+            actorId: action.actorId,
+            botId: action.botId,
+            runId: action.runId,
+            threadId: action.threadId,
+            depth: 0,
+          };
           const source = await sourceForCoordinationRun(run);
           const botName = source
             ? ((
@@ -179,7 +189,11 @@ export function createServerApprovalService(deps: {
                 id: request.id,
                 kind: "approval",
                 requestId: request.id,
-                text: `${wantsTo(botName, action)}。请在${shortName()}里打开这位员工的页面查看。`,
+                text: notice(
+                  wantsTo(botName, action),
+                  unshownWords(action) ??
+                    `请在${shortName()}里打开这位员工的页面查看。`,
+                ),
               },
             );
         }
@@ -230,7 +244,7 @@ export function createServerApprovalService(deps: {
     },
     {
       review: deps.review,
-      accessRevokedOf: (userId) => isAccessRevoked(database, userId),
+      accessRevokedOf: (userId) => accessLost(database, userId),
       ...(deps.settlement ? { settlement: deps.settlement } : {}),
       ...(deps.externalAgentHirer
         ? { externalAgentHirer: deps.externalAgentHirer }

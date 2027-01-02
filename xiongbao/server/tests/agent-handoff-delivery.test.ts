@@ -4,6 +4,11 @@ import { LockLapsedError } from "@xiongbao/toolkit/lease";
 import { Observable } from "rxjs";
 import { createHandoffDelivery } from "../src/agents/handoff-delivery";
 import type { HandoffWork } from "../src/agents/handoff-runner";
+import {
+  BotPausedError,
+  configureBotLifecycle,
+  resetBotLifecycleForTests,
+} from "../src/agents/lifecycle";
 import { serverTurnAdmission } from "../src/agents/turn-admission";
 import { ModelNotConnectedError } from "../src/models/model-not-connected";
 import { runAsTenant } from "../src/tenant/context";
@@ -1301,6 +1306,45 @@ describe("F03 审查后修复：没有模型可调的转交", () => {
     expect(requests).toHaveLength(1);
   });
 });
+
+/**
+ * An answer going home is the answering Bot's words, and waits as it does where its person paused who asked;
+ * what this server says itself of how the work ended does not.
+ */
+for (const fixed of [undefined, "handoff-fixed-run-1"])
+  test(`an answer goes home to a Bot its person paused (${fixed ? "this server's own words" : "the Bot's"}): ${fixed ? "said" : "refused"}`, async () => {
+    const query = {
+      from: () => query,
+      where: () => query,
+      limit: async () => [{ pausedAt: new Date() }],
+    };
+    configureBotLifecycle({
+      database: { select: () => query } as unknown as Parameters<
+        typeof configureBotLifecycle
+      >[0]["database"],
+    });
+    const { delivery: deliver, requests } = delivery(FINISHED, null);
+    try {
+      const said = runAsTenant(WORK.actorId, () =>
+        deliver.deliver({
+          work: {
+            ...WORK,
+            answerIn: "thread-1",
+            answer: "小码没能完成这件活。",
+            ...(fixed ? { fixed } : {}),
+          },
+          message: "relay",
+          shown: undefined,
+          assertion: "signed",
+        }),
+      );
+      if (fixed) await said;
+      else await expect(said).rejects.toBeInstanceOf(BotPausedError);
+      expect(requests).toHaveLength(fixed ? 1 : 0);
+    } finally {
+      resetBotLifecycleForTests();
+    }
+  });
 
 describe("a hop whose person's 熊宝 account was cut while it was being answered", () => {
   const given = async (work: HandoffWork) => {

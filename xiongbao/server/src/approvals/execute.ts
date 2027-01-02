@@ -5,11 +5,12 @@ import {
 } from "@xiongbao/toolkit/headless-tools";
 import { z } from "zod";
 import { GIT_LOCAL_TOOLS } from "../../../shared/git-tools";
-import { type RunAssertion, runAssertionIn } from "../agents/callback-token";
+import type { RunAssertion } from "../agents/callback-token";
 import type { AuditInitiator } from "../audit";
 import { PluginRefusedError } from "../plugins/store";
 import { failedCall } from "../plugins/tools";
 import { isApprovalRecheck } from "./service";
+import { handedOnRun, signedRunOf } from "./signed-run";
 import {
   type ApprovalAction,
   type ApprovalCandidate,
@@ -28,6 +29,8 @@ export type ApprovedActionDependencies = {
     runId: string;
     depth: number;
     initiator: AuditInitiator;
+    /** A colleague's turn: `threadId` is then the conversation the work was handed on from. */
+    handoff?: RunAssertion["handoff"];
   }): Promise<unknown>;
   gate(candidate: ApprovalCandidate): Promise<unknown>;
   /** `toolName`: the tool the approval is for. */
@@ -103,14 +106,31 @@ export function createApprovedActionExecutor(deps: ApprovedActionDependencies) {
       action.continuation,
     );
     const initiator = snapshot.initiator ?? deps.personInitiator;
-    const source = await deps.sourceFor({
+    const asked = {
       actorId: action.actorId,
       botId: action.botId,
-      threadId: action.threadId,
       runId: action.runId,
-      depth: 0,
       initiator,
-    });
+    };
+    const handedOn = handedOnRun(action, deps.readRun);
+    /*
+     * A colleague works in a thread of its own that belongs to no conversation, so the person is asked
+     * for in the one its work was handed on from. Still theirs to reach, or nothing is done.
+     */
+    const source =
+      (await deps.sourceFor({
+        ...asked,
+        threadId: action.threadId,
+        depth: 0,
+      })) ??
+      (handedOn?.threadId
+        ? await deps.sourceFor({
+            ...asked,
+            threadId: handedOn.threadId,
+            depth: handedOn.depth ?? 0,
+            handoff: handedOn.handoff,
+          })
+        : null);
     if (!source)
       throw new ApprovalRefusedError(
         "That conversation is no longer available to this Bot and person.",
@@ -195,22 +215,11 @@ export function createApprovedActionExecutor(deps: ApprovedActionDependencies) {
     // A hand-off is not a connector call: sent to the connector path, it was refused as not
     // granted, so "Allow once" on a hand-off could never be carried out.
     if (action.toolRef.startsWith("bot/")) {
-      const carried = runAssertionIn(snapshot.forwardedProps);
-      const signed =
-        carried === undefined ? null : (deps.readRun?.(carried) ?? null);
-      const run: RunAssertion =
-        signed &&
-        signed.actorId === action.actorId &&
-        signed.botId === action.botId
-          ? signed
-          : {
-              actorId: action.actorId,
-              botId: action.botId,
-              runId: action.runId,
-              threadId: action.threadId,
-              depth: 0,
-              initiator,
-            };
+      const run: RunAssertion = signedRunOf(action, deps.readRun) ?? {
+        ...asked,
+        threadId: action.threadId,
+        depth: 0,
+      };
       const answered = await deps.coordinationCall({
         name: snapshot.toolName,
         args,

@@ -6,7 +6,7 @@ import { createApprovalStore } from "../src/approvals/store";
 import { approvalAction } from "../src/approvals/types";
 import { createCredentialStore, sealCredential } from "../src/credentials";
 import { createDatabase } from "../src/db/client";
-import { agents, channels, users } from "../src/db/schema";
+import { agents, channels, users, verifications } from "../src/db/schema";
 import { approvalRequests } from "../src/db/schema/approvals";
 import {
   chatConnections,
@@ -17,6 +17,7 @@ import { deliveryBindings } from "../src/db/schema/delivery";
 import { TEAM_TENANT } from "../src/db/schema/tenant";
 import { serializeFeishuSecretPayload } from "../src/delivery/feishu/client";
 import { createChatAppStore } from "../src/delivery/feishu/store";
+import { restoreTenant, suspendTenant } from "../src/platform/store";
 import { runAsTenant } from "../src/tenant/context";
 import { createAdminRequest, seedAdministrator } from "./support/admin-request";
 import { TEST_POOL, testDatabaseUrl } from "./support/database";
@@ -62,6 +63,9 @@ afterAll(async () => {
       if (createdCredId) {
         await credentials.revoke(createdCredId, undefined, TEAM_TENANT);
       }
+      await database
+        .delete(verifications)
+        .where(eq(verifications.id, `access-returned:${bob}`));
       await database.delete(users).where(eq(users.id, bob));
     });
     if (cleanupAdmin) {
@@ -234,6 +238,25 @@ describe("飞书通道 PostgreSQL 持久化、RLS 与审批来源集成", () => 
       displayName: "Bob飞书",
     });
     expect(bindBob.ok).toBe(true);
+
+    // 停用前要来的绑定码，停用期间兑不了，恢复以后也兑不了：不然谁拿着这串码，恢复后谁的飞书就成了 Bob 的
+    const [usedWhileOff, keptUntilBack] = await runAsTenant(bob, async () => [
+      await store.createLinkCode({ connectionId: connId, userId: bob }),
+      await store.createLinkCode({ connectionId: connId, userId: bob }),
+    ]);
+    const redeemAsSomebody = (code: string) =>
+      store.redeemLinkCode({
+        connectionId: connId,
+        platform: "feishu",
+        code,
+        platformUserId: `ou_somebody_${suite}`,
+      });
+    const refused = { ok: false, reason: "invalid_or_expired" } as const;
+    await suspendTenant(database, bob, { id: alice, email: "op@acme.test" });
+    expect(await redeemAsSomebody(usedWhileOff?.code ?? "")).toEqual(refused);
+    await restoreTenant(database, bob);
+    expect(await redeemAsSomebody(usedWhileOff?.code ?? "")).toEqual(refused);
+    expect(await redeemAsSomebody(keptUntilBack?.code ?? "")).toEqual(refused);
 
     // 发到群里的绑定码立即作废（入站不在谁的帧里）：之后谁私聊发来都兑不了，作废第二次也不算数
     const postedCode = await runAsTenant(alice, () =>

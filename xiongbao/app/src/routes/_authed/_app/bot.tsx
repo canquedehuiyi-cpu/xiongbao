@@ -6,7 +6,10 @@ import type { ReactNode } from "react";
 import { AbstractAvatar } from "@/components/agents/abstract-avatar";
 import { ConversationApprovals } from "@/components/approvals/inline-approval";
 import { AssistantAnswerMessage } from "@/components/channels/assistant-answer-message";
-import { ComputerChatControls } from "@/components/computer/computer-controls";
+import {
+  ComputerChatControls,
+  useComputerControlMode,
+} from "@/components/computer/computer-controls";
 import { ComputerViewPanel } from "@/components/computer/computer-panel";
 import { DetailPanel } from "@/components/layout/detail-panel";
 import { SidebarToggleBar } from "@/components/layout/sidebar-toggle";
@@ -18,11 +21,13 @@ import {
   agentKeys,
   agentListQueryOptions,
 } from "@/lib/agents/queries";
+import { giveUpWaiting } from "@/lib/channels/turn-end";
 import { tryClient } from "@/lib/client";
 import { useOpenComputerOnRequest } from "@/lib/computers/panel-view";
 import { useActiveBot } from "@/lib/copilot/active-bot";
 import { useBotActivity } from "@/lib/copilot/bot-activity";
 import { useBotThread } from "@/lib/copilot/bot-thread";
+import { useChatCore } from "@/lib/copilot/chat-core";
 import { useStoppedTurn } from "@/lib/copilot/stopped-turn";
 import { searchTextEntry } from "@/lib/search-text";
 
@@ -203,12 +208,31 @@ function RouteComponent() {
    * Keyed on the Bot, so the hooks below never see it change under them. They cannot be called
    * conditionally, and the guards above return before any of them run.
    */
-  return <BotChat agentId={agentId} key={agentId} name={bot.name} />;
+  return (
+    <BotChat
+      agentId={agentId}
+      key={agentId}
+      name={bot.name}
+      ownedByViewer={bot.mine}
+    />
+  );
 }
 
-function BotChat({ agentId, name }: { agentId: string; name: string }) {
+function BotChat({
+  agentId,
+  name,
+  ownedByViewer,
+}: {
+  agentId: string;
+  name: string;
+  ownedByViewer: boolean;
+}) {
   // Tool calls here act on this Bot's own computer.
   useActiveBot(agentId);
+  const controlMode = useComputerControlMode({
+    computerId: agentId,
+    ownedByViewer,
+  });
   /*
    * Minted by this deployment rather than by the chat. `history` reports whether Intelligence
    * still recognised the thread this browser remembered from a previous visit; when it did not,
@@ -225,6 +249,13 @@ function BotChat({ agentId, name }: { agentId: string; name: string }) {
    * a provider this app does not mount.
    */
   const stopped = useStoppedTurn(agentId);
+  const copilotCore = useChatCore();
+  // Given one, the packaged chat leaves the whole of Stop to it: ending the turn, and what it left waiting.
+  const stop = () => {
+    if (threadId) giveUpWaiting(threadId);
+    const running = copilotCore.getAgent(agentId);
+    if (running) copilotCore.stopAgent({ agent: running });
+  };
   // What the Bot did on its computer in this conversation, for the Activity pane beside its screen.
   useBotActivity(agentId);
   const { watch } = Route.useSearch();
@@ -286,6 +317,7 @@ function BotChat({ agentId, name }: { agentId: string; name: string }) {
             <div className="flex flex-wrap items-start gap-2">
               <ComputerChatControls
                 computerId={agentId}
+                controlMode={controlMode}
                 open={watch === true}
                 onOpenChange={showComputer}
               />
@@ -352,6 +384,7 @@ function BotChat({ agentId, name }: { agentId: string; name: string }) {
               }}
               key={`${agentId}:${threadId}`}
               labels={BOT_CHAT_LABELS}
+              onStop={stop}
               threadId={threadId}
             />
           ) : null}

@@ -14,6 +14,7 @@ import {
   afterChinese,
   offersStandingRule,
   refusalForPerson,
+  unshownWords,
 } from "../../approvals/types";
 import { productName, shortName } from "../../brand";
 import type { ChannelStore } from "../../channels/routes";
@@ -32,6 +33,7 @@ import { clockOf, dueRefusalText } from "../../tasks/due-time";
 import type { NudgeRuns } from "../../tasks/nudge-run";
 import { returnTaskWithReason } from "../../tasks/return-task";
 import { isPersonTenant, runAsTenant } from "../../tenant/context";
+import { isVoided, VOIDED_STEP } from "../../tenant/voided";
 import type {
   ApprovalCard,
   CardActionSigner,
@@ -488,7 +490,9 @@ export function createFeishuInbound(deps: FeishuInboundDeps) {
       handedOff: handOff,
       offerConversation,
       conversationTitle,
-      detailUrl: appLink(deps.appUrl, "/settings/approvals"),
+      unshown: unshownWords(record.action),
+      // 等着批的在「待审批」里；设置页只有规则，看不到这一条。
+      detailUrl: appLink(deps.appUrl, "/approvals"),
       actions: {
         primaryToken: deps.signer.seal({
           connectionId,
@@ -706,6 +710,13 @@ export function createFeishuInbound(deps: FeishuInboundDeps) {
       text: input.text,
       signal: input.signal,
       sentAt: input.sentAt,
+      called: `@${agent.name}`,
+      acknowledge: (text) =>
+        deps.client.sendText({
+          ...input.creds,
+          openId: input.identity.platformUserId,
+          text: `【${agent.name}】${text}`,
+        }),
     });
     // 并进了前一条的那一轮（连发合并）：那一轮一起回答，这条不再回。
     if (
@@ -965,6 +976,7 @@ export function createFeishuInbound(deps: FeishuInboundDeps) {
       text: input.text,
       signal: input.signal,
       audience: "im_group",
+      acknowledge: (text) => input.reply(`【${agent.name}】${text}`),
     });
     // 群里的不做连发合并（router.ts），这里不会是 merged；写上只为把它排除在外。
     if (
@@ -1443,7 +1455,9 @@ export function createFeishuInbound(deps: FeishuInboundDeps) {
         const who = await userLabelFor(identity.userId);
         if (record.status !== "pending") {
           const via = approvalViaName(record.decidedVia);
-          const msg = `这条审批已由 ${who} 在 ${via} 处理，按钮已失效。`;
+          const msg = isVoided(record)
+            ? VOIDED_STEP
+            : `这条审批已由 ${who} 在 ${via} 处理，按钮已失效。`;
           return resolvedResponse(
             {
               kind: "resolved",
@@ -1499,7 +1513,9 @@ export function createFeishuInbound(deps: FeishuInboundDeps) {
             );
             if (latest.status !== "pending") {
               const via = approvalViaName(latest.decidedVia);
-              const msg = `这条审批已由 ${who} 在 ${via} 处理，按钮已失效。`;
+              const msg = isVoided(latest)
+                ? VOIDED_STEP
+                : `这条审批已由 ${who} 在 ${via} 处理，按钮已失效。`;
               return resolvedResponse(
                 {
                   kind: "resolved",
@@ -1820,6 +1836,7 @@ export function createFeishuInbound(deps: FeishuInboundDeps) {
               threadId: cancelled.threadRef,
               agentId: cancelled.agentId,
               runId: cancelled.runId,
+              runRef: cancelled.runRef,
             });
           }
           return resolvedResponse(

@@ -11,6 +11,7 @@ import {
 } from "@tanstack/react-router";
 import { act, cleanup, render, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { VOIDED_REASON } from "@xiongbao/shared/voided-work";
 import { agentKeys } from "@/lib/agents/queries";
 import { overdueMinutes } from "@/lib/tasks/delivery";
 import { Route as TasksRoute } from "@/routes/_authed/_app/tasks";
@@ -485,6 +486,22 @@ test("四列归类：在跟卡按阶段进四列，未接下的 needs_action 卡
   const gone = articleOf(board, "核对上月发票和报销单");
   expect(gone.textContent).toContain("员工 · ");
   expect(gone.textContent).not.toContain("agent-go");
+});
+
+test("账号停用过、还没接下的卡不再说 5 分钟后会再叫一次，写「已停下」和原因", async () => {
+  const held = { ...PENDING, lastError: VOIDED_REASON };
+  const failed = { ...ACCEPTED, stage: "pending_accept", acceptedAt: null };
+  controlFetch([], {}, [held, failed]);
+  const { view } = draw("/tasks");
+  const board = await view.findByRole("region", { name: "三步收货" });
+  const stopped = articleOf(board, held.title);
+  expect(stopped.textContent).toContain("还没接下 · 已停下");
+  expect(stopped.textContent).toContain(VOIDED_REASON);
+  expect(stopped.textContent).not.toContain("5 分钟");
+  // 别的原因停的照旧会再叫。
+  expect(articleOf(board, failed.title).textContent).toContain(
+    "还没接下 · 5 分钟内没回应会再叫一次",
+  );
 });
 
 test("已验收越攒越多也不拉长整页：只摆最近验收的 5 张，最新的在上面，「再看更早的 N 件」展开、再点收起", async () => {

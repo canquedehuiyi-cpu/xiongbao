@@ -2084,6 +2084,95 @@ test.each([
   20_000,
 );
 
+const PASS_MS = 12 * 60 * 60 * 1000;
+
+test("a process whose pass was made void is replaced once by the next open, however long that pass had left", async () => {
+  const at = Date.now();
+  const t = setup(
+    { modes: ASK_MODES },
+    { tempRoot: tempRootFor("codex-home-void"), idleMs: 60_000 },
+  );
+  t.host.attach(t.send);
+  const openWith = async (thread: string, model: Frame, sessions: number) => {
+    await t.host.handle(codexOpen(thread, codexModel(model)));
+    await waitFor(
+      () => ofType(t.frames, "acp.session").length === sessions,
+      15_000,
+    );
+  };
+  const pass = (n: number, issuedAt: number) => ({
+    token: `xbm_pass-${n}`,
+    expiresAt: issuedAt + PASS_MS,
+  });
+  await openWith("th_1", pass(1, at), 1);
+  expect(t.spawns).toHaveLength(1);
+  // The account was disabled and restored in between: the server says up to when passes are void.
+  const voidExpiringBy = at + 10 + PASS_MS;
+  await openWith("th_2", { ...pass(2, at + 20), voidExpiringBy }, 2);
+  expect(t.spawns).toHaveLength(2);
+  expect(t.spawns[1]?.env.XIONGBAO_AGENT_MODEL_TOKEN).toBe("xbm_pass-2");
+  // Every later open repeats it, which is no reason to start again.
+  await openWith("th_3", { ...pass(3, at + 30), voidExpiringBy }, 3);
+  // Nor is an open that no longer says so.
+  await openWith("th_4", pass(4, at + 40), 4);
+  expect(t.spawns).toHaveLength(2);
+  // Disabled and restored once more.
+  await openWith(
+    "th_5",
+    { ...pass(5, at + 60), voidExpiringBy: at + 50 + PASS_MS },
+    5,
+  );
+  expect(t.spawns).toHaveLength(3);
+}, 30_000);
+
+test("a process whose pass was made void is replaced even while a turn of it is waiting, one whose pass is good is not", async () => {
+  const at = Date.now();
+  const t = setup(
+    {
+      modes: ASK_MODES,
+      turns: [{ steps: [{ update: chunk("busy") }, { waitForCancel: true }] }],
+    },
+    { tempRoot: tempRootFor("codex-home-void-busy"), idleMs: 60_000 },
+  );
+  t.host.attach(t.send);
+  const openWith = async (thread: string, model: Frame, sessions: number) => {
+    await t.host.handle(codexOpen(thread, codexModel(model)));
+    await waitFor(
+      () => ofType(t.frames, "acp.session").length === sessions,
+      15_000,
+    );
+  };
+  // Given after a return by a server too old to say so: this pass is good.
+  const expiresAt = at + PASS_MS;
+  await openWith("th_1", { expiresAt }, 1);
+  await t.host.handle(prompt("th_1", "turn_1"));
+  await waitFor(() => ofType(t.frames, "acp.update").length === 1, 15_000);
+  await openWith(
+    "th_2",
+    {
+      token: "xbm_pass-two",
+      expiresAt: expiresAt + 10,
+      voidExpiringBy: expiresAt - 1,
+    },
+    2,
+  );
+  expect(t.spawns).toHaveLength(1);
+  expect(ended(t.frames, "turn_1")).toBe(false);
+  // Disabled and restored since: nothing in that process reaches the model again.
+  await openWith(
+    "th_3",
+    {
+      token: "xbm_pass-three",
+      expiresAt: expiresAt + 30,
+      voidExpiringBy: expiresAt + 20,
+    },
+    3,
+  );
+  expect(t.spawns).toHaveLength(2);
+  expect(t.spawns[1]?.env.XIONGBAO_AGENT_MODEL_TOKEN).toBe("xbm_pass-three");
+  await waitFor(() => ended(t.frames, "turn_1"));
+}, 30_000);
+
 test("a process whose pass is nearly spent is replaced by the next open that brings a new one; a fresh one is kept", async () => {
   const clock = { at: 1_800_000_000_000 };
   const tempRoot = tempRootFor("codex-home-refresh");

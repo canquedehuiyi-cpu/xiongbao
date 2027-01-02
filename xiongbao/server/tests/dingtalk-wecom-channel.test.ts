@@ -23,6 +23,7 @@ import type {
 } from "../src/db/schema/chat-apps";
 import {
   createCardActionSigner,
+  formatCardFallbackText,
   isInteractiveCardTransport,
   personImLabel,
 } from "../src/delivery/cards";
@@ -505,6 +506,43 @@ describe("钉钉 Stream 客户端、卡片渲染与 WebSocket 长连接", () => 
     expect(md.text).toContain("周报汇总");
   });
 
+  test("审批卡片和纯文字写明没列出来的内容有多少、去哪里看全", () => {
+    const unshown =
+      "请到熊宝的「待审批」里看全再决定，这里没列出：To 25 人、Body 1320 字。";
+    for (const handedOff of [false, true]) {
+      const card = {
+        kind: "approval" as const,
+        botName: "代码熊",
+        phrase: "在 Mail 里用「send email」",
+        handedOff,
+        offerConversation: !handedOff,
+        conversationTitle: "跟进客户",
+        unshown,
+        detailUrl: "https://app.example.com/approvals",
+        actions: { primaryToken: "xbca1.primary", denyToken: "xbca1.deny" },
+      };
+      expect(JSON.stringify(renderDingTalkCardData(card))).toContain(unshown);
+      expect(renderDingTalkMarkdown(card).text).toContain(unshown);
+      expect(JSON.stringify(renderWeComTemplateCard(card))).toContain(unshown);
+      // 企业微信的说明文字太长时可能显示不全：底部的链接也写明去哪里看全。
+      expect(renderWeComTemplateCard(card).jump_list).toEqual([
+        {
+          type: 1,
+          title: "到「待审批」里看全",
+          url: "https://app.example.com/approvals",
+        },
+      ]);
+      expect(formatCardFallbackText(card)).toContain(unshown);
+      // 点击这类没有别的内容的动作，不多这一句。
+      for (const nothing of [
+        renderDingTalkCardData({ ...card, unshown: null }),
+        renderWeComTemplateCard({ ...card, unshown: null }),
+        formatCardFallbackText({ ...card, unshown: null }),
+      ])
+        expect(JSON.stringify(nothing)).not.toContain("待审批");
+    }
+  });
+
   test("钉钉客户端建连、发送文本/模板卡片/Markdown 降级与凭据序列化", async () => {
     const calls: { url: string; method: string; body?: unknown }[] = [];
     const client = createDingTalkClient({
@@ -854,16 +892,19 @@ describe("钉钉与企业微信端到端入站闭环、传输层与审批底线�
         bind: async () => ({}) as never,
       },
       router: {
-        converse: async () => ({
-          kind: "replied",
-          binding: {} as never,
-          inboxId: "inb_dt_1",
-          replyText: "已查完日志",
-          extras: {
-            approvals: ["apr_dt_1"],
-            questions: [{ id: "q1", text: "要继续修复吗？" }],
-          },
-        }),
+        converse: async ({ acknowledge, called }) => {
+          await acknowledge?.(`收到，做完手上这件就做。回：${called} 停下`);
+          return {
+            kind: "replied",
+            binding: {} as never,
+            inboxId: "inb_dt_1",
+            replyText: "已查完日志",
+            extras: {
+              approvals: ["apr_dt_1"],
+              questions: [{ id: "q1", text: "要继续修复吗？" }],
+            },
+          };
+        },
       },
       channels: {
         direct: async () => ({ id: "ch_direct" }) as never,
@@ -873,6 +914,7 @@ describe("钉钉与企业微信端到端入站闭环、传输层与审批底线�
         get: async (_actor, id) => (id === bot.id ? bot : null),
         list: async () => [bot],
       },
+      appUrl: "https://xb.example",
       actorFor: async (userId) => ({ id: userId, role: "user" }),
       scopeFor: async (ownerUserId, channelId, agentId) => ({
         ownerUserId,
@@ -933,6 +975,11 @@ describe("钉钉与企业微信端到端入站闭环、传输层与审批底线�
       text: { content: "@代码熊 帮我排查构建" },
     });
     expect(first).toEqual({ handled: true });
+    // 员工手上还有一件：先回的那一句在答复前面。
+    expect(sentTexts.at(-2)).toEqual({
+      userId: "staff_alice",
+      text: "【代码熊】收到，做完手上这件就做。回：@代码熊 停下",
+    });
     expect(sentTexts.at(-1)?.text).toContain("已查完日志");
     expect(sentTexts.at(-1)?.text).toContain("要继续修复吗？");
     expect(sentCards.at(-1)?.kind).toBe("approval");
@@ -953,7 +1000,11 @@ describe("钉钉与企业微信端到端入站闭环、传输层与审批底线�
       "alice",
       "apr_dt_1",
     );
-    expect(approvalCard).not.toBeNull();
+    // 没列出来的内容有多少、去哪里看全；「打开」去的就是列着它的那一页。
+    expect(approvalCard).toMatchObject({
+      unshown: "请到熊宝的「待审批」里看全再决定，这里没列出：Path 9 字。",
+      detailUrl: "https://xb.example/approvals",
+    });
 
     // 5a. 审批服务不让（还没同意协议等）：中文原因照说，英文的换成兜底；卡片不更新，下一步照样能批
     const refusedAnswer = async (reason: string) => {

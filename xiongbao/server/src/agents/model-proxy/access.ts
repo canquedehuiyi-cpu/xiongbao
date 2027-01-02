@@ -3,7 +3,7 @@ import type {
   AcpOpenModel,
   AcpRuntime,
 } from "../../../../shared/acp";
-import type { AgentModelTokens } from "./token";
+import { AGENT_MODEL_TOKEN_TTL_MS, type AgentModelTokens } from "./token";
 import type { ModelWire } from "./upstream";
 
 /**
@@ -44,6 +44,8 @@ export function createAcpModelAccess(options: {
   computerBaseUrl?: string | undefined;
   /** The model this employee is bound to (its name alone), null when it has none of its own. */
   boundModel: (tenantId: string, agentId: string) => Promise<string | null>;
+  /** When this person was let back in after a ban: passes issued up to then are void. */
+  voidBefore?: (tenantId: string) => Promise<number | undefined>;
 }): AcpModelAccess {
   return {
     async issue({ tenantId, agentId, threadId, harness, runtime }) {
@@ -56,12 +58,24 @@ export function createAcpModelAccess(options: {
       try {
         const model = await options.boundModel(tenantId, agentId);
         if (!model) return null;
+        const voidBefore = await options.voidBefore?.(tenantId);
         const { token, expiresAt } = options.tokens.issue({
           tenantId,
           agentId,
           threadId,
+          after: voidBefore,
         });
-        return { baseUrl, token, model, wire, expiresAt };
+        return {
+          baseUrl,
+          token,
+          model,
+          wire,
+          expiresAt,
+          // Every pass lasts as long as every other, so the void ones expire by then.
+          ...(voidBefore === undefined
+            ? {}
+            : { voidExpiringBy: voidBefore + AGENT_MODEL_TOKEN_TTL_MS }),
+        };
       } catch {
         return null;
       }

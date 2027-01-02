@@ -152,18 +152,21 @@ export function createWechatBind(deps: WechatBindDeps) {
     return answer(status);
   }
 
-  /** 凭据和账号行一个事务：撞上唯一索引时，新凭据和对旧凭据的作废一起回滚。 */
+  /** 凭据和账号行一个事务：撞上唯一索引时，新凭据和对旧凭据的作废一起回滚。这次绑定已经作废就不存，答 `false`。 */
   async function save(
     userId: string,
+    attemptId: string,
     session: {
       baseUrl: string;
       botToken: string;
       botId: string;
       userId: string;
     },
-  ): Promise<void> {
+  ): Promise<boolean> {
     const { botToken } = session;
-    await deps.database.transaction(async (transaction) => {
+    return deps.database.transaction(async (transaction) => {
+      if (!(await store.holdAttempt(userId, attemptId, transaction)))
+        return false;
       const value = {
         ...CREDENTIAL_KEY(userId),
         metadata: { ownerUserId: userId },
@@ -190,6 +193,7 @@ export function createWechatBind(deps: WechatBindDeps) {
         },
         transaction,
       );
+      return true;
     });
   }
 
@@ -242,7 +246,8 @@ export function createWechatBind(deps: WechatBindDeps) {
       if (holder && holder.userId !== userId)
         return finish(userId, attempt.id, "taken");
       try {
-        await save(userId, session);
+        if (!(await save(userId, attempt.id, session)))
+          return answer("expired");
       } catch (error) {
         // 查重之后、写入之前别人抢先绑了：部分唯一索引兜底。
         if (

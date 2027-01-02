@@ -5,8 +5,10 @@ import { AppOpenButton } from "@/components/channels/app-open-button";
 import { ArtifactPreview } from "@/components/channels/artifact-preview";
 import {
   ARTIFACT_DOWNLOAD_LINK,
+  NotKept,
   PreviewButton,
 } from "@/components/channels/turn-artifacts";
+import { useVersionedDownload } from "@/components/channels/versioned-download";
 import {
   ApprovalActions,
   useApprovalDecision,
@@ -216,14 +218,21 @@ export function EvidenceLine({
   /** 卡的负责员工：工作区文件在它的工作区里；没有负责员工就不出下载。 */
   agentId: string | null;
 }) {
-  const download =
+  // 交付时的那一版：下载和预览指明的是同一份。
+  const file =
     row.kind === "workspace_file" && agentId
-      ? artifactHref({
+      ? {
           botId: agentId,
           path: row.path,
           scope: { task: taskId },
-        })
+          ...(row.version ? { version: row.version } : {}),
+        }
       : undefined;
+  const download = file ? artifactHref(file) : undefined;
+  const save = useVersionedDownload(
+    download,
+    row.label.split("/").pop() || row.label,
+  );
   const label =
     row.kind === "attachment" ? (
       <a
@@ -250,15 +259,17 @@ export function EvidenceLine({
     <div className="flex flex-wrap items-center gap-2.5 rounded-[10px] border border-(--wb-line) bg-(--wb-card) px-3 py-2.5 text-[13px]">
       <RowIcon kind={row.kind} />
       <span className="min-w-0 flex-1 [overflow-wrap:anywhere]">{label}</span>
-      {row.kind === "workspace_file" && agentId && download ? (
+      {file && download ? (
         // 和对话里交付卡同一个按钮、同一个范围（这张卡）；和「下载」同一个条件（路径不在工作区内就两个
         // 都没有），页面没提供面板时不画。
-        <PreviewButton
-          target={{ botId: agentId, path: row.path, scope: { task: taskId } }}
-        />
+        <PreviewButton target={file} />
       ) : null}
       {download ? (
-        <a className={ARTIFACT_DOWNLOAD_LINK} href={download}>
+        <a
+          className={ARTIFACT_DOWNLOAD_LINK}
+          href={download}
+          onClick={save.onClick}
+        >
           下载
         </a>
       ) : null}
@@ -294,6 +305,10 @@ export function EvidenceLine({
               ? `${ROW_NOTE.app} · 端口 ${row.port}${row.unverified ? " · 未核实" : ""}`
               : ROW_NOTE[row.kind]}
       </span>
+      {file && download && !file.version ? (
+        <NotKept botId={file.botId} className="basis-full pl-[26px]" />
+      ) : null}
+      {save.notice}
     </div>
   );
 }

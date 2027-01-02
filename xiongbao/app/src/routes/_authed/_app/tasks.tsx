@@ -20,6 +20,7 @@ import {
   Outlet,
   useNavigate,
 } from "@tanstack/react-router";
+import { saysVoided } from "@xiongbao/shared/voided-work";
 import { type ReactNode, useRef, useState } from "react";
 import { AbstractAvatar } from "@/components/agents/abstract-avatar";
 import { LabeledSelect } from "@/components/layout/labeled-select";
@@ -53,6 +54,7 @@ import {
   type FollowedFields,
   isFollowed,
 } from "@/lib/tasks/delivery";
+import { wordsOnlyOf } from "@/lib/tasks/words-only";
 import { cn } from "@/lib/utils";
 import { wakerGroupsQueryOptions } from "@/lib/waker-groups/queries";
 import { useSkinId } from "@/skins/store";
@@ -538,7 +540,8 @@ export const STATUS_FILTERS = [
  *
  * Adjusted since: a followed card (`isFollowed`) at `awaiting_review` is 已提交，待验收. It waits for
  * you to accept it or send it back, so it is not over: the bar counts it under 需要操作, not here (see
- * `statLaneOf`). An unfollowed card at `awaiting_review` is 待查收 and still counts as ended.
+ * `statLaneOf`). An unfollowed card at `awaiting_review` is 待查收 and still counts as ended, unless
+ * its turn only said something (`wordsOnlyOf`).
  */
 export const ENDED_STATUSES = [
   "done",
@@ -553,17 +556,22 @@ export type StatLane = "running" | "needs_action" | "ended";
  * Which of the stat bar's three parts a card belongs to: the one rule the four numbers, the filter a
  * number sets and the 任务状态分布 strip all read, so no two of them can file a card differently.
  *
- * 需要操作 is a card parked on a person (`needs_action`) or a followed card that was handed in and waits
- * for you to accept it (`awaiting_review` while `isFollowed`). 已结束 is every other status in
+ * 需要操作 is a card parked on a person (`needs_action`), a followed card that was handed in and waits
+ * for you to accept it (`awaiting_review` while `isFollowed`), or one whose turn only said something,
+ * which only you can tell is enough. 已结束 is every other status in
  * `ENDED_STATUSES`. A status this release has no word for is in none of them (`null`).
  */
 export const statLaneOf = (task: {
   status: string;
   tracked?: boolean;
+  deliverableRef?: unknown;
 }): StatLane | null => {
   if (task.status === "running") return "running";
   if (task.status === "needs_action") return "needs_action";
-  if (task.status === "awaiting_review" && isFollowed(task))
+  if (
+    task.status === "awaiting_review" &&
+    (isFollowed(task) || wordsOnlyOf(task.deliverableRef))
+  )
     return "needs_action";
   return ENDED_STATUSES.includes(task.status) ? "ended" : null;
 };
@@ -868,6 +876,8 @@ export function deliverableSummary(ref: unknown): string | null {
       notes?: unknown;
     };
   if (kind !== "deliverable") return null;
+  const onlyWords = wordsOnlyOf(ref);
+  if (onlyWords) return onlyWords;
   const titles = Array.isArray(components)
     ? [
         ...new Set(
@@ -1179,10 +1189,18 @@ function TaskCard({
             </span>
           ) : null}
           <span>{relative(task.updatedAt)}</span>
-          {cardLinkOf(task) === "gone" ? (
+          {/* What a WakerFlow automation does is in no conversation, so none is gone; its breaker card
+              leads to 自主工作 below. */}
+          {cardLinkOf(task) === "gone" && !(breaker && !task.channelRef) ? (
             <span className="text-faint">对话已不在</span>
           ) : null}
         </div>
+        {task.status === "failed" && saysVoided(task.lastError) ? (
+          // Its conversation has no line about it, and nothing else on the row would say it is void.
+          <p className="mt-[5px] text-[11px] text-muted-foreground leading-[16px]">
+            {task.lastError}
+          </p>
+        ) : null}
         {breaker ? (
           /*
            * Spec C3: why it failed and what happened next, on the card. The routine is already off
@@ -1195,10 +1213,10 @@ function TaskCard({
               data-breaker="circuit_breaker"
               title={`连续失败 ${breaker.failures} 次`}
             >
-              已熔断·已自动停用
+              系统已暂停
             </span>
             <span className="text-muted-foreground">
-              连续失败 {breaker.failures} 次，{breakerSubject(breaker)}
+              连续失败 {breaker.failures} 次，{breakerSubject(breaker)}。之前已允许的操作仍可能继续。
             </span>
             <Link
               className="text-foreground underline underline-offset-2"

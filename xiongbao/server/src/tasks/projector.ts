@@ -1,13 +1,24 @@
 import { type BaseEvent, EventType, type Message } from "@ag-ui/client";
-import { and, count, eq, lt, notInArray, or, sql } from "drizzle-orm";
+import { and, count, eq, lt, not, notInArray, or, sql } from "drizzle-orm";
 import { NOT_SHOWN } from "../../../shared/component-markers";
 import { attachmentIdsIn } from "../channels/attachment-parts";
 import { HEADLESS_COMPONENTS } from "../components/headless";
 import type { Database } from "../db/client";
 import { approvalRequests, groupTaskRuns, tasks } from "../db/schema";
 import { taskArchives } from "../db/schema/task-archives";
+import { stepCalledOff, stepParked } from "../pipeline/parked";
 import type { QuotaService } from "../quota/limits";
+import { actedNearCard } from "../tenant/acted-nearby";
+import { cardsActedNear } from "../tenant/acted-steps";
 import { runAsTenant } from "../tenant/context";
+import { cardSays, giveBackQuota, onCard } from "../tenant/void-records";
+import {
+  VOIDED_ACTION_REASONS,
+  VOIDED_REASON,
+  VOIDED_WORDS,
+} from "../tenant/voided";
+import { handedOn } from "../threads/called-off";
+import { withoutVoid } from "./account-cut";
 import { editedFiles } from "./diff-summary";
 import { staleUnattendedCards } from "./reclaim";
 
@@ -87,6 +98,11 @@ export type TaskProjector = {
      * reaped while this hop waited on the queue, and the work the person asked for still happened.
      */
     parentRunRef?: string;
+    /**
+     * The turn a hop was sent out by. The hop begins whenever its coworker is free, and what its person took
+     * back in between is about it as well (`handedOn` in `threads/called-off.ts`).
+     */
+    handedOnBy?: Parameters<typeof handedOn>[3];
     /** The machine the coworker's actions will be carried out on, when there is one. */
     deviceId?: string | null;
   }): Promise<string>;
@@ -115,6 +131,11 @@ export type TaskProjector = {
     tenantId: string;
     runRef: string;
     deliverableRef?: unknown;
+    /**
+     * An entry (a group, a crew) closes the card of a turn that closes it itself too, and has nothing of
+     * its own to add: that the turn only said something ({@link DeliverableRef.wordsOnly}) stays on it.
+     */
+    sameTurn?: boolean;
     failed?: boolean;
     /**
      * Its run was stopped before it had said what it had to (`threads/stopped-runs.ts`): not finished, so
@@ -129,6 +150,24 @@ export type TaskProjector = {
      * turn only stopped for them again, or never ran. It stays as it is, filed away if they filed it.
      */
     keepFailed?: boolean;
+    /**
+     * A card that says its work is void (`VOIDED_WORDS`) stays as it is, unless it is this conversation's
+     * own (its `channel_ref`): there the turn's answer itself is what the person reads.
+     */
+    keepVoidedOutside?: string;
+    /**
+     * Not failed but void: its person's account was disabled while it waited or ran, and the card says
+     * so (`VOIDED_REASON`). One nobody had begun is given back to the month's count.
+     */
+    voided?: "begun" | "not begun";
+    /** What the void card says, when that is more than that it is void (`VOIDED_ACTION_REASONS`). */
+    voidedReason?: string;
+    /**
+     * The card is a step's of this crew's run (`pipeline/parked.ts`), whose turn was carried on. Called off
+     * by its person, the card stays as that left it. `undone`: the turn got nowhere, so while the run is
+     * parked on the step its card stays as it is too, as when the turn first stopped: the run closes it.
+     */
+    crewStep?: { runId: string; undone: boolean };
     /**
      * The run whose end this is, when the card is keyed by something else (`runRef`): a question it
      * left open parks the card too (`withQuestionParking`).
@@ -184,6 +223,11 @@ export type DeliverableComponent = {
  */
 export type DeliverableRef = {
   kind: "deliverable";
+  /**
+   * Nothing but words came of a turn its person had not helped along (`tasks/answer-only.ts`): the first
+   * of `notes` says so. Nowhere shown as work that was done before its person has looked at it.
+   */
+  wordsOnly?: true;
   components?: DeliverableComponent[];
   /** Attachment ids, as `/api/attachments/<id>` serves them. */
   attachments?: string[];
@@ -197,6 +241,16 @@ export type DeliverableRef = {
    * that may be stored here is a path inside that workspace.
    */
   workspaceFiles?: string[];
+  /**
+   * Which contents of `workspaceFiles` were handed in, as the server read them off the coworker's
+   * computer at that moment (`tasks/delivery-copies.ts`), never anything the coworker said: the
+   * SHA-256 of each, and the `attachments` row the bytes were kept in. The workspace is shared by every
+   * conversation with the coworker, so a path alone may hold another customer's file by now. No `id`: the
+   * file was not kept (over the hand-in's total, no conversation to keep it in), and its link is checked
+   * against the digest. A file not listed here could not be read then, or is larger than a version may
+   * be (`shared/file-version.ts`), or was handed in before cards kept this: the card says so.
+   */
+  keptFiles?: { path: string; sha256: string; id?: string }[];
   /** The `workspaceFiles` the server could not check for being there (a paired personal computer, or a computer that did not answer): the card says 未核实. */
   unverifiedFiles?: string[];
   /** Programs a coworker Bot left running on its own computer: the port, the first page and the name the card shows. */
@@ -546,6 +600,13 @@ export function createTaskProjector(
             .returning({ id: tasks.id });
           if (units > 0)
             await quota?.recordTaskWithin(transaction, input.tenantId, units);
+          if (input.handedOnBy && input.runRef)
+            await handedOn(
+              transaction,
+              input.tenantId,
+              input.runRef,
+              input.handedOnBy,
+            );
           return row.id;
         }),
       );
@@ -640,18 +701,62 @@ export function createTaskProjector(
         const waiting = input.failed
           ? null
           : sql`(select ar.id from approval_requests ar where ar.tenant_id = ${input.tenantId} and ar.id = "tasks"."pending_approval_id" and ar.status = 'pending'${input.stopped ? sql` and coalesce(ar.action->>'toolRef', '') not like 'acp/%'` : sql``})`;
+        const crewStep = input.crewStep && {
+          tenantId: input.tenantId,
+          runId: input.crewStep.runId,
+          runRef: input.runRef,
+        };
+        const parkedStep =
+          crewStep && input.crewStep?.undone && !input.stopped
+            ? sql`when ${stepParked(crewStep)} then ${tasks.status}`
+            : sql``;
+        // What nobody was asked about is only known by the steps. One that nobody can look up may be done.
+        const acted =
+          input.voided === "begun" &&
+          !input.voidedReason &&
+          (await cardsActedNear(
+            database,
+            input.tenantId,
+            and(runOf(input.runRef), eq(tasks.tracked, false)),
+          ).then(
+            (cards) => cards.length > 0,
+            (error: unknown) => {
+              console.error("steps of an ended turn unreadable", error);
+              return true;
+            },
+          ));
         await database
           .update(tasks)
           .set({
             status: input.failed
               ? "failed"
-              : sql`case when ${waiting} is not null then 'needs_action'::task_status else ${input.stopped ? "failed" : "awaiting_review"}::task_status end`,
+              : sql`case when ${waiting} is not null then 'needs_action'::task_status ${parkedStep} else ${input.stopped ? "failed" : "awaiting_review"}::task_status end`,
+            ...(input.voided
+              ? {
+                  // Whoever knows what became of the action it had stopped for may have been here first.
+                  lastError: input.voidedReason
+                    ? onCard(input.voidedReason)
+                    : sql`case when ${cardSays(Object.values(VOIDED_ACTION_REASONS))}
+                      then ${tasks.lastError}
+                      ${input.voided === "begun" ? sql`when ${acted ? sql`true` : actedNearCard} then ${onCard(VOIDED_ACTION_REASONS.maybe)}` : sql``}
+                      else ${onCard(VOIDED_REASON)} end`,
+                }
+              : input.failed || input.stopped
+                ? {}
+                : {
+                    // Done after all: disabled and let back while the turn was ending, it was void in between.
+                    lastError: withoutVoid,
+                  }),
             deliverableRef: input.stopped
               ? // What an earlier turn made for it is still there to be had.
                 input.keepFailed
                 ? sql`${tasks.deliverableRef}`
                 : null
-              : (input.deliverableRef ?? null),
+              : input.voided
+                ? sql`${tasks.deliverableRef}`
+                : input.sameTurn && !input.deliverableRef && !input.failed
+                  ? sql`case when ${tasks.deliverableRef} -> 'wordsOnly' = 'true'::jsonb then ${tasks.deliverableRef} end`
+                  : (input.deliverableRef ?? null),
             pendingApprovalId: waiting ?? null,
             updatedAt: new Date(),
           })
@@ -665,12 +770,23 @@ export function createTaskProjector(
                 ? [sql`${tasks.status} in ('running', 'needs_action')`]
                 : []),
               ...(input.keepFailed ? [sql`${tasks.status} <> 'failed'`] : []),
+              ...(input.keepVoidedOutside
+                ? [
+                    sql`not (${tasks.status} = 'failed' and ${tasks.channelRef} is distinct from ${input.keepVoidedOutside} and coalesce(${tasks.lastError}, '') in ${[...VOIDED_WORDS]})`,
+                  ]
+                : []),
+              ...(crewStep ? [not(stepCalledOff(crewStep))] : []),
               ...(input.pipelineRunId
                 ? [
                     sql`exists (select 1 from ${groupTaskRuns} where ${groupTaskRuns.id} = ${input.pipelineRunId} and ${groupTaskRuns.tenantId} = ${input.tenantId} and ${groupTaskRuns.status} not in ('aborted', 'failed'))`,
                   ]
                 : []),
             ),
+          );
+        // After the close, which leaves the count of a card that was already over as it is.
+        if (input.voided === "not begun")
+          await database.transaction((tx) =>
+            giveBackQuota(tx, input.tenantId, [input.runRef]),
           );
         announce(input.tenantId);
       });

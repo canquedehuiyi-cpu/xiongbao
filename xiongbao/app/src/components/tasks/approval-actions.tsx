@@ -5,7 +5,11 @@ import {
   useQuery,
   useQueryClient,
 } from "@tanstack/react-query";
+import { Link } from "@tanstack/react-router";
+import { approvalAmounts } from "@xiongbao/shared/tool-name";
 import { useEffect, useRef, useState } from "react";
+import { HERE_ONLY_NOTE } from "@/components/channels/composer/queue-recovery";
+import { useAnswerDraft } from "@/lib/answer-drafts";
 import {
   type ApprovalDecision,
   answerPersonQuestion,
@@ -13,6 +17,7 @@ import {
   approvalRequestOptions,
   decideApproval,
 } from "@/lib/approvals";
+import { atOnce } from "@/lib/at-once";
 
 /**
  * Spec A8: a card waiting on a person's approval is answered on the board itself, and the card moves
@@ -150,15 +155,17 @@ export function useApprovalDecision() {
    */
   const [failure, setFailure] = useState<Error | null>(null);
   const mutation = useMutation({
-    mutationFn: async (input: {
-      approvalId: string;
-      decision: BoardAnswer;
-      response?: string;
-    }): Promise<void> => {
-      if (input.decision === "answer")
-        await answerPersonQuestion(input.approvalId, input.response ?? "");
-      else await decideApproval(input.approvalId, input.decision);
-    },
+    ...atOnce(
+      async (input: {
+        approvalId: string;
+        decision: BoardAnswer;
+        response?: string;
+      }): Promise<void> => {
+        if (input.decision === "answer")
+          await answerPersonQuestion(input.approvalId, input.response ?? "");
+        else await decideApproval(input.approvalId, input.decision);
+      },
+    ),
     // A decision is not replayable: a lost response may still have landed.
     retry: false,
     onMutate: async (input) => ({
@@ -235,7 +242,7 @@ function QuestionAnswer({
   onDecide: OnBoardAnswer;
   busy: boolean;
 }) {
-  const [draft, setDraft] = useState("");
+  const [draft, setDraft, hereOnly] = useAnswerDraft(questionId);
   const empty = !draft.trim();
   return (
     <form
@@ -244,8 +251,8 @@ function QuestionAnswer({
       onSubmit={(event) => {
         event.preventDefault();
         if (busy || empty) return;
+        // 字留到送到为止：没送到的话卡片会挪回来，框里还是这些字（`answer-drafts.ts`）。
         onDecide(questionId, "answer", draft);
-        setDraft("");
       }}
     >
       <span
@@ -271,6 +278,11 @@ function QuestionAnswer({
       >
         {busy ? "提交中…" : "回答"}
       </button>
+      {hereOnly ? (
+        <span className="basis-full text-destructive" role="alert">
+          {HERE_ONLY_NOTE}
+        </span>
+      ) : null}
     </form>
   );
 }
@@ -352,6 +364,8 @@ export function ApprovalActions({
   if (request?.status !== "pending") return null;
   const handOff = request.action.policy?.behaviour === "hand_off";
   const busy = pending.has(approvalId);
+  // 卡上没地方列要批准的内容：写明没列的是什么、有多少，点过去看全。
+  const unshown = approvalAmounts(request.action);
   return (
     <>
       {approvalChoices(handOff).map(({ decision, label }) => (
@@ -368,6 +382,16 @@ export function ApprovalActions({
           {label}
         </button>
       ))}
+      {unshown ? (
+        <Link
+          className="text-[12px] text-muted-foreground underline underline-offset-2"
+          // 列表里有的去列表，在那里看全也在那里批；排在最新一百条以外的只有按 id 打开才看得到。
+          search={listed ? { focus: approvalId } : { id: approvalId }}
+          to="/approvals"
+        >
+          这里没列出内容（{unshown}），去看全
+        </Link>
+      ) : null}
     </>
   );
 }

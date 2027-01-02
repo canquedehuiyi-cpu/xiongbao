@@ -16,12 +16,19 @@ import { HANDED_OVER } from "@xiongbao/shared/handoff-markers";
 import type { GrantedTool } from "@xiongbao/toolkit/granted-tool";
 import { and, eq, isNull, sql } from "drizzle-orm";
 import { z } from "zod";
+import { approvedDecisionUnderway } from "../approvals/service";
 import {
   type ApprovalGate,
   ApprovalRefusedError,
   currentApprovalContext,
 } from "../approvals/types";
-import { type AuditStore, PERSON_INITIATOR, recordAuditEvent } from "../audit";
+import {
+  type AuditStore,
+  carriedOnBy,
+  goesOn,
+  PERSON_INITIATOR,
+  recordAuditEvent,
+} from "../audit";
 import type { Database } from "../db/client";
 import { workItems } from "../db/schema";
 import { REFUSAL_MARKER } from "../plugins/tools";
@@ -175,6 +182,8 @@ export function handoffTool(options: {
       // A Bot naming itself is the one being asked. Told so before anybody is asked to approve it.
       const self = await desk.addressesSelf?.(from, parsed.data.bot);
       if (self) return self;
+      /** When the person allowed this hop, where they were asked: from then on they want what it does. */
+      let decidedAt = approvedDecisionUnderway()?.decidedAt;
       if (approvalGate) {
         try {
           const approval = await approvalGate({
@@ -200,6 +209,7 @@ export function handoffTool(options: {
             return typeof approval.replay === "string"
               ? approval.replay
               : JSON.stringify(approval.replay);
+          decidedAt ??= approval?.decidedAt;
         } catch (error) {
           if (error instanceof ApprovalRefusedError)
             return `That handoff was not sent: ${error.message}`;
@@ -213,8 +223,9 @@ export function handoffTool(options: {
        * it waits or after a no.
        */
       const audience = await privateShare?.audienceFor(from, parsed.data.bot);
+      let allowedAt = decidedAt;
       if (privateShare && audience) {
-        const held = await sharePermission(privateShare, {
+        const permission = await sharePermission(privateShare, {
           from,
           audience,
           origin: { kind: "private_conversation" },
@@ -225,10 +236,20 @@ export function handoffTool(options: {
           ],
           refused: "That handoff was not sent",
         });
-        if (held) return held;
+        if (permission.held) return permission.held;
+        allowedAt ??= permission.decidedAt;
       }
       const outcome = await desk.send({
-        from,
+        from: decidedAt
+          ? {
+              ...from,
+              initiator: carriedOnBy(
+                from.initiator,
+                goesOn(from, { at: decidedAt.toISOString() }),
+              ),
+            }
+          : from,
+        ...(allowedAt ? { allowedAt } : {}),
         target: parsed.data.bot,
         envelope: {
           task: parsed.data.task,
@@ -289,7 +310,7 @@ async function sharePermission(
     content: (string | undefined)[];
     refused: string;
   },
-): Promise<string | undefined> {
+): Promise<{ held?: string; decidedAt?: Date | undefined }> {
   const continuation = currentApprovalContext();
   const verdict = await gate.check({
     ownerUserId: input.from.actorId,
@@ -299,12 +320,14 @@ async function sharePermission(
     origin: input.origin,
     ...(continuation ? { continuation } : {}),
   });
-  if (verdict.status === "allowed") return undefined;
+  if (verdict.status === "allowed") return { decidedAt: verdict.decidedAt };
   if (verdict.status === "denied")
-    return `${input.refused}: ${verdict.message}`;
+    return { held: `${input.refused}: ${verdict.message}` };
   const initiator = continuation?.initiator;
   if (initiator && initiator.kind !== "person") throw verdict.suspension;
-  return `${input.refused} yet: ${verdict.message} Tell the person you are waiting for their permission on your page in the app.`;
+  return {
+    held: `${input.refused} yet: ${verdict.message} Tell the person you are waiting for their permission on your page in the app.`,
+  };
 }
 
 /** Re-exported so callers of this module do not need to know where it is declared. */
@@ -448,7 +471,7 @@ export function createCoordinationTools(options: {
         const reach = await questionAudience(from);
         if (reach) {
           const input = (args ?? {}) as { question?: unknown; why?: unknown };
-          const held = await sharePermission(gate, {
+          const { held } = await sharePermission(gate, {
             from,
             audience: reach.audience,
             origin: reach.origin,

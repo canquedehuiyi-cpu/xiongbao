@@ -4,6 +4,7 @@ import { inArray } from "drizzle-orm";
 import {
   createDroppedTurnNotices,
   type DroppedTurn,
+  TURN_OF_REMOVED_COMPUTER,
   takeBackAcpTurns,
 } from "../src/agents/acp/account-cut";
 import { createAcpRelay } from "../src/agents/acp/relay";
@@ -12,10 +13,20 @@ import {
   acpPromptOf,
   createAcpTurnStore,
 } from "../src/agents/acp/turns";
+import { createBotLifecycleStore } from "../src/agents/lifecycle";
 import { createDatabase } from "../src/db/client";
-import { acpTurns, users, xiongbaoAccountLinks } from "../src/db/schema";
+import {
+  acpTurns,
+  agents,
+  tasks,
+  threads,
+  users,
+  xiongbaoAccountLinks,
+} from "../src/db/schema";
+import { dropWaiting } from "../src/devices/queue";
 import { runAsTenant } from "../src/tenant/context";
 import type { SignedInWith } from "../src/tenant/sign-in-frame";
+import { writeTakenBack } from "../src/threads/called-off";
 import { TEST_POOL, testDatabaseUrl } from "./support/database";
 
 /*
@@ -27,11 +38,13 @@ const database = createDatabase(testDatabaseUrl(), TEST_POOL);
 const store = createAcpTurnStore(database);
 const suite = `acp-${randomUUID().slice(0, 8)}`;
 const people: string[] = [];
+const employees: string[] = [];
 
 afterAll(async () => {
   await runAsTenant("platform", async () => {
     await database.delete(acpTurns).where(inArray(acpTurns.tenantId, people));
     await database.delete(users).where(inArray(users.id, people));
+    await database.delete(agents).where(inArray(agents.id, employees));
   });
   await database.$client.close();
 });
@@ -94,6 +107,39 @@ function relayFor(tenantId: string) {
     target: { tenantId, deviceId: "laptop" },
   };
 }
+
+test("a removed computer takes along what was queued for it: told once, and not begun when it is paired again", async () => {
+  const owner = await person();
+  const other = await person();
+  const queued = await enqueue(owner);
+  const running = await enqueue(owner, { threadId: "thread-2" });
+  await setStatus(owner, running, "running");
+  const elsewhere = await enqueue(owner, { deviceId: "desk" });
+  const theirs = await enqueue(other);
+  const { relay, started, target } = relayFor(owner);
+  await runAsTenant(owner, () =>
+    database.transaction((transaction) => dropWaiting(transaction, target)),
+  );
+  const statusOf = async (tenantId: string, id: string) =>
+    (await store.get(tenantId, id))?.status;
+  expect(await statusOf(owner, queued)).toBe("cancelled");
+  expect(await statusOf(owner, running)).toBe("running");
+  expect(await statusOf(owner, elsewhere)).toBe("queued");
+  expect(await statusOf(other, theirs)).toBe("queued");
+  expect(await relay.resumeQueued(target)).toBe(0);
+  expect(started).toEqual([]);
+  const told: DroppedTurn[] = [];
+  const tell = createDroppedTurnNotices({
+    database,
+    closeCard: async () => undefined,
+    tell: async (turn) => told.push(turn) > 0,
+  });
+  await tell(owner);
+  await tell(owner);
+  expect(told.map(({ turnId: id, text }) => [id, text])).toEqual([
+    [queued, TURN_OF_REMOVED_COMPUTER],
+  ]);
+});
 
 describe("the 熊宝 account is cut", () => {
   const asked = async (
@@ -369,6 +415,9 @@ describe("acp turn store", () => {
     // `toEqual` cannot tell it is the same domain the claim returns.
     const expected: (AcpTurnRow["status"] | undefined)[] = ["sent", undefined];
     expect([one?.status, two?.status].sort()).toEqual(expected.sort());
+    // When it was handed over: its time runs from there, whichever run follows it.
+    const { claimedAt } = acpPromptOf((one ?? two) as AcpTurnRow);
+    expect(Math.abs(Date.now() - Number(claimedAt))).toBeLessThan(5_000);
     await store.unclaim(owner, id);
     expect((await store.get(owner, id))?.status).toBe("queued");
     await setStatus(owner, id, "running");
@@ -468,6 +517,175 @@ describe("acp relay on the real store", () => {
     await relay.drain(target);
     expect(started.map((row) => row.turnId)).toEqual([first, second, third]);
     expect((await store.get(owner, first))?.status).toBe("done");
+  });
+
+  test("a paused employee's turn stays queued while the computer comes and goes, and starts once it is resumed", async () => {
+    const owner = await person();
+    const { relay, started, target } = relayFor(owner);
+    const employee = `${suite}-paused-${randomUUID()}`;
+    employees.push(employee);
+    await runAsTenant(owner, () =>
+      database.insert(agents).values({
+        id: employee,
+        name: "外部员工",
+        type: "built_in",
+        configuration: {},
+      }),
+    );
+    const lifecycle = createBotLifecycleStore(database);
+    const held = await enqueue(owner, { agentId: employee, threadId: "held" });
+    const other = await enqueue(owner, { threadId: "other" });
+    await runAsTenant(owner, () => lifecycle.pause(owner, employee));
+    expect(await relay.resumeQueued(target)).toBe(1);
+    expect(await relay.resumeQueued(target)).toBe(0);
+    expect(started.map((row) => row.turnId)).toEqual([other]);
+    expect((await store.get(owner, held))?.status).toBe("queued");
+    await runAsTenant(owner, () => lifecycle.resume(owner, employee));
+    expect(await relay.resumeQueued(target)).toBe(1);
+    expect(started.map((row) => row.turnId)).toEqual([other, held]);
+  });
+
+  const ofRun = (owner: string, runRef: string, thread = "thread-1") => {
+    const id = turnId();
+    return {
+      id,
+      queued: () =>
+        store.enqueue({
+          tenantId: owner,
+          agentId: "agent-1",
+          threadId: thread,
+          deviceId: "laptop",
+          turnId: id,
+          prompt: { content: [{ type: "text", text: id }], runRef },
+        }),
+    };
+  };
+
+  test("the turns of a run that are not over: those it queued and the one it follows, its tenant's only", async () => {
+    const owner = await person();
+    const other = await person();
+    const run = `run-${randomUUID()}`;
+    const first = ofRun(owner, run);
+    const second = ofRun(owner, run, "thread-2");
+    const over = ofRun(owner, run, "thread-3");
+    const another = ofRun(owner, `${run}-2`);
+    const theirs = ofRun(other, run);
+    for (const { queued } of [first, second, over, another, theirs])
+      await queued();
+    await setStatus(owner, second.id, "running");
+    await setStatus(owner, over.id, "done");
+    const open = async (tenantId: string, runId: string) =>
+      (await store.openFor(tenantId, runId)).map((row) => row.turnId);
+    expect(await open(owner, run)).toEqual([first.id, second.id]);
+    expect(await open(owner, `acp-${second.id}-1a2b`)).toEqual([second.id]);
+    expect(await open(owner, `acp-${over.id}-1a2b`)).toEqual([]);
+    expect(await open(owner, `acp-${second.id}`)).toEqual([]);
+    expect(await open(other, run)).toEqual([theirs.id]);
+  });
+
+  test("ended in an error over there: kept with the turn, and only once it is over", async () => {
+    const owner = await person();
+    const wrong = ofRun(owner, "run-wrong");
+    await wrong.queued();
+    expect(await store.setStatus(owner, wrong.id, "done", 4, true)).toBeTrue();
+    const kept = async () =>
+      acpPromptOf((await store.get(owner, wrong.id)) as AcpTurnRow);
+    expect(await kept()).toMatchObject({ runRef: "run-wrong", failed: true });
+    const right = ofRun(owner, "run-right", "thread-2");
+    await right.queued();
+    await setStatus(owner, right.id, "done");
+    expect(await store.setStatus(owner, right.id, "done", 9, true)).toBeFalse();
+    expect(
+      acpPromptOf((await store.get(owner, right.id)) as AcpTurnRow).failed,
+    ).toBeUndefined();
+  });
+
+  test("begun under a server that did not write down when: that it had begun is kept once it is over, and not of one that had not", async () => {
+    const owner = await person();
+    const kept = async (id: string) =>
+      acpPromptOf((await store.get(owner, id)) as AcpTurnRow).claimedAt;
+    const begun = ofRun(owner, "run-begun");
+    await begun.queued();
+    await setStatus(owner, begun.id, "running");
+    expect(await kept(begun.id)).toBeUndefined();
+    await setStatus(owner, begun.id, "cancelled");
+    expect(Math.abs(Date.now() - Number(await kept(begun.id)))).toBeLessThan(
+      60_000,
+    );
+    const unbegun = ofRun(owner, "run-unbegun", "thread-2");
+    await unbegun.queued();
+    await setStatus(owner, unbegun.id, "cancelled");
+    expect(await kept(unbegun.id)).toBeUndefined();
+  });
+
+  test("work its person stopped is not queued, neither before it is written nor while it is", async () => {
+    const owner = await person();
+    const stop = (runId: string) =>
+      runAsTenant(owner, () =>
+        writeTakenBack(database, owner, `turn:${runId}`, {
+          why: "stopped",
+          runId,
+        }),
+      );
+    const before = ofRun(owner, "run-before");
+    await stop("run-before");
+    await expect(before.queued()).rejects.toThrow("stopped this work");
+    expect(await store.get(owner, before.id)).toBeNull();
+
+    // Stopped between the look and the write: whoever did it found no turn to cancel.
+    const during = ofRun(owner, "run-during");
+    const between = new Proxy(database, {
+      get(of, name, receiver) {
+        if (name !== "transaction") return Reflect.get(of, name, receiver);
+        return async (...args: Parameters<typeof database.transaction>) => {
+          const done = await of.transaction(...args);
+          await stop("run-during");
+          return done;
+        };
+      },
+    });
+    await expect(
+      createAcpTurnStore(between).enqueue({
+        tenantId: owner,
+        agentId: "agent-1",
+        threadId: "thread-1",
+        deviceId: "laptop",
+        turnId: during.id,
+        prompt: { content: [], runRef: "run-during" },
+      }),
+    ).rejects.toThrow("stopped this work");
+    expect((await store.get(owner, during.id))?.status).toBe("cancelled");
+    // Other work of theirs is.
+    const other = ofRun(owner, "run-other");
+    await other.queued();
+    expect((await store.get(owner, other.id))?.status).toBe("queued");
+  });
+
+  test("work another employee handed over keeps where it was asked; work of its own does not", async () => {
+    const owner = await person();
+    const askedIn = `${suite}-asked-${randomUUID().slice(0, 8)}`;
+    await runAsTenant(owner, async () => {
+      await database
+        .insert(threads)
+        .values({ id: askedIn, agentId: "agent-2" });
+      for (const source of ["handoff", "chat"] as const)
+        await database.insert(tasks).values({
+          title: "修一下登录页",
+          executorAgentId: "agent-1",
+          runRef: `${askedIn}-${source}-run`,
+          channelRef: askedIn,
+          source,
+        });
+    });
+    for (const source of ["handoff", "chat"] as const) {
+      const turn = ofRun(owner, `${askedIn}-${source}-run`, source);
+      await turn.queued();
+      const prompt = acpPromptOf(
+        (await store.get(owner, turn.id)) as AcpTurnRow,
+      );
+      expect(prompt.askedIn).toBe(source === "handoff" ? askedIn : undefined);
+      expect(prompt.content).toEqual([{ type: "text", text: turn.id }]);
+    }
   });
 
   test("a turn awaiting permission holds only its own lane", async () => {

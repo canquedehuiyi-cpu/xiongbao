@@ -14,6 +14,7 @@ import {
   afterChinese,
   offersStandingRule,
   refusalForPerson,
+  unshownWords,
 } from "../../approvals/types";
 import { productName, shortName } from "../../brand";
 import type { ChannelStore } from "../../channels/routes";
@@ -36,6 +37,7 @@ import { clockOf, dueRefusalText } from "../../tasks/due-time";
 import type { NudgeRuns } from "../../tasks/nudge-run";
 import { returnTaskWithReason } from "../../tasks/return-task";
 import { isPersonTenant, runAsTenant } from "../../tenant/context";
+import { isVoided, VOIDED_STEP } from "../../tenant/voided";
 import {
   type ApprovalCard,
   type CardActionSigner,
@@ -301,7 +303,9 @@ export function createChatAppEngine<TCreds>(deps: ChatAppEngineDeps<TCreds>) {
       handedOff: handOff,
       offerConversation,
       conversationTitle,
-      detailUrl: appLink(deps.appUrl, "/settings/approvals"),
+      unshown: unshownWords(record.action),
+      // 等着批的在「待审批」里；设置页只有规则，看不到这一条。
+      detailUrl: appLink(deps.appUrl, "/approvals"),
       actions: {
         primaryToken: sealToken({
           connectionId,
@@ -507,6 +511,13 @@ export function createChatAppEngine<TCreds>(deps: ChatAppEngineDeps<TCreds>) {
       text: input.text,
       signal: input.signal,
       sentAt: input.sentAt,
+      called: `@${agent.name}`,
+      acknowledge: (text) =>
+        deps.sendText(
+          input.creds,
+          input.identity.platformUserId,
+          `【${agent.name}】${text}`,
+        ),
     });
     // 并进了前一条的那一轮（连发合并）：那一轮一起回答，这条不再回。
     if (
@@ -844,7 +855,9 @@ export function createChatAppEngine<TCreds>(deps: ChatAppEngineDeps<TCreds>) {
         const who = await userLabelFor(identity.userId);
         if (record.status !== "pending") {
           const via = approvalViaName(record.decidedVia);
-          const msg = `这条审批已由 ${who} 在 ${via} 处理，按钮已失效。`;
+          const msg = isVoided(record)
+            ? VOIDED_STEP
+            : `这条审批已由 ${who} 在 ${via} 处理，按钮已失效。`;
           return {
             toast: { type: "info", content: msg },
             resolvedCard: {
@@ -900,7 +913,9 @@ export function createChatAppEngine<TCreds>(deps: ChatAppEngineDeps<TCreds>) {
             );
             if (latest.status !== "pending") {
               const via = approvalViaName(latest.decidedVia);
-              const msg = `这条审批已由 ${who} 在 ${via} 处理，按钮已失效。`;
+              const msg = isVoided(latest)
+                ? VOIDED_STEP
+                : `这条审批已由 ${who} 在 ${via} 处理，按钮已失效。`;
               return {
                 toast: { type: "info", content: msg },
                 resolvedCard: {
@@ -1219,6 +1234,7 @@ export function createChatAppEngine<TCreds>(deps: ChatAppEngineDeps<TCreds>) {
               threadId: cancelled.threadRef,
               agentId: cancelled.agentId,
               runId: cancelled.runId,
+              runRef: cancelled.runRef,
             });
           }
           return {

@@ -206,7 +206,8 @@ export type AutomationTrigger = {
 
 /**
  * Where one firing (`automation_firings.status`) stands. `queued` and `running` are in flight;
- * `waiting` stopped for a device; `circuit_breaker` is the failed firing that tripped the breaker and
+ * `waiting` stopped for a device or for its person; `aborted` started a WakerFlow run that was stopped
+ * by hand; `circuit_breaker` is the failed firing that tripped the breaker and
  * `circuit_breaker_resumed` the same firing after a person switched the automation back on.
  */
 export type AutomationFiringStatus =
@@ -216,6 +217,7 @@ export type AutomationFiringStatus =
   | "failed"
   | "skipped"
   | "waiting"
+  | "aborted"
   | "circuit_breaker"
   | "circuit_breaker_resumed";
 

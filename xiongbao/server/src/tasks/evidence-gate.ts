@@ -1,5 +1,6 @@
 import { type BaseEvent, EventType, type Message } from "@ag-ui/client";
 import { and, eq, inArray, sql } from "drizzle-orm";
+import { isQueued } from "../computer/queued";
 import type { Database } from "../db/client";
 import {
   approvalRequests,
@@ -13,7 +14,7 @@ import {
 } from "../db/schema";
 import { runAsTenant } from "../tenant/context";
 import { runEventsSoFar } from "../threads/run-side-events";
-import { diffSummary, editedFiles } from "./diff-summary";
+import { type DiffFile, diffSummary } from "./diff-summary";
 import {
   newShellState,
   type ShellStateChange,
@@ -133,7 +134,7 @@ export type EvidenceGate = {
      * Absent, as for every `deliver_task`, a `diff` item is refused: a change summary is the server's
      * reading of an external employee's edits, not something a coworker can report.
      */
-    externalRun?: string;
+    externalRun?: { runId: string; files: readonly DiffFile[] };
     /** The employee handing in: whose workspace a `workspace_file` item is looked for in. */
     agentId?: string;
   }): Promise<EvidenceVerdict>;
@@ -237,7 +238,11 @@ const FILE_WRITING_TOOLS = new Set([
 /** How many written files a card that ends without a hand-in carries as its evidence. */
 export const AUTO_DELIVERY_FILE_LIMIT = 20;
 
-/** Whether a tool's answer says the call did what it was asked: the computer tools answer `{ok: true, ...}`. */
+/**
+ * Whether a tool's answer says the call did what it was asked: the computer tools answer `{ok: true, ...}`.
+ *
+ * 电脑不在线，只排了队的一步也答 `ok: true`：收下了，还没做，不算（`isQueued`）。
+ */
 function answeredOk(content: string | undefined): boolean {
   if (content === undefined) return false;
   try {
@@ -245,7 +250,8 @@ function answeredOk(content: string | undefined): boolean {
     return (
       typeof answer === "object" &&
       answer !== null &&
-      (answer as { ok?: unknown }).ok === true
+      (answer as { ok?: unknown }).ok === true &&
+      !isQueued(answer)
     );
   } catch {
     // Not JSON: a refusal in words, or nothing a computer tool says when it worked.
@@ -1797,16 +1803,16 @@ export function createEvidenceGate(
             case "diff": {
               const runId = item.ref.trim();
               const round =
-                input.externalRun !== undefined && runId === input.externalRun
+                runId === input.externalRun?.runId
                   ? rounds.find((candidate) => candidate.runId === runId)
                   : undefined;
-              if (!round)
+              if (!round || !input.externalRun)
                 return {
                   ok: false,
                   reason: "改动汇总只能来自外部员工的轮次，不能自己报。",
                   missing: [name],
                 };
-              const files = editedFiles(round.events);
+              const { files } = input.externalRun;
               if (files.length === 0)
                 return {
                   ok: false,

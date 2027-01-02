@@ -118,6 +118,26 @@ test("a command still running says so, and a blocked one says it did not run", (
   expect(blocked.container.textContent).toContain("已拦下");
 });
 
+test("a command that only queued, or has no result yet, is not drawn as one that ran", () => {
+  for (const [answer, badge] of [
+    [{ queued: true }, "已排队"],
+    [{ unanswered: true }, "还没有结果"],
+  ] as const) {
+    const view = render(
+      <TerminalBlock
+        command="npm run build"
+        output=""
+        status={commandStatus({ running: false, ...answer })}
+      />,
+    );
+    const text = view.container.textContent ?? "";
+    expect(text).toContain("执行命令");
+    expect(text).toContain(badge);
+    expect(text).not.toMatch(/执行了命令|退出码|没有运行/);
+    cleanup();
+  }
+});
+
 test("the Activity pane draws a command as the same terminal block", () => {
   recordActivity("activity-bot", [
     {

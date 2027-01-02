@@ -7,6 +7,7 @@ const {
   DECLINED_BY_PERSON,
   doneByPerson,
   HANDLED_BY_PERSON,
+  notDoneOnRecheck,
   OUTCOME_UNKNOWN,
   outcomeForPerson,
   WITHDRAWN_APPROVALS_OFF,
@@ -25,6 +26,7 @@ test.each([
   [ALREADY_WAITING, "这一步已经在等你答复了。"],
   [WITHDRAWN_APPROVALS_OFF, "已撤回：你关掉了「改动前先问我」。"],
   [WITHDRAWN_RULE_ALLOWS, "已撤回：你保存的一条规则现在允许这样做。"],
+  [outcomes.NO_ANSWER_YET, "还没有结果：这一步在等你决定，或者还没做完。"],
 ])("the server's sentence %#: the person reads their own", (sent, read) => {
   expect(outcomeForPerson(sent)).toBe(read);
 });
@@ -57,12 +59,27 @@ test("any other step not done keeps why, and loses the Bot's next step", () => {
       "Not done: The rule that allowed this was removed before it ran. Ask the person again if it is still needed.",
     ),
   ).toBe("没有执行：允许它的规则在它执行前被删除了。");
+  expect(
+    outcomeForPerson(
+      "Not done: The approved action or resolved target has changed. Ask the person again if it is still needed.",
+    ),
+  ).toBe("没有执行：要做的事或要用的电脑变了，需要重新问你。");
   // A why it has no words for is kept as it came, after 「没有执行：」.
   expect(
     outcomeForPerson(
       "Not done: The disk is full. Ask the person again if it is still needed.",
     ),
   ).toBe("没有执行：The disk is full.");
+  // One in Chinese ends with its own full stop, and the Bot's next step is left out there as well.
+  expect(
+    outcomeForPerson(
+      notDoneOnRecheck(
+        "批准以后，批准时用的那台电脑重新配对过，这个批准不再算数。",
+      ),
+    ),
+  ).toBe(
+    "没有执行：批准以后，批准时用的那台电脑重新配对过，这个批准不再算数。",
+  );
   // A reason in parentheses can hold its own full stops; the sentence ends after them.
   expect(
     outcomeForPerson(
@@ -95,6 +112,7 @@ test("nothing a person reads tells them what the Bot should do next", () => {
     WITHDRAWN_RULE_ALLOWS,
     HANDLED_BY_PERSON,
     OUTCOME_UNKNOWN,
+    outcomes.NO_ANSWER_YET,
   ]) {
     const read = outcomeForPerson(sent);
     expect(read).not.toMatch(
@@ -124,4 +142,26 @@ test("every step that did not run says what happened, then the same two ways on"
     // A person reads only what happened, never the Bot's next step.
     expect(outcomeForPerson(sentence ?? "")).not.toContain("Run it again");
   }
+});
+
+test("only what stands in for an answer says nothing of the step", () => {
+  for (const nothing of [
+    "",
+    '{"waiting":true}',
+    outcomes.UNANSWERED,
+    outcomes.NO_ANSWER_YET,
+    outcomes.NOT_RUN_WHILE_WAITING,
+  ])
+    expect(outcomes.saysNothingOfTheStep(nothing)).toBe(true);
+  for (const said of [
+    '{"ok":true}',
+    '{"ok":true,"queued":true,"key":"k"}',
+    "{not json",
+    "null",
+    DECLINED_BY_PERSON,
+    outcomes.OUTCOME_UNKNOWN,
+    undefined,
+    [{ type: "text", text: "" }],
+  ])
+    expect(outcomes.saysNothingOfTheStep(said)).toBe(false);
 });

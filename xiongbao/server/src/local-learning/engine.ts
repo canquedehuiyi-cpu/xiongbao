@@ -13,7 +13,7 @@ import {
 import { consentDue } from "../legal/gate";
 import { THREAD_PREFIX } from "../phone-tasks/turn-scope";
 import { QuotaExceeded } from "../quota/limits";
-import { isAccessRevoked } from "../tenant/access";
+import { accessLost } from "../tenant/access";
 import { asPlatform, isPersonTenant, runAsTenant } from "../tenant/context";
 import {
   collectEvidence,
@@ -127,9 +127,12 @@ export function createLocalLearningEngine(deps: LocalLearningEngineDeps) {
   }
 
   /** 在这个人的帧里学一次。调用方负责进帧。 */
-  async function learn(tenantId: string): Promise<LocalLearningResult> {
+  async function learn(
+    tenantId: string,
+    since: number,
+  ): Promise<LocalLearningResult> {
     // 访问权限被收回的人（spec J5）：对话不读，记录也不留。恢复后到下一次再学。
-    if (await isAccessRevoked(database, tenantId))
+    if (await accessLost(database, tenantId, since))
       return { outcome: "skipped", reason: null };
     // 还没同意协议的人也一样：学习要调模型，同意以后到下一次再学。
     if (await consentDue(tenantId)) return { outcome: "skipped", reason: null };
@@ -238,9 +241,9 @@ export function createLocalLearningEngine(deps: LocalLearningEngineDeps) {
         if (!agentName) continue;
         const model = await deps.modelFor(group.agentId);
         if (!model) continue;
-        // 每问一次模型前都再看一眼：上一位员工的模型可能答了几分钟，这中间账号可能被停用。
+        // 每问一次模型前都再看一眼：上一位员工的模型可能答了几分钟，这中间账号可能被停用过，恢复了也不接着学。
         // 游标不推进，这些对话恢复后还会再看；已经存下的草案留着。
-        if (await isAccessRevoked(database, tenantId))
+        if (await accessLost(database, tenantId, since))
           return await skip(null, evidence.runsRead);
         modelled += 1;
         const proposals = await proposeSkills({
@@ -251,6 +254,9 @@ export function createLocalLearningEngine(deps: LocalLearningEngineDeps) {
           threads: group.threads,
           ...(deps.call ? { call: deps.call } : {}),
         });
+        // 模型答话的这几分钟里被停用过，这一批草案就不存了。
+        if (await accessLost(database, tenantId, since))
+          return await skip(null, evidence.runsRead);
         for (const proposal of proposals) {
           taken.add(proposal.slug);
           await database.insert(localSkillCandidates).values({
@@ -296,9 +302,10 @@ export function createLocalLearningEngine(deps: LocalLearningEngineDeps) {
     /** 定时扫描：收拾死掉的、认领到期的、一个个学。 */
     async sweep(): Promise<void> {
       await asPlatform(closeStale);
+      const since = Date.now();
       const due = await asPlatform(claimDue);
       for (const tenantId of due)
-        await runAsTenant(tenantId, () => learn(tenantId));
+        await runAsTenant(tenantId, () => learn(tenantId, since));
     },
 
     /**
@@ -320,7 +327,7 @@ export function createLocalLearningEngine(deps: LocalLearningEngineDeps) {
           target: localLearningState.tenantId,
           set: { nextRunAt: next, updatedAt: now() },
         });
-      return learn(tenantId);
+      return learn(tenantId, Date.now());
     },
 
     /** 有没有正在学的。在本人帧里调用。 */

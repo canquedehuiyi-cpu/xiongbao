@@ -1,9 +1,14 @@
 import { expect, spyOn, test } from "bun:test";
-import type { AbstractAgent, BaseEvent, RunAgentInput } from "@ag-ui/client";
-import { EventType, HttpAgent } from "@ag-ui/client";
+import type { BaseEvent, RunAgentInput } from "@ag-ui/client";
+import { AbstractAgent, EventType, HttpAgent } from "@ag-ui/client";
 import { LLMock } from "@copilotkit/aimock";
 import { BuiltInAgent } from "@copilotkit/runtime/v2";
 import type { GrantedTool } from "@xiongbao/toolkit/granted-tool";
+import {
+  PLAN_RUN_COMPLETED,
+  RunBuiltAgent,
+} from "@xiongbao/toolkit/runtime/agents";
+import { Observable, type Subscriber } from "rxjs";
 import { z } from "zod";
 import {
   buildAgents,
@@ -541,4 +546,36 @@ test("Stop aborts a production wrapped remote AG-UI HTTP stream", async () => {
       },
     }),
   );
+});
+
+test("a Stop reaches the model as a stop, also when the agent inside ends its stream at once", async () => {
+  /** 内置员工一被叫停就当场收尾；断流要在这之后，理由却不能因此变成「做完了」。 */
+  class EndsAtOnce extends AbstractAgent {
+    private out?: Subscriber<BaseEvent>;
+    run() {
+      return new Observable<BaseEvent>((out) => {
+        this.out = out;
+      });
+    }
+    override abortRun() {
+      this.out?.complete();
+    }
+  }
+  const handed = deferred<AbortSignal>();
+  const agent = new RunBuiltAgent(
+    { agentId: "a", description: "Ada" },
+    new EndsAtOnce(),
+    async (_, signal) => {
+      handed.resolve(signal);
+      return new EndsAtOnce();
+    },
+  );
+  const over = deferred<void>();
+  agent.run(input).subscribe({ complete: over.resolve });
+  const signal = await handed.promise;
+  await Bun.sleep(0);
+  agent.abortRun();
+  await over.promise;
+  expect(signal.aborted).toBe(true);
+  expect(signal.reason).not.toBe(PLAN_RUN_COMPLETED);
 });

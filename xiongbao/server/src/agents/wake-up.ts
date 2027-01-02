@@ -15,6 +15,7 @@
  * Bot are bound when the tools are built.
  */
 import { randomUUID } from "node:crypto";
+import { FOLLOW_UP_OPENS } from "@xiongbao/shared/routine-firing";
 import { RUN_ENDED_EARLY } from "@xiongbao/shared/run-stop";
 import type { GrantedTool } from "@xiongbao/toolkit/granted-tool";
 import { HeadlessToolSuspension } from "@xiongbao/toolkit/headless-tools";
@@ -30,8 +31,10 @@ import {
   assertPersonTenant,
   requireTenant,
   runAsTenant,
+  runWaitingAsTenant,
   TenantContextError,
 } from "../tenant/context";
+import { VOIDED_REASON } from "../tenant/voided";
 import {
   backToWaiting,
   conversationBusy,
@@ -43,6 +46,7 @@ import {
   waitingFrom,
 } from "../threads/one-at-a-time";
 import { fileRunnerCardAs } from "../threads/postgres-runner";
+import { untilRecorded } from "../threads/stopped-runs";
 import type { QuietUntil } from "../user-preferences";
 import type { WorkQueue } from "../work/queue";
 import {
@@ -55,7 +59,7 @@ import {
   EXTERNAL_UNATTENDED_REFUSAL,
   isExternalEmployee,
 } from "./acp/external";
-import { BotPausedError } from "./lifecycle";
+import { BotPausedError, voidedAt, voidedWhy, workVoided } from "./lifecycle";
 import { WAKE_UP_KIND } from "./light-model";
 import type { AgentActor } from "./profile-types";
 
@@ -364,7 +368,7 @@ export function createWakeUpStore(
       return cancelled.length;
     },
 
-    /** Record how a follow-up ended, on its own row. */
+    /** Record how a follow-up ended, on its own row. One that was made void meanwhile keeps what it says. */
     async settle(id: string, outcome: NonNullable<WakeUpPayload["outcome"]>) {
       await database
         .update(workItems)
@@ -378,7 +382,13 @@ export function createWakeUpStore(
           payload: sql`${payloadObject} || ${{ outcome }}::jsonb`,
           updatedAt: sql`now()`,
         })
-        .where(and(eq(workItems.kind, WAKE_UP_KIND), eq(workItems.key, id)));
+        .where(
+          and(
+            eq(workItems.kind, WAKE_UP_KIND),
+            eq(workItems.key, id),
+            sql`${workItems.lastError} is distinct from ${VOIDED_REASON}`,
+          ),
+        );
     },
   };
 }
@@ -469,7 +479,7 @@ export function wakeUpTools(options: {
 /** The message the Bot wakes up to. The reason is its own words, quoted back to it. */
 export function wakeUpInstruction(payload: WakeUpPayload): string {
   const lines = [
-    `You scheduled this follow-up for yourself on ${payload.scheduledAt}. Your reason: ${payload.reason}`,
+    `${FOLLOW_UP_OPENS}${payload.scheduledAt}. Your reason: ${payload.reason}`,
   ];
   if (payload.instruction)
     lines.push(`What you meant to do: ${payload.instruction}`);
@@ -535,6 +545,8 @@ export function createWakeUpRunner(options: {
     input: { id: string; text: string; kind: "reply" },
   ) => Promise<void>;
   leaseMs?: number;
+  /** One that is void before it began: the card of a try that was put back to wait says so (`voidPutBack`). */
+  putBackIsVoid?: (userId: string, runId: string) => Promise<void>;
 }) {
   const { queue, store, owner, actorFor, channels, notify } = options;
   const runTurn = options.hold
@@ -647,8 +659,20 @@ export function createWakeUpRunner(options: {
             }
           }
         }
-        await runAsTenant(tenant, async () => {
+        const runId = steadyRunId(WAKE_UP_KIND, item.key);
+        const notBegun = async () =>
+          options.putBackIsVoid?.(payload.ownerUserId, runId);
+        const waited = (work: () => Promise<void>) =>
+          untilRecorded(() => runWaitingAsTenant(tenant, item, work));
+        await waited(async () => {
           try {
+            // Before their conversation is looked for, which somebody who is out has none of.
+            if (await workVoided(payload.ownerUserId)) {
+              await notBegun();
+              await done("skipped", VOIDED_REASON);
+              report.skipped.push(item.key);
+              return;
+            }
             const signIn = await options.signInOf?.(
               payload.ownerUserId,
               payload,
@@ -683,25 +707,28 @@ export function createWakeUpRunner(options: {
                   instruction: wakeUpInstruction(payload),
                   initiator,
                   // The runner files this turn's card under it, once however often it had to wait.
-                  runId: steadyRunId(WAKE_UP_KIND, item.key),
+                  runId,
                 });
               const { replyText, stopped } = await fileRunnerCardAs(
                 { source: "routine", triggerSource: "wake_up" },
                 () =>
                   signIn
-                    ? withWorkSignIn(payload.ownerUserId, signIn.via, turn)
+                    ? withWorkSignIn(payload.ownerUserId, signIn, turn)
                     : turn(),
               );
               // Its person stopped it: what it had said so far is not news to bring them.
               if (stopped) throw new Error(RUN_ENDED_EARLY);
-              await channels.recordActivity(
-                actor,
-                channel.id,
-                { text: replyText, agentId: payload.agentId, at: new Date() },
-                { id: `follow-up:${item.key}` },
-              );
+              // Empty when it ended by handing its card in: that is on the card, not a line to say.
+              if (replyText)
+                await channels.recordActivity(
+                  actor,
+                  channel.id,
+                  { text: replyText, agentId: payload.agentId, at: new Date() },
+                  { id: `follow-up:${item.key}` },
+                );
               await done("succeeded");
               report.ran.push(item.key);
+              if (!replyText) return;
               await notify?.(
                 {
                   ownerUserId: payload.ownerUserId,
@@ -714,7 +741,18 @@ export function createWakeUpRunner(options: {
                 console.warn("Could not notify about a follow-up.", error),
               );
             } catch (error) {
-              if (await waitsItsTurn(error)) {
+              // Whatever it ended with, one whose person was disabled under it is void.
+              if (await workVoided(payload.ownerUserId)) {
+                const begun = voidedAt(error) === "begun";
+                if (!begun) await notBegun();
+                await done(
+                  "skipped",
+                  begun
+                    ? await voidedWhy(payload.ownerUserId, runId)
+                    : VOIDED_REASON,
+                );
+                report.skipped.push(item.key);
+              } else if (await waitsItsTurn(error)) {
                 report.deferred = [...(report.deferred ?? []), item.key];
               } else if (error instanceof BotPausedError) {
                 await done("skipped", error.message);

@@ -5,6 +5,9 @@ import {
 } from "@tanstack/react-query";
 import { offersStandingRule as offersStandingRuleFor } from "@xiongbao/shared/standing-rule";
 import { TURN_TIME_LIMIT_MINUTES } from "@xiongbao/shared/turn-notices";
+import { isVoided } from "@xiongbao/shared/voided-work";
+import { forgetAnswerDraft } from "@/lib/answer-drafts";
+import { atOnce } from "@/lib/at-once";
 import { botLifecycleKeys } from "@/lib/bot-lifecycle/queries";
 import { client } from "@/lib/client";
 import {
@@ -117,6 +120,8 @@ export type ApprovalInboxData = {
     decision?: ApprovalDecision | null;
     /** 本人在哪里决定的（网页 / 微信 / Slack / Teams）；还在等、规则放行、旧数据为 null。 */
     decidedVia?: ApprovalVia | null;
+    /** 办完以后的结果；还没办的为 null。作废的认 `isVoided`（`shared/voided-work.ts`）。 */
+    result?: { error?: string } | null;
     action: {
       botId: string;
       toolRef: string;
@@ -128,6 +133,8 @@ export type ApprovalInboxData = {
       target: unknown;
       /** Which of the person's accounts at the app, where they hold several. */
       account?: string;
+      /** 在本人的哪一台电脑上：「办公室」（带书名号）。 */
+      computer?: string;
       policy?: {
         behaviour: "allow" | "ask" | "hand_off" | "deny";
         source: string;
@@ -224,9 +231,13 @@ export function systemApprovalHolding(
  * 返回 null，各处保持原来的文案，不为它们硬加「在 网页」。渠道的中文名在 shared/approval-via.ts。
  */
 export function decidedElsewhereWords(
-  request: Pick<ApprovalRequestData, "status" | "decision" | "decidedVia">,
+  request: Pick<
+    ApprovalRequestData,
+    "status" | "decision" | "decidedVia" | "result"
+  >,
   who: string,
 ): string | null {
+  if (isVoided(request)) return null;
   const via = request.decidedVia;
   if (!via || via === "web" || request.status === "pending") return null;
   const verb =
@@ -254,6 +265,31 @@ export const approvalRequestOptions = (id: string) =>
       return response.json();
     },
   });
+
+/**
+ * 这段对话里没有答案的这几步（工具调用 id），问过本人的，各自该怎么答，是服务器存着的原话
+ * （`server/src/approvals/answer.ts`）：还没定的为 null，没问过的不在里面。`withinMs` 以内问不到，返回 null。
+ */
+export async function stepAnswers(
+  threadId: string,
+  calls: readonly string[],
+  withinMs: number,
+): Promise<ReadonlyMap<string, string | null> | null> {
+  try {
+    const answers = await client<Record<string, string | null>>(
+      `/api/approvals/threads/${encodeURIComponent(threadId)}/answers`,
+      "answers",
+      {
+        method: "POST",
+        body: { calls },
+        signal: AbortSignal.timeout(withinMs),
+      },
+    );
+    return new Map(Object.entries(answers));
+  } catch {
+    return null;
+  }
+}
 
 /**
  * A request the person has decided and the server has not finished carrying on from.
@@ -411,8 +447,8 @@ export const answerPersonQuestion = async (
   id: string,
   response: string,
   inConversation = false,
-) =>
-  (await client<boolean | undefined>(
+) => {
+  const continueHere = await client<boolean | undefined>(
     `/api/approvals/questions/${encodeURIComponent(id)}/respond`,
     "continueHere",
     {
@@ -420,12 +456,18 @@ export const answerPersonQuestion = async (
       body: inConversation ? { response, inConversation } : { response },
       fallback: "你的回答没能保存。",
     },
-  )) === true;
-export const dismissPersonQuestion = (id: string) =>
-  client(`/api/approvals/questions/${encodeURIComponent(id)}/dismiss`, {
-    method: "POST",
-    fallback: "没能放下这个问题。",
-  });
+  );
+  forgetAnswerDraft(id);
+  return continueHere === true;
+};
+export const dismissPersonQuestion = async (id: string) => {
+  const answer = await client(
+    `/api/approvals/questions/${encodeURIComponent(id)}/dismiss`,
+    { method: "POST", fallback: "没能放下这个问题。" },
+  );
+  forgetAnswerDraft(id);
+  return answer;
+};
 export const updateApprovalRule = (
   id: string,
   input: Partial<ApprovalRuleInput>,
@@ -452,18 +494,19 @@ const settle = (queryClient: QueryClient) => () =>
 
 export const approvalPreferencesMutationOptions = (queryClient: QueryClient) =>
   mutationOptions({
-    mutationFn: setApprovalPreferences,
+    ...atOnce(setApprovalPreferences),
     onSettled: settle(queryClient),
   });
 export const createApprovalRuleMutationOptions = (queryClient: QueryClient) =>
   mutationOptions({
-    mutationFn: createApprovalRule,
+    ...atOnce(createApprovalRule),
     onSettled: settle(queryClient),
   });
 export const updateApprovalRuleMutationOptions = (queryClient: QueryClient) =>
   mutationOptions({
-    mutationFn: ({ id, behaviour }: { id: string; behaviour: RuleBehaviour }) =>
+    ...atOnce(({ id, behaviour }: { id: string; behaviour: RuleBehaviour }) =>
       updateApprovalRule(id, { behaviour }),
+    ),
     onSettled: settle(queryClient),
   });
 /** Turn off one "Allow for this conversation": the next such action there asks again. */
@@ -471,60 +514,64 @@ export const revokeConversationGrantMutationOptions = (
   queryClient: QueryClient,
 ) =>
   mutationOptions({
-    mutationFn: revokeConversationGrant,
+    ...atOnce(revokeConversationGrant),
     onSettled: settle(queryClient),
   });
 export const revokeApprovalRuleMutationOptions = (queryClient: QueryClient) =>
   mutationOptions({
-    mutationFn: revokeApprovalRule,
+    ...atOnce(revokeApprovalRule),
     onSettled: settle(queryClient),
   });
 export const teamApprovalSettingsMutationOptions = (queryClient: QueryClient) =>
   mutationOptions({
-    mutationFn: setTeamApprovalSettings,
+    ...atOnce(setTeamApprovalSettings),
     onSettled: settle(queryClient),
   });
 export const createTeamApprovalRuleMutationOptions = (
   queryClient: QueryClient,
 ) =>
   mutationOptions({
-    mutationFn: createTeamApprovalRule,
+    ...atOnce(createTeamApprovalRule),
     onSettled: settle(queryClient),
   });
 export const updateTeamApprovalRuleMutationOptions = (
   queryClient: QueryClient,
 ) =>
   mutationOptions({
-    mutationFn: ({ id, behaviour }: { id: string; behaviour: RuleBehaviour }) =>
+    ...atOnce(({ id, behaviour }: { id: string; behaviour: RuleBehaviour }) =>
       updateTeamApprovalRule(id, { behaviour }),
+    ),
     onSettled: settle(queryClient),
   });
 export const revokeTeamApprovalRuleMutationOptions = (
   queryClient: QueryClient,
 ) =>
   mutationOptions({
-    mutationFn: revokeTeamApprovalRule,
+    ...atOnce(revokeTeamApprovalRule),
     onSettled: settle(queryClient),
   });
 /** Allow once, for this conversation or always, deny, or "I did it myself" on one waiting action. */
 export const decideApprovalMutationOptions = (queryClient: QueryClient) =>
   mutationOptions({
-    mutationFn: ({ id, choice }: { id: string; choice: ApprovalDecision }) =>
+    ...atOnce(({ id, choice }: { id: string; choice: ApprovalDecision }) =>
       decideApproval(id, choice),
+    ),
     onSuccess: settle(queryClient),
   });
 /** Answer a question a Bot asked mid-run; the run resumes with the answer. */
 export const answerPersonQuestionMutationOptions = (queryClient: QueryClient) =>
   mutationOptions({
-    mutationFn: ({
-      id,
-      response,
-      inConversation,
-    }: {
-      id: string;
-      response: string;
-      inConversation?: boolean;
-    }) => answerPersonQuestion(id, response, inConversation),
+    ...atOnce(
+      ({
+        id,
+        response,
+        inConversation,
+      }: {
+        id: string;
+        response: string;
+        inConversation?: boolean;
+      }) => answerPersonQuestion(id, response, inConversation),
+    ),
     /*
      * Answered is answered, whatever the turn that carries the answer comes to: the question's card
      * goes at once, and the badge that counted it is read again rather than on its next poll.
@@ -552,7 +599,7 @@ export const dismissPersonQuestionMutationOptions = (
   queryClient: QueryClient,
 ) =>
   mutationOptions({
-    mutationFn: ({ id }: { id: string }) => dismissPersonQuestion(id),
+    ...atOnce(({ id }: { id: string }) => dismissPersonQuestion(id)),
     onSuccess: () => queryClient.invalidateQueries(),
   });
 

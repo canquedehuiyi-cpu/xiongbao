@@ -40,6 +40,7 @@ tests/agent-dialog-built-in-edit.test.tsx
 tests/agent-roster-error.test.tsx
 tests/agent-shared-with-you.test.ts
 tests/agents.test.ts
+tests/answer-drafts.test.tsx
 tests/answer-width.test.tsx
 tests/app-access-action.test.tsx
 tests/app-access-card.test.tsx
@@ -55,6 +56,7 @@ tests/approval-card-internals.test.tsx
 tests/approval-carry-on-running.test.tsx
 tests/approval-command-content.test.tsx
 tests/approval-decided-via.test.tsx
+tests/approval-granted.test.tsx
 tests/approval-media-legacy-ref.test.ts
 tests/approval-member-settings.test.tsx
 tests/approval-over-computer-sheet.test.tsx
@@ -178,11 +180,15 @@ tests/bunfig-preload.test.ts
 tests/business-read-errors.test.tsx
 tests/button-native.test.tsx
 tests/capability-market-tabs.test.tsx
+tests/card-of-turn.test.ts
 tests/carousel-keyboard.test.ts
+tests/carry-on-turn-end.test.tsx
 tests/channel-avatar-portrait.test.tsx
 tests/channel-chat-next-step.test.tsx
 tests/channel-chat.test.ts
+tests/channel-connection-lost.test.tsx
 tests/channel-dispatch-composer.test.tsx
+tests/channel-error-retry.test.tsx
 tests/channel-event-patch.test.ts
 tests/channel-failed-run-restore.test.tsx
 tests/channel-history-notice.test.ts
@@ -194,6 +200,7 @@ tests/channel-menu-mutations.test.ts
 tests/channel-new-error-state.test.tsx
 tests/channel-order.test.ts
 tests/channel-pagination.test.tsx
+tests/channel-rejoin-turn.test.tsx
 tests/channel-search.test.ts
 tests/channel-socket-message.test.ts
 tests/channel-task-conversation.test.tsx
@@ -268,6 +275,7 @@ tests/computer-tool-refusals.test.ts
 tests/computer-tools-offered.test.ts
 tests/connect-app-card.test.tsx
 tests/connect-app-catalogue-key.test.tsx
+tests/connect-computer-card.test.tsx
 tests/connected-account-grants.test.tsx
 tests/connected-accounts-list.test.tsx
 tests/connected-accounts-oneshot-params.test.tsx
@@ -304,6 +312,7 @@ tests/design-tokens.test.ts
 tests/detail-panel-preview-routes.test.tsx
 tests/detail-panel-preview.test.tsx
 tests/detail-panel.test.tsx
+tests/device-connect-step.test.ts
 tests/device-live-screen.test.tsx
 tests/device-presence.test.ts
 tests/devices-settings.test.tsx
@@ -349,6 +358,7 @@ tests/group-question.test.tsx
 tests/group-settings.test.tsx
 tests/group-start-discard.test.tsx
 tests/group-step-limit.test.tsx
+tests/group-unsent.test.tsx
 tests/group-waiting-approval-link.test.tsx
 tests/group-write-invalidation.test.tsx
 tests/handoff-answer-attribution.test.tsx
@@ -391,7 +401,6 @@ tests/memory-card-holders.test.tsx
 tests/memory-settings.test.tsx
 tests/merge-stored-messages.test.ts
 tests/message-scroller-tab-stop.test.tsx
-tests/model-library-guide.test.tsx
 tests/model-picker.test.tsx
 tests/model-test-button.test.ts
 tests/my-devices.test.tsx
@@ -408,13 +417,10 @@ tests/new-id.test.ts
 tests/next-step-preference.test.tsx
 tests/notify-prompt.test.tsx
 tests/off-screen-tool-calls.test.tsx
-tests/onboarding-computer-copy.test.tsx
 tests/onboarding-frame.test.tsx
 tests/onboarding-name-step.test.tsx
 tests/onboarding-orb-room.test.tsx
-tests/onboarding-pictures.test.tsx
 tests/onboarding-route.test.tsx
-tests/onboarding-sources.test.tsx
 tests/onboarding-window-buttons.test.tsx
 tests/onboarding-window-drag.test.tsx
 tests/orb-palette.test.ts
@@ -427,6 +433,7 @@ tests/page-shell-workbench.test.tsx
 tests/parallel-answers-send.test.tsx
 tests/parity-capture-args.test.ts
 tests/parity-fixture-audience.test.ts
+tests/people-directory-claims.test.tsx
 tests/permissions-describe.test.tsx
 tests/person-sent-message.test.ts
 tests/personal-app-page.test.tsx
@@ -525,6 +532,7 @@ tests/settings-render-once.test.tsx
 tests/settings-setup.test.tsx
 tests/settings-sidebar.test.ts
 tests/settings-single-writer.test.ts
+tests/settings-way-back.test.tsx
 tests/settled-args.test.ts
 tests/setup-checklist-editions.test.tsx
 tests/setup-checklist.test.tsx
@@ -573,6 +581,7 @@ tests/staffing-card-envelope.test.ts
 tests/staffing-proposal-card.test.tsx
 tests/stage-progress.test.tsx
 tests/start-chosen.test.ts
+tests/start-kept.test.tsx
 tests/start-model.test.ts
 tests/start-placeholder.test.tsx
 tests/starter-tour-route.test.tsx
@@ -610,6 +619,7 @@ tests/tasks-workbench-inflight.test.tsx
 tests/tasks-workbench-mutations.test.tsx
 tests/tasks-workbench-navigation.test.tsx
 tests/team-account-description.test.ts
+tests/team-bot-consent.test.tsx
 tests/team-bots-publish-enter.test.tsx
 tests/team-settings.test.tsx
 tests/terminal-block.test.tsx
@@ -617,6 +627,7 @@ tests/test-printing.test.tsx
 tests/theme-preference.test.ts
 tests/thinking-block.test.tsx
 tests/thinking-replay.test.tsx
+tests/this-computer.test.ts
 tests/thread-messages.test.ts
 tests/token-budget-section.test.tsx
 tests/tool-activity.test.tsx
@@ -652,6 +663,8 @@ tests/turn-notice.test.ts
 tests/turn-stop-chat.test.tsx
 tests/typed-reveal.test.ts
 tests/unoffered-tool-step.test.tsx
+tests/unsent-messages.test.tsx
+tests/unsent-store.test.ts
 tests/update-feed-guard.test.ts
 tests/update-routing-configured.test.tsx
 tests/update-routing-settings.test.tsx
@@ -681,6 +694,7 @@ tests/wakers-screen.test.tsx
 tests/web-visible-names.test.ts
 tests/wechat-binding.test.tsx
 tests/what-if.test.tsx
+tests/work-queue-restore.test.tsx
 tests/workbench-chat-style.test.tsx
 tests/workbench-command-palette.test.tsx
 tests/workbench-contacts.test.tsx

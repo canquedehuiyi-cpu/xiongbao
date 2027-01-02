@@ -8,21 +8,24 @@ import type { Database } from "../db/client";
 import { taskEvents, tasks } from "../db/schema";
 import type { NoticeRunner } from "../devices/queued-results";
 import { consentGiven } from "../legal/gate";
+import { accessNotRevoked, isAccessRevoked } from "../tenant/access";
+import { askerOf } from "../tenant/asker";
 import {
   asPlatform,
   assertPersonTenant,
   runAsTenant,
   TenantContextError,
 } from "../tenant/context";
+import { holdAskedCards } from "../tenant/void-asked";
 import {
   DEFAULT_WORK_HOURS,
   type QuietUntil,
   readWorkHours,
   type WorkHours,
 } from "../user-preferences";
-import { heldSinceCut } from "./account-cut";
+import { heldNobodyAtIt, heldSinceCut } from "./account-cut";
 import { TurnNotStarted } from "./card-turns";
-import { createDelivery, type Delivery } from "./delivery";
+import { askedOn, createDelivery, type Delivery } from "./delivery";
 import { EXTERNAL_DELIVERY_GUIDE } from "./delivery-tools";
 import { diffTitle } from "./diff-summary";
 import { clockOf } from "./due-time";
@@ -283,6 +286,7 @@ const checkedColumns = {
   nudgedOn: tasks.nudgedOn,
   nudgedCount: tasks.nudgedCount,
   handoverPendingAt: tasks.handoverPendingAt,
+  lastError: tasks.lastError,
   createdAt: tasks.createdAt,
 };
 
@@ -444,10 +448,16 @@ export function nudgeTextOf(
     : `【系统催办】${title}${promised}，进展如何？${what}`;
 }
 
+/** What the work was asked for (`askedOn`), after the words of a round that name it: none where its title has it all. */
+export const askedInFull = (title: string, asked: string | null | undefined) =>
+  asked && !title.includes(asked) ? `\n交代的原话：${asked}` : "";
+
 /** What the new coworker is told on a hand-over; an external employee is told what to write, not which tool to call. */
 export function handoverText(
   card: {
     title: string;
+    /** As `askedOn` has it. */
+    asked?: string | null;
     criteria: string | null;
     deliverable: DeliverableRef | null;
     progress: string | null;
@@ -469,7 +479,7 @@ export function handoverText(
       ]
     : [];
   return [
-    `【系统转交】这件活从另一位员工那里转给你：『${card.title}』。`,
+    `【系统转交】这件活从另一位员工那里转给你：『${card.title}』。${askedInFull(card.title, card.asked)}`,
     `验收标准：${card.criteria ?? "（没写）"}`,
     handedIn.length
       ? `已经交过的：${handedIn.join("；")}`
@@ -583,6 +593,8 @@ async function cardsAfter(
         and(
           eq(tasks.tracked, true),
           eq(tasks.status, "running"),
+          // Nobody is reminded of anything while they are out.
+          accessNotRevoked(tasks.tenantId),
           // Nobody is reminded about work that waits for them to agree to the terms.
           consentGiven(tasks.tenantId),
           ...(deps.onlyTenants
@@ -658,6 +670,9 @@ async function checkCard(
     (await deps
       .isExternal?.(tenantId, seen.executorAgentId)
       .catch(() => false)) ?? false;
+  // A colleague's conversation in a group, whose account is disabled: what they had asked for is void.
+  const asker = await askerOf(database, seen.threadRef, tenantId);
+  const askerOut = asker !== null && (await isAccessRevoked(database, asker));
 
   const hours = await deps.workHours(tenantId);
   // Quiet hours count as out of hours: nobody is nudged and nothing is pushed until they end.
@@ -686,9 +701,13 @@ async function checkCard(
       await waitingSinceOf(transaction, tenantId, card),
     );
     const due = dueOn(card, schedule, now, { inHours, today, startBriefing });
-    // Its person's account was disconnected under it: they are still reminded, but no round starts by itself.
-    if (queued || (await heldSinceCut(transaction, tenantId, taskId)))
-      due.nudge = false;
+    // Its person's account was disabled or disconnected under it: they are still reminded, but no round starts by itself.
+    const held = queued
+      ? await heldSinceCut(transaction, tenantId, taskId)
+      : await heldNobodyAtIt(transaction, tenantId, taskId, card.lastError);
+    if (askerOut && !held)
+      await holdAskedCards(transaction, tenantId, eq(tasks.id, taskId));
+    if (queued || held || askerOut) due.nudge = false;
     if (!due.nudge && !due.overdue && !due.notify) return null;
     const notice = noticeOf(card, schedule, now, name, queued);
     await transaction
@@ -764,6 +783,12 @@ async function checkCard(
           ),
       {
         now,
+        asked: handover
+          ? ""
+          : askedInFull(
+              claim.card.title,
+              await askedOn(database, tenantId, taskId),
+            ),
         previous: claim.card.lastNudgedAt,
         today,
         handover: handover?.pendingAt ?? null,
@@ -838,13 +863,15 @@ async function nudgeCoworker(
     now: Date;
     previous: Date | null;
     today: string;
+    /** Said after `text`, and not written down with it: the card's history has it once (`track`). */
+    asked: string;
     /** The hand-over this round says, cleared from the card once the round starts. */
     handover?: Date | null;
   },
 ): Promise<void> {
   let outcome: "started" | "skipped_running";
   try {
-    outcome = await deps.nudge(tenantId, taskId, text);
+    outcome = await deps.nudge(tenantId, taskId, text + claim.asked);
   } catch (error) {
     log("delivery-check-nudge-refused", { taskId, reason: reasonOf(error) });
     await appendTaskEvent(deps.database, {

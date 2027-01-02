@@ -18,8 +18,9 @@ import {
 } from "@/components/tasks/approval-actions";
 import { agentKeys } from "@/lib/agents/queries";
 import { Route as TasksRoute } from "@/routes/_authed/_app/tasks";
-import { settleReactWork } from "./settle-react-work";
+import { networkOf } from "./network";
 import { editRoute } from "./route-sandbox";
+import { settleReactWork } from "./settle-react-work";
 
 /**
  * Spec A8: approving or rejecting inside the board moves the task without a reload -- 批准 → 进行中,
@@ -113,6 +114,8 @@ function installServer(
     unlisted?: string[];
     /** Hold each single-request read until `releaseRead` answers it. */
     holdReads?: boolean;
+    /** What the waiting actions carry. */
+    args?: Record<string, unknown>;
   } = {},
 ) {
   let rows = [
@@ -138,7 +141,7 @@ function installServer(
       effect: "write",
       scope: "project",
       threadId: "thread",
-      args: {},
+      args: options.args ?? {},
       target: {},
       policy: options.handOff?.includes(id)
         ? { behaviour: "hand_off", source: "rule", reason: "交给你" }
@@ -502,6 +505,27 @@ test("a refused decision puts every card back, says why, and still refreshes the
   view.unmount();
 });
 
+test("批准 with no network puts the card back at once and says so, and nothing is sent once there is one", async () => {
+  const server = installServer();
+  const network = networkOf(globalThis.fetch);
+  globalThis.fetch = network.fetch;
+  try {
+    const view = draw();
+    await ready(view, server.requests);
+    await network.goes();
+    fireEvent.click(buttonIn(view, "parent", "批准") as HTMLElement);
+    await view.findAllByText(/审批或回答结果未确认，请刷新任务后核对/);
+    expect(badge(view, "parent")?.getAttribute("data-status")).toBe(
+      "needs_action",
+    );
+    await network.isBack();
+    expect(network.posts).toEqual([]);
+    view.unmount();
+  } finally {
+    await network.restore();
+  }
+});
+
 test("a refusal puts back only its own cards, not another approval's decision still in flight", async () => {
   const server = installServer();
   const view = draw();
@@ -767,4 +791,40 @@ test("a question newer than the cached inbox is read again, and its card never o
   expect(buttonIn(view, "parent", "批准")).toBeDefined();
   expect(decisions(server.requests)).toEqual([]);
   view.unmount();
+});
+
+test("a card with no room for what is being approved says so beside its buttons, and links to all of it", async () => {
+  installServer({
+    args: {
+      to: Array.from({ length: 25 }, (_, n) => `person${n + 1}@team.test`),
+      body: "x".repeat(1320),
+    },
+  });
+  const view = draw();
+  await waitFor(() => expect(buttonIn(view, "other", "批准")).toBeTruthy());
+  const link = listCard(view, "other").querySelector('a[href^="/approvals"]');
+  expect(link?.textContent).toBe(
+    "这里没列出内容（To 25 人、Body 1320 字），去看全",
+  );
+  expect(link?.getAttribute("href")).toBe("/approvals?focus=ap-other");
+
+  // Past the inbox's newest hundred the list does not have it: opened by its own id.
+  cleanup();
+  installServer({ args: { body: "x" }, unlisted: ["ap-other"] });
+  const older = draw();
+  await waitFor(() => expect(buttonIn(older, "other", "批准")).toBeTruthy());
+  expect(
+    listCard(older, "other")
+      .querySelector('a[href^="/approvals"]')
+      ?.getAttribute("href"),
+  ).toBe("/approvals?id=ap-other");
+
+  // A click carries nothing else, so its card says nothing more.
+  cleanup();
+  installServer();
+  const plain = draw();
+  await waitFor(() => expect(buttonIn(plain, "other", "批准")).toBeTruthy());
+  expect(
+    listCard(plain, "other").querySelector('a[href^="/approvals"]'),
+  ).toBeNull();
 });

@@ -69,6 +69,7 @@ const delivery = () =>
     board: {} as never,
     ownerUserId: "owner",
     agentId: "bot",
+    copies: undefined,
   });
 const byName = (tools: GrantedTool[], name: string) =>
   tools.find((tool) => tool.name === name) as GrantedTool;

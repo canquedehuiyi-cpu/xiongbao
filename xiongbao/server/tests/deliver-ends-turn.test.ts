@@ -60,6 +60,7 @@ describe("哪个结果算交付被接受", () => {
       board: {} as never,
       ownerUserId: "owner",
       agentId: "bot",
+      copies: undefined,
       emit: () => undefined,
     });
     expect(deliver?.name).toBe(DELIVER_TASK);
@@ -98,6 +99,7 @@ describe("哪个结果算交付被接受", () => {
       board: {} as never,
       ownerUserId: "owner",
       agentId: "bot",
+      copies: undefined,
       emit: () => undefined,
     });
     const handed = await withinModelRun({ runId: "r1", threadId: "t1" }, () =>

@@ -777,6 +777,23 @@ async function scanOne(
 ): Promise<RouteReport> {
   cleanup();
   const lines = await linesOf(at, state, params, file, audience, answers);
+  if (at === "/channel/$channelId" && state === "loaded") {
+    // 逐一确认消息已经恢复。再扫一次空会话，覆盖新人引导，不能只量到历史或语音报错。
+    expect(lines).toContain("帮我整理会议纪要");
+    expect(lines).toContain("请发来会议记录。");
+    expect(lines.length).toBeGreaterThanOrEqual(6);
+    cleanup();
+    const empty = await linesOf(at, state, params, file, audience, {
+      ...answers,
+      "/api/runtime/threads/thr-scan/messages": '{"messages":[]}',
+    });
+    expect(empty).toContain("说点什么吧");
+    expect(empty.length).toBeGreaterThanOrEqual(6);
+    lines.push(...empty);
+    expect(lines.join("\n")).not.toMatch(
+      /语音对话没能加载|更早的消息暂时读不到/,
+    );
+  }
   if (lines.includes(ROUTER_FALLBACK))
     throw new Error(
       `${at} · ${LABEL[state]} 渲染崩了（错误组件顶上来），这一条没扫到`,

@@ -8,7 +8,8 @@ import { englishName } from "../brand";
  * up on the lookup or spent a step of its run asking again, and a Bot sending 20 lookups at once
  * meets exactly these: an app answering a burst with 429s for its tail.
  *
- * ONLY A READ IS TRIED AGAIN, AND THE CALLER DECIDES WHICH IT IS. A write that timed out may have
+ * ONLY A READ IS TRIED AGAIN, AND THE CALLER DECIDES WHICH IT IS (a write only after a rate limit, which
+ * says that it was not taken: `withTurnedAwayRetries`). A write that timed out may have
  * landed, and sending it again could send the email twice; whether it did is for the Bot to find out,
  * not for this deployment to guess. `withReadRetries` is only ever handed a call `classifyTool`
  * called a read.
@@ -105,13 +106,27 @@ export function transientFailure(error: unknown): boolean {
 export function transientAnswer(answer: {
   text: string;
   isError: boolean;
+  /** The transport itself says so (`McpCallResult.passing`). */
+  passing?: true;
 }): boolean {
   return (
     answer.isError &&
-    (PASSING_WORDS.test(answer.text) ||
+    (answer.passing === true ||
+      PASSING_WORDS.test(answer.text) ||
       /\b(?:HTTP|status|error)[ :]*(?:408|425|429|5\d\d)\b/i.test(answer.text))
   );
 }
+
+/**
+ * Whether an app turned a call away before it began, for now: a rate limit, said by the transport and not
+ * read out of words. The one failure after which a write can be sent again: nothing was done.
+ */
+const turnedAwayForNow = (answer: {
+  isError: boolean;
+  passing?: true;
+  outcomeUnknown?: true;
+}): boolean =>
+  answer.isError && answer.passing === true && answer.outcomeUnknown !== true;
 
 /**
  * The failure given back after every try, saying it was tried, so the Bot does not spend a step
@@ -137,7 +152,7 @@ function saysItWasTried(error: unknown, tries: number): unknown {
  * is, since the app's own words are the best account of it.
  */
 export async function withReadRetries<
-  T extends { text: string; isError: boolean },
+  T extends { text: string; isError: boolean; passing?: true },
 >(
   read: () => Promise<T>,
   sleep: (milliseconds: number) => Promise<unknown> = (milliseconds) =>
@@ -157,4 +172,21 @@ export async function withReadRetries<
     if (!transientAnswer(answer) || attempt >= tries) return answer;
     await sleep(READ_RETRY_DELAYS_MS[attempt - 1] ?? 0);
   }
+}
+
+/**
+ * One write, sent again only where the app said it had not taken it ({@link turnedAwayForNow}), and only if
+ * `stillAllowed` after the wait: whoever let it through was asked before the first try.
+ */
+export async function withTurnedAwayRetries<
+  T extends { isError: boolean; passing?: true; outcomeUnknown?: true },
+>(write: () => Promise<T>, stillAllowed: () => Promise<boolean>): Promise<T> {
+  let answer = await write();
+  for (const delay of READ_RETRY_DELAYS_MS) {
+    if (!turnedAwayForNow(answer)) return answer;
+    await new Promise((resolve) => setTimeout(resolve, delay));
+    if (!(await stillAllowed())) return answer;
+    answer = await write();
+  }
+  return answer;
 }

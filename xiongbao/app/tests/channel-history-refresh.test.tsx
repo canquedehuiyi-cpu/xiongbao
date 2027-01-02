@@ -16,6 +16,7 @@ import { GlobalRegistrator } from "@happy-dom/global-registrator";
 import { type InfiniteData, QueryClientProvider } from "@tanstack/react-query";
 import { act, cleanup, render, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { HISTORY_UNREAD } from "@xiongbao/shared/history-unread";
 import { z } from "zod";
 
 /*
@@ -70,13 +71,15 @@ const local: Message = {
   content: "Local message stays",
 };
 const broken = { id: "broken", role: "user", content: null };
-const unavailable = "更早的消息暂时读不到，你可以继续使用这段对话。";
+const unavailable = "更早的消息现在读不到，请过一会儿刷新页面。";
 const oneHole =
   "有一条更早的消息读不出来，没有显示。这段对话的其余部分是完整的。";
 let originalFetch: typeof fetch;
 let history: (threadId: string) => Promise<Response>;
 let historyReads: string[];
 let gatewaySnapshot: readonly Message[] = [];
+/** The server cannot read the conversation's history either, and says so instead of replaying it. */
+let serverUnread = false;
 let runRequests: { path: string; input: RunAgentInput }[] = [];
 let activityRequests: ActivityRequest[] = [];
 let runEvents: (input: RunAgentInput) => unknown[];
@@ -133,6 +136,8 @@ beforeAll(() => {
           mode: "sse",
           telemetryDisabled: true,
         });
+      if (url.pathname.endsWith("/connect") && serverUnread)
+        return sse([{ type: "RUN_ERROR", message: HISTORY_UNREAD }]);
       if (url.pathname.endsWith("/connect"))
         return sse([
           { type: "RUN_STARTED", threadId: channel.threadId, runId: "join" },
@@ -175,6 +180,7 @@ beforeAll(() => {
   );
 });
 afterEach(() => {
+  serverUnread = false;
   cleanup();
   queryClient.clear();
   core = undefined;
@@ -1081,6 +1087,110 @@ test.each(["unavailable", "unreadable", "readable"])(
     ]);
   },
 );
+
+/*
+ * The database could not be read when the conversation was opened. Sending again once it could, without a
+ * reload, gave the Bot nothing of what was said before, and put the sentence in the conversation twice.
+ */
+test("a message the server cannot take for want of the history is not sent, and goes with all of it once it is back", async () => {
+  const down = async () => new NativeResponse("failed", { status: 500 });
+  serverUnread = true;
+  const view = mounting(down);
+  await view.findByText(unavailable);
+  await view.findByText(HISTORY_UNREAD);
+  const user = userEvent.setup({ document: view.container.ownerDocument });
+  const editor = view.getByRole("textbox", { name: "消息" });
+  const send = () => user.click(view.getByRole("button", { name: "发送消息" }));
+  const said = "Said while it was down";
+  await user.type(editor, said);
+  const readsBefore = historyReads.length;
+  await send();
+  await waitFor(() => expect(historyReads.length).toBe(readsBefore + 1));
+  await waitFor(() => expect(editor.textContent).toContain(said));
+  expect(runRequests).toHaveLength(0);
+  expect(currentAgent().messages).toEqual([]);
+  view.getByText(HISTORY_UNREAD);
+
+  history = async () => stored([initial, fresh]);
+  await send();
+  await waitFor(() => expect(runRequests).toHaveLength(1));
+  expect(runRequests[0]?.input.messages.map(({ content }) => content)).toEqual([
+    initial.content,
+    fresh.content,
+    said,
+  ]);
+  await view.findByText(initial.content);
+  expect(view.queryByText(unavailable)).toBeNull();
+  expect(view.queryByText(HISTORY_UNREAD)).toBeNull();
+});
+
+test("a turn the server refused because it could not read the history leaves no second copy of the message", async () => {
+  const view = await mounted();
+  const user = userEvent.setup({ document: view.container.ownerDocument });
+  const editor = view.getByRole("textbox", { name: "消息" });
+  const send = () => user.click(view.getByRole("button", { name: "发送消息" }));
+  const answers = runEvents;
+  runEvents = () => [{ type: "RUN_ERROR", message: HISTORY_UNREAD }];
+  const said = "Refused the first time";
+  await user.type(editor, said);
+  await send();
+  await view.findByText(HISTORY_UNREAD);
+  await waitFor(() => expect(editor.textContent).toContain(said));
+  expect(currentAgent().messages).toEqual([initial]);
+
+  runEvents = answers;
+  await send();
+  await waitFor(() => expect(runRequests).toHaveLength(2));
+  expect(runRequests[1]?.input.messages.map(({ content }) => content)).toEqual([
+    initial.content,
+    said,
+  ]);
+  await waitFor(() =>
+    expect(currentAgent().messages.map(({ content }) => content)).toEqual([
+      initial.content,
+      said,
+    ]),
+  );
+});
+
+/*
+ * Read again before the next message, a history that took longer than the screen waits for it kept the
+ * person from saying anything at all, though the screen had all of it and the server took messages again.
+ */
+test("after a refusal, a history too slow to be read again does not keep a screen that has it all from sending", async () => {
+  const view = await mounted();
+  const user = userEvent.setup({ document: view.container.ownerDocument });
+  const editor = view.getByRole("textbox", { name: "消息" });
+  const send = () => user.click(view.getByRole("button", { name: "发送消息" }));
+  const answers = runEvents;
+  runEvents = () => [{ type: "RUN_ERROR", message: HISTORY_UNREAD }];
+  history = () => new Promise(() => undefined);
+  const said = "Said while the history is slow";
+  await user.type(editor, said);
+  // The second time the server still cannot read it either: that is for the server to say, and it says so.
+  for (const asked of [1, 2]) {
+    await send();
+    await waitFor(() => expect(runRequests).toHaveLength(asked), {
+      timeout: 4_000,
+    });
+    await view.findByText(HISTORY_UNREAD);
+    await waitFor(() => expect(editor.textContent).toContain(said));
+    expect(currentAgent().messages).toEqual([initial]);
+  }
+
+  runEvents = answers;
+  await send();
+  await waitFor(() => expect(runRequests).toHaveLength(3), { timeout: 4_000 });
+  expect(runRequests[2]?.input.messages.map(({ content }) => content)).toEqual([
+    initial.content,
+    said,
+  ]);
+  await waitFor(() => expect(view.queryByText(HISTORY_UNREAD)).toBeNull());
+  expect(currentAgent().messages.map(({ content }) => content)).toEqual([
+    initial.content,
+    said,
+  ]);
+}, 20_000);
 
 test.each([false, true])(
   "recovery restores durable order after a UI send (known prefix: %s)",

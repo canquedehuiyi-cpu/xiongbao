@@ -1,4 +1,14 @@
+import {
+  amountOf,
+  CARD_ROOM,
+  type Folded,
+  type FoldRoom,
+  foldList,
+  foldText,
+  listText,
+} from "./approval-shown";
 import { OFFER_CHECK_IN_TOOL } from "./check-in-offer";
+import { OFFER_CONNECT_COMPUTER_TOOL } from "./connect-computer";
 import { SHOW_APP_ACCESS_TOOL } from "./connect-prompt";
 import {
   GIT_BRANCH_TOOL,
@@ -216,19 +226,43 @@ export function approvalWords(action: {
   target?: unknown;
   /** 这个人在该应用上的哪一个账号（他有多个时）：地点读作「Gmail 账号 dana@work.example」。 */
   account?: string;
+  /** What the person's computer it is for is called, as in `approvalPhrase`. */
+  computer?: string;
 }): {
   action: string;
   place: string;
 } {
-  const { action: words, place } = approvalParts(action);
-  return { action: words, place };
+  const {
+    action: words,
+    place,
+    computer,
+  } = onComputer(approvalParts(action), action.computer);
+  return {
+    action: words,
+    place: computer ? `${place}（${computer}）` : place,
+  };
+}
+
+/** Places that say only "the computer": the person's own by its name says as much, and which. */
+const JUST_THE_COMPUTER = new Set(["workspace", "你的电脑"]);
+
+/** Which computer an action is on, in its place's stead where that says no more, else beside it. */
+function onComputer(
+  parts: ReturnType<typeof approvalParts>,
+  called: string | undefined,
+): ReturnType<typeof approvalParts> & { computer?: string } {
+  if (!called) return parts;
+  return JUST_THE_COMPUTER.has(parts.place)
+    ? { ...parts, place: `你的电脑${called}` }
+    : { ...parts, computer: `电脑${called}` };
 }
 
 /**
  * What an approval waits on as one phrase, for a card's title and a task's waiting line, by the
  * rules above: "send email（Gmail）", 「在 example.com 上点击」, and a file as its step and its
  * Activity row name it, 「保存文件 todo.txt（在 share 中）」. A step on a whole folder is
- * 「执行命令（在 share 中）」.
+ * 「执行命令（在 share 中）」. On one of the person's own computers it says which, as that is part of
+ * what they allow: 「在 你的电脑「办公室」 上执行命令」, 「在 example.com 上点击（电脑「办公室」）」.
  */
 export function approvalPhrase(action: {
   toolRef: string;
@@ -238,13 +272,27 @@ export function approvalPhrase(action: {
   account?: string;
   /** 动作的效果（`share_private` 是「分享到群」检查）。 */
   effect?: string;
+  /** What the person's computer it is for is called (`computerCalled`), as their page is given it. */
+  computer?: string;
+  /** The same, as it is saved with the request. */
+  display?: { computer?: string };
 }): string {
   const internal = internalPhrase(action);
   if (internal) return internal;
-  const { action: words, place, form } = approvalParts(action);
-  if (form === "in") return `${words}（${inFolder(undefined, place)}）`;
-  if (form === "follows") return `${words} ${place}`;
-  return atPlace(words, place);
+  const {
+    action: words,
+    place,
+    form,
+    computer,
+  } = onComputer(
+    approvalParts(action),
+    action.computer ?? action.display?.computer,
+  );
+  if (form === "in")
+    return `${words}（${[inFolder(undefined, place), computer].filter(Boolean).join("，")}）`;
+  const phrase =
+    form === "follows" ? `${words} ${place}` : atPlace(words, place);
+  return computer ? `${phrase}（${computer}）` : phrase;
 }
 
 /** 外部员工（ACP）请求许可的动作，按 kind 说成中文。 */
@@ -391,19 +439,45 @@ const INTERNAL_ARGS = new Set([
 ]);
 
 /**
+ * An action's arguments without those handles, for its card. Only a computer's or a folder's own actions
+ * carry them: to an app, `ref` is an argument like any other, such as the branch it writes to.
+ */
+export function listedArgs(action: {
+  toolRef: string;
+  args: unknown;
+}): unknown {
+  const { args } = action;
+  if (!/^(?:computer_|host\/)/.test(action.toolRef)) return args;
+  if (!args || typeof args !== "object" || Array.isArray(args)) return args;
+  return Object.fromEntries(
+    Object.entries(args).filter(([key]) => !INTERNAL_ARGS.has(key)),
+  );
+}
+
+/**
  * What an approval would send, as labelled lines for its card: "Text: hello", "To: sam@example.test".
  * 标签由参数名生成（`wordsOf`），和应用工具名一样保持英文，不翻；值里的是/否写成中文。
  * The card showed the arguments as JSON, and a click read `{ "ref": "f3e43", "snapshotId": 4 }`, two
- * handles to a page snapshot nobody can see. Those are left out, so a click has nothing to add to its
- * title and shows no lines at all. Everything else stays whole: nobody allows what they were not shown.
+ * handles to a page snapshot nobody can see. Those are left out before it comes here (`listedArgs`), so
+ * a click has nothing to add to its title and shows no lines at all. Everything else stays whole: nobody
+ * allows what they were not shown. An argument that is null is one too, as that can take away what was
+ * there (a link's end date): those are named in one line of their own, for a model also writes null where
+ * it has nothing to say.
+ * A line too long to lay out at once also carries what to show first and how much that leaves out
+ * (`folded`, by `room`), for the surface to draw with a way to the rest.
  */
 export function approvalDetails(
   args: unknown,
-): { label: string; value: string }[] {
+  room: FoldRoom = CARD_ROOM,
+): ApprovalLine[] {
   if (!args || typeof args !== "object" || Array.isArray(args)) return [];
-  return Object.entries(args).flatMap(([key, value]) => {
-    if (INTERNAL_ARGS.has(key) || value === undefined || value === null)
+  const empty: string[] = [];
+  const lines: ApprovalLine[] = Object.entries(args).flatMap(([key, value]) => {
+    if (value === undefined) return [];
+    if (value === null) {
+      empty.push(labelOf(key));
       return [];
+    }
     const text =
       typeof value === "string"
         ? value
@@ -413,16 +487,100 @@ export function approvalDetails(
             : "否"
           : typeof value === "number"
             ? String(value)
-            : Array.isArray(value) &&
-                value.every((entry) => typeof entry === "string")
-              ? value.join(", ")
+            : Array.isArray(value)
+              ? listText(value)
               : JSON.stringify(value, null, 2);
-    const words = wordsOf(key)
-      .map((word) => ACRONYMS[word] ?? word)
-      .join(" ");
-    const label = words ? words.charAt(0).toUpperCase() + words.slice(1) : key;
-    return [{ label, value: text }];
+    const folded = Array.isArray(value)
+      ? foldList(value, room)
+      : foldText(text, room);
+    return [
+      { label: labelOf(key), value: text, ...(folded ? { folded } : {}) },
+    ];
   });
+  if (empty.length === 0) return lines;
+  const value = empty.join("、");
+  const folded = foldText(value, room);
+  return [
+    ...lines,
+    { label: "写明为空", value, ...(folded ? { folded } : {}) },
+  ];
+}
+
+/** An argument's name as a card's label: "expires_at" reads "Expires at". */
+function labelOf(key: string): string {
+  const words = wordsOf(key)
+    .map((word) => ACRONYMS[word] ?? word)
+    .join(" ");
+  return words ? words.charAt(0).toUpperCase() + words.slice(1) : key;
+}
+
+export type ApprovalLine = { label: string; value: string; folded?: Folded };
+
+/** How many of an action's lines a surface that does not show them names one by one. */
+const NAMED_LINES = 6;
+/** Words in the name of an argument that says who or where an action goes to. */
+const RECIPIENT_WORDS = new Set([
+  "to",
+  "cc",
+  "bcc",
+  "recipient",
+  "recipients",
+  "receiver",
+  "receivers",
+  "channel",
+  "channels",
+  "chat",
+  "conversation",
+]);
+
+/**
+ * What an action carries, by name and amount and not what it says: 「To 25 人、Subject 7 字、Body 1320 字」,
+ * 「命令 2240 字」. For a surface that asks with no room for the content, a chat app's card or a phone's
+ * notification, to say what it leaves out. Who it goes to comes first, whatever order the arguments are
+ * in: past the sixth they are only counted. Undefined where there is nothing to leave out, as for a click.
+ * `args` is the same masked copy `approvalContent` takes.
+ */
+export function approvalAmounts(action: {
+  toolRef: string;
+  args: unknown;
+}): string | undefined {
+  const args = listedArgs(action);
+  if (!args || typeof args !== "object" || Array.isArray(args))
+    return undefined;
+  const command = (args as { command?: unknown }).command;
+  if (COMMAND_TOOLS.has(action.toolRef) && typeof command === "string")
+    return `命令 ${amountOf(command)}`;
+  const named = Object.entries(args).flatMap(([key, value]) => {
+    if (action.toolRef.startsWith("host/") && FOLDER_HANDLES.has(key))
+      return [];
+    if (value === undefined) return [];
+    const recipient = wordsOf(key).some((word) => RECIPIENT_WORDS.has(word));
+    // An empty Bcc goes to nobody.
+    if (
+      recipient &&
+      (Array.isArray(value)
+        ? value.length === 0
+        : value === "" || value === null)
+    )
+      return [];
+    const label = labelOf(key);
+    const name = label.length > 24 ? `${label.slice(0, 23)}…` : label;
+    if (value === null) return [{ rank: 2, said: `${name} 为空` }];
+    const counted = typeof value === "string" || typeof value === "object";
+    return [
+      {
+        rank: recipient ? 0 : 1,
+        said: counted ? `${name} ${amountOf(value)}` : name,
+      },
+    ];
+  });
+  if (named.length === 0) return undefined;
+  const said = named
+    .sort((a, b) => a.rank - b.rank)
+    .slice(0, NAMED_LINES)
+    .map((line) => line.said)
+    .join("、");
+  return named.length > NAMED_LINES ? `${said}等 ${named.length} 项` : said;
 }
 
 /**
@@ -445,7 +603,7 @@ export type ApprovalContent =
       access?: string;
       timeout?: string;
     }
-  | { kind: "fields"; fields: { label: string; value: string }[] };
+  | { kind: "fields"; fields: ApprovalLine[] };
 
 const COMMAND_TOOLS = new Set(["computer_run_command", "host/run_command"]);
 const FOLDER_HANDLES = new Set(["grantId", "actorId", "botId"]);
@@ -455,12 +613,13 @@ export function approvalContent(action: {
   scope: string;
   args: unknown;
   target?: unknown;
+  /** What the person's computer it is for is called, as in `approvalPhrase`. */
+  computer?: string;
 }): ApprovalContent | null {
+  const listed = listedArgs(action);
   const args =
-    action.args &&
-    typeof action.args === "object" &&
-    !Array.isArray(action.args)
-      ? (action.args as Record<string, unknown>)
+    listed && typeof listed === "object" && !Array.isArray(listed)
+      ? (listed as Record<string, unknown>)
       : undefined;
   const folder = action.toolRef.startsWith("host/");
   if (
@@ -473,26 +632,31 @@ export function approvalContent(action: {
       kind: "command",
       command: args.command,
       /*
-       * Only a folder's command says where it runs. `computer_run_command` runs on the Bot's own
-       * computer, on the person's paired computer, or in their current project's folder, and its
-       * approval (scope "workspace") does not say which: no place beats a wrong one.
+       * A folder's command says where it runs, and one on the person's own computer which that is.
+       * Any other `computer_run_command` runs on the Bot's own computer, on a paired one, or in a
+       * project's folder, and its approval (scope "workspace") does not say which: no place beats a
+       * wrong one.
        */
       ...(folder
         ? {
             where: folderPlace(action.target),
             access: args.writable === true ? "可以修改文件夹里的文件" : "只读",
           }
-        : {}),
+        : action.computer
+          ? { where: `你的电脑${action.computer}` }
+          : {}),
       ...(timeout ? { timeout } : {}),
     };
   }
-  if (!args) return null;
   const shown = folder
     ? Object.fromEntries(
-        Object.entries(args).filter(([key]) => !FOLDER_HANDLES.has(key)),
+        Object.entries(args ?? {}).filter(([key]) => !FOLDER_HANDLES.has(key)),
       )
     : args;
-  const fields = approvalDetails(shown);
+  const fields = [
+    ...(action.computer ? [{ label: "电脑", value: action.computer }] : []),
+    ...(shown ? approvalDetails(shown) : []),
+  ];
   return fields.length > 0 ? { kind: "fields", fields } : null;
 }
 
@@ -527,7 +691,7 @@ export function ruleTitle(rule: { toolRef: string; scope: string }): {
   place: boolean;
 } {
   const upper = (text: string) => text.charAt(0).toUpperCase() + text.slice(1);
-  if (rule.toolRef === "*") return { title: "任何操作", place: false };
+  if (rule.toolRef === "*") return { title: ANY_ACTION, place: false };
   if (rule.toolRef === "host/*")
     return { title: "你的文件夹中的任何操作", place: false };
   const ref = rule.toolRef.replace(/^mcp\//, "");
@@ -548,6 +712,21 @@ export function ruleTitle(rule: { toolRef: string; scope: string }): {
     title: upper(approvalWords({ toolRef: ref, scope: rule.scope }).action),
     place: false,
   };
+}
+
+const ANY_ACTION = "任何操作";
+
+/**
+ * A saved rule by one whole name, place and all: 「在 chat.example.com 上点击」, 「Gmail 上的任何操作」. Two
+ * rules for one action on two sites share a {@link ruleTitle}, so wherever a rule is named away from
+ * its own row (what was just taken back, what still covers it) the title alone would not say which.
+ */
+export function ruleName(rule: { toolRef: string; scope: string }): string {
+  const { title, place } = ruleTitle(rule);
+  if (place || rule.scope === "*") return title;
+  return title === ANY_ACTION
+    ? `${rule.scope} 上的${ANY_ACTION}`
+    : atPlace(title, rule.scope);
 }
 
 /** What a browser action asks to do, said as its step says it. */
@@ -717,6 +896,11 @@ const OWN_TOOLS: Record<string, OwnTool> = {
   [SHOW_APP_ACCESS_TOOL]: {
     running: "正在查看应用权限",
     done: "查看了应用权限",
+    answersTheModel: true,
+  },
+  [OFFER_CONNECT_COMPUTER_TOOL]: {
+    running: "正在准备连接电脑",
+    done: "问了要不要连接电脑",
     answersTheModel: true,
   },
   [SEARCH_TOOLS]: {

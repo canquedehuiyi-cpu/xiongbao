@@ -4,12 +4,14 @@ import type { AbstractAgent, BaseEvent } from "@ag-ui/client";
 import { asc, eq } from "drizzle-orm";
 import { Observable } from "rxjs";
 import { createHandoffDelivery } from "../src/agents/handoff-delivery";
-import { serverTurnAdmission } from "../src/agents/turn-admission";
 import type { HandoffWork } from "../src/agents/handoff-runner";
+import { serverTurnAdmission } from "../src/agents/turn-admission";
+import { carriedOnBy, PERSON_INITIATOR } from "../src/audit";
 import { createDatabase } from "../src/db/client";
-import { tasks } from "../src/db/schema";
+import { tasks, workItems } from "../src/db/schema";
 import { createTaskProjector } from "../src/tasks/projector";
 import { runAsTenant } from "../src/tenant/context";
+import { askedAt, handOver } from "../src/threads/called-off";
 import { TEST_POOL, testDatabaseUrl } from "./support/database";
 
 /**
@@ -101,6 +103,7 @@ const FINISHED = [
 afterAll(async () => {
   await runAsTenant(person, async () => {
     await database.delete(tasks);
+    await database.delete(workItems);
   });
   await database.$client.close();
 });
@@ -135,6 +138,58 @@ test("a hop that answered is one card, under the turn that asked", async () => {
   expect(card?.parentTaskId).toBe(parentId);
   // An hop that came back is work waiting to be reviewed, never work still going.
   expect(card?.status).toBe("awaiting_review");
+});
+
+/*
+ * It waits in the queue until the coworker is free, and its person may take back what they asked for
+ * meanwhile. So it is as old as the turn that asked, or as their last word on that one.
+ */
+test("a hop is from when the turn that asked was told to go on, however late it begins", async () => {
+  const at = "2026-12-01T08:00:00.000Z";
+  const sent = "2026-12-01T09:00:00.000Z";
+  const begins = async (
+    runId: string,
+    { answerIn, allowedAt }: { answerIn?: string; allowedAt?: string } = {},
+  ) => {
+    await runAsTenant(person, () =>
+      harness(FINISHED, true, runId).deliver({
+        work: {
+          ...WORK,
+          ...(answerIn ? { answerIn } : {}),
+          ...(allowedAt ? { allowedAt } : {}),
+          runId: `${WORK.runId}-late`,
+          // To the microsecond, as the database writes it. When they allowed something is read to the millisecond.
+          initiator: carriedOnBy(PERSON_INITIATOR, {
+            at: at.replace("Z", "400Z"),
+          }),
+        },
+        message: "worker was asked to find the outage window",
+        shown: "Ask worker: find the outage window",
+        assertion: "signed",
+        sentAt: new Date(sent),
+      }),
+    );
+    return runAsTenant(person, async () => [
+      new Date(await askedAt(database, { runId })).toISOString(),
+      await handOver(database, { runId }),
+    ]);
+  };
+  expect(await begins(`${hopRunId}-late`)).toEqual([at, { sentAt: sent }]);
+  // What goes back to the one who asked is no new work of theirs: a pause since they asked is about it.
+  expect(await begins(`${hopRunId}-back`, { answerIn: WORK.threadId })).toEqual(
+    [at, {}],
+  );
+  // One they were asked about is from when they allowed it. What they allowed before that turn began, as a
+  // share that holds for a while is, was for an earlier time.
+  const later = "2026-12-01T08:30:00.000Z";
+  for (const allowedAt of [at, later])
+    expect(await begins(`${hopRunId}-${allowedAt}`, { allowedAt })).toEqual([
+      allowedAt,
+      { sentAt: sent, allowedAt },
+    ]);
+  expect(
+    await begins(`${hopRunId}-old`, { allowedAt: "2026-12-01T07:59:59.999Z" }),
+  ).toEqual([at, { sentAt: sent }]);
 });
 
 /**
@@ -268,4 +323,43 @@ test("the board reads the chain oldest first, so a parent is filed before its ch
       .where(eq(tasks.id, rows[0]?.id ?? "")),
   );
   expect(survivors).toHaveLength(1);
+});
+
+/** Only an external employee's card is closed once more (`tests/handoff-external-employee.integration.test.ts`). */
+test("a hop whose card cannot be closed is not held up by it, nor is that tried again", async () => {
+  let closes = 0;
+  await runAsTenant(person, () =>
+    createHandoffDelivery({
+      admission: serverTurnAdmission,
+      board: {
+        ...board,
+        finished: async () => {
+          closes += 1;
+          throw new Error("the connection to the database was lost");
+        },
+      },
+      agentFor: async () => stubAgent(),
+      history: async () => [],
+      newRunId: () => `${hopRunId}-close`,
+      mintThreadId: () => `scratch-${suite}`,
+      lock: {
+        acquire: async () => ({ runId: `${hopRunId}-close` }),
+        renew: async () => {},
+        release: async () => {},
+      },
+      runner: {
+        run: () =>
+          new Observable<BaseEvent>((subscriber) => {
+            for (const event of FINISHED) subscriber.next(event);
+            subscriber.complete();
+          }),
+      },
+    }).deliver({
+      work: { ...WORK, runId: `${WORK.runId}-close` },
+      message: "worker was asked to find the outage window",
+      shown: "Ask worker: find the outage window",
+      assertion: "signed",
+    }),
+  );
+  expect(closes).toBe(1);
 });

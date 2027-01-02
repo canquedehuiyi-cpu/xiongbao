@@ -1,6 +1,7 @@
 import { afterAll, beforeAll, expect, test } from "bun:test";
 import { randomUUID } from "node:crypto";
 import { and, eq, inArray, sql } from "drizzle-orm";
+import { HANDOFF_TOOL, handoffTool } from "../src/agents/handoff-tool";
 import {
   APPROVAL_OUTCOME_UNKNOWN,
   ApprovalRecoveryBlockedError,
@@ -28,6 +29,7 @@ import { createDatabase } from "../src/db/client";
 import { approvalRequests } from "../src/db/schema/approvals";
 import { users } from "../src/db/schema/core";
 import { workItems } from "../src/db/schema/work";
+import { createPrivateShareCheck } from "../src/proactive/private-share";
 import { runAsTenant } from "../src/tenant/context";
 import { TEST_POOL, testDatabaseUrl } from "./support/database";
 
@@ -211,6 +213,99 @@ afterAll(async () => {
   );
   await database.$client.close();
 });
+
+/*
+ * What they took back before they allowed it, and a colleague who was paused then, is not about what they
+ * allow: the colleague's work counts from their word, as the employee's own next step does.
+ */
+test("a routine's hand-off they are asked about is handed over as from when they allowed it", async () => {
+  const sent: unknown[] = [];
+  const initiator = { kind: "routine", id: "routine_nightly" } as const;
+  const args = { bot: "Target", task: "整理文件夹" };
+  const call = { ...snapshot(), toolName: HANDOFF_TOOL, args, initiator };
+  const tool = handoffTool({
+    desk: {
+      send: async ({ from, allowedAt }) => {
+        sent.push(from.initiator, allowedAt);
+        return { ok: true, to: "target", toName: "Target" };
+      },
+    },
+    from: {
+      botId,
+      actorId: owner,
+      runId: call.runId,
+      threadId: call.threadId,
+      depth: 0,
+      initiator,
+    },
+    approvalGate: (candidate) => currentService.gate(candidate),
+    hasSomebodyToAsk: true,
+    maxDepth: 1,
+    maxPerRun: 3,
+  });
+  const handOver = async () =>
+    withApprovalContext(call, async () => tool?.execute(args));
+  const asked = await asOwner(handOver).catch((error: unknown) => error);
+  if (!(asked instanceof HeadlessToolSuspension)) throw new Error("not asked");
+  const id = String(asked.waiting.requestId);
+  await asOwner(() => currentService.decide(owner, id, "allow_once", "web"));
+  await asOwner(() =>
+    currentService.resume(
+      owner,
+      id,
+      worker([], {
+        validate: (action) => currentService.validateReentry(action, handOver),
+        execute: handOver,
+      }),
+    ),
+  );
+  const at = (await row(id)).decidedAt;
+  if (!at) throw new Error("no time of decision");
+  expect(sent).toEqual([
+    { ...initiator, resumed: { at: new Date(at).toISOString() } },
+    new Date(at),
+  ]);
+});
+
+for (const decision of ["allow_once", "allow_always"] as const)
+  test(`a share they allow (${decision}) is allowed as from when they did`, async () => {
+    const check = createPrivateShareCheck({ approvals: realStore });
+    const call = snapshot();
+    const shares = (content: string) =>
+      asOwner(() =>
+        check({
+          ownerUserId: owner,
+          botId,
+          audience: {
+            kind: "handoff",
+            id: `${stranger}-${decision}`,
+            recipientUserIds: [stranger],
+            label: "Target",
+          },
+          content,
+          origin: { kind: "private_conversation" },
+          // The turn that goes on calls the tool again.
+          continuation: { ...call, toolCallId: crypto.randomUUID() },
+        }),
+      );
+    const asked = await shares("the outage window");
+    if (asked.status !== "pending") throw new Error("not asked");
+    await asOwner(() =>
+      currentService.decide(owner, asked.approvalId, decision, "web"),
+    );
+    const { decidedAt } = await row(asked.approvalId);
+    if (!decidedAt) throw new Error("no time of decision");
+    expect(await shares("the outage window")).toMatchObject({
+      status: "allowed",
+      decidedAt: new Date(decidedAt),
+    });
+    // Anything else goes without asking as well, and is nothing they were asked about.
+    if (decision === "allow_always") {
+      const other = await shares("the guest list");
+      expect(other.status).toBe("allowed");
+      expect(other).toMatchObject({ decidedAt: undefined });
+    }
+  });
 
 test("approve runs the held command exactly once, through the gateway, and the conversation continues with its result", async () => {
   commands.length = 0;

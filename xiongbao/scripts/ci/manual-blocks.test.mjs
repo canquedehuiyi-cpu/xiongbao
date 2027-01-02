@@ -476,3 +476,90 @@ test("no gitee.com in the README, deployment manuals or docker files", () => {
     }).toEqual({ file, gitee: false });
   }
 });
+
+test("release-policy.json tracks the latest migration and requires restore-backup when incompatible", () => {
+  const policy = JSON.parse(
+    readFileSync(join(product, "release-policy.json"), "utf8"),
+  );
+  const journal = JSON.parse(
+    readFileSync(
+      join(product, "server", "drizzle", "meta", "_journal.json"),
+      "utf8",
+    ),
+  );
+  expect(policy.compatibility.database.to).toBe(journal.entries.at(-1).tag);
+  if (policy.compatibility.database.rollbackCompatible === false) {
+    expect(policy.upgrade.recovery).toBe("restore-backup");
+  }
+});
+
+test("deployment manual documents cross-cluster credential recovery, 0014-0021 rollback constraints, and rehearsal boundaries", () => {
+  for (const phrase of [
+    "pgpassword-app",
+    "pgpassword-role-writer",
+    "xiongbao_role_writer",
+    "rls-role-check-unavailable",
+    "28P01",
+    "0021_directory_claims",
+    "rollbackCompatible: false",
+    "restore-backup",
+    "stop-revoked",
+    "clear-origins",
+    "PG 16",
+    "WAL/PITR",
+    "reseal-credentials.ts",
+  ]) {
+    expect(manual).toContain(phrase);
+  }
+});
+
+test("deployment manual guards restore transaction ordering, device/code verification, and full-artifact cutover", () => {
+  const restore = manual.slice(
+    manual.indexOf("<!-- restore:start -->"),
+    manual.indexOf("<!-- restore:end -->"),
+  );
+  const rowSecurityPos = restore.indexOf("SET LOCAL row_security = off;");
+  const tempTablePos = restore.indexOf("CREATE TEMP TABLE kept");
+  const deleteSessionsPos = restore.indexOf("DELETE FROM sessions;");
+  const expireCodesPos = restore.indexOf("UPDATE device_pair_codes");
+  expect(rowSecurityPos).toBeGreaterThan(0);
+  expect(tempTablePos).toBeGreaterThan(rowSecurityPos);
+  expect(deleteSessionsPos).toBeGreaterThan(tempTablePos);
+  expect(expireCodesPos).toBeGreaterThan(deleteSessionsPos);
+
+  const verifyBlock = manual.slice(
+    manual.indexOf("<!-- restore-verify-devices:start -->"),
+    manual.indexOf("<!-- restore-verify-devices:end -->"),
+  );
+  expect(verifyBlock).toContain("SET LOCAL row_security = off;");
+  expect(verifyBlock).toContain("live_unused_pair_codes");
+  expect(verifyBlock).toContain("restored_devices");
+  expect(verifyBlock).toContain("ROLLBACK;");
+
+  expect(manual).toContain("严禁只往旧镜像里覆盖 `server/dist` 和 `app/dist`");
+  expect(manual).toContain("@xiongbao/shared/voided-work");
+  expect(manual).toContain("server/Dockerfile");
+
+  const opsSection = manual.slice(
+    manual.indexOf("**主发布单容器镜像支持的运维命令。**"),
+    manual.indexOf("升级先备份，"),
+  );
+  const serverShims = readdirSync(
+    join(product, "docker", "server-shims", "server", "scripts"),
+  )
+    .filter((name) => name.endsWith(".ts"))
+    .sort();
+  expect(serverShims.length).toBeGreaterThan(0);
+  for (const shim of serverShims) {
+    expect(opsSection, shim).toContain(`scripts/${shim}`);
+  }
+  expect(opsSection).toContain("scripts/composio-smoke.ts");
+  for (const absent of [
+    "server/scripts/reseal-credentials.ts",
+    "server/scripts/role-writer-password.ts",
+    "server/scripts/platform-models.ts",
+    "server/scripts/rollback-after-baseline.ts",
+  ]) {
+    expect(opsSection, absent).toContain(absent);
+  }
+});

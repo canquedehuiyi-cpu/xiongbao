@@ -17,6 +17,8 @@ Windows 命令块由人工验收。GHCR 包设为公开之前，未登录的拉�
 必须与数据一并保留。镜像重建会复用口令，并在迁移后再次设置 app 角色。
 `/workspace` 与 `/profiles` 分别保存员工文件和浏览器会话。
 单容器不带搜索服务，员工的 `web_search` 会说明「未配置搜索」；怎么打开见 [5.4](#54-联网搜索读网页与爬网站)。
+在对话里设的定时任务由服务端自己到点执行，不用另外配置，也不用在宿主机上设计划任务；内嵌库、外接库和第 2 节的 Compose 都一样。
+服务端每半分钟看一次，所以最多晚半分钟左右开始。服务停着的时候到点的，10 分钟内恢复会补上，更久的不补，等下一次。
 
 本机模板开启单用户体验，只绑定 loopback。对外部署改用登录配置（第 3 节），
 在反向代理后提供 HTTPS。员工执行位置 `TENANT_RUNTIME=device` 需要配对并在线的设备；
@@ -107,6 +109,54 @@ XIONGBAO_SELF_HOST_BANNER=false
 支持 SSE 长连接和设备 WebSocket。模型接入、用户注册、配额与跨租户隔离需要独立验收。
 不用公开端口 4100，也不要把 Docker socket 挂给交付容器。
 
+Nginx 可以这样写：
+
+```nginx
+map $http_upgrade $connection_upgrade {
+    default upgrade;
+    ''      close;
+}
+server {
+    listen 443 ssl;
+    server_name employees.example.com;
+    ssl_certificate     /etc/ssl/employees.example.com/fullchain.pem;
+    ssl_certificate_key /etc/ssl/employees.example.com/privkey.pem;
+    location / {
+        proxy_pass http://127.0.0.1:3772;
+        proxy_set_header Host $host;
+        # 把访问者自己写的来源地址换成 Nginx 看到的真实地址，这一行不能少
+        proxy_set_header X-Forwarded-For $remote_addr;
+        # 设备连接（WebSocket）和逐字显示的回答（SSE）
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection $connection_upgrade;
+        proxy_buffering off;
+        proxy_read_timeout 1h;
+        # 上传的图片和录音，Nginx 默认只放行 1m
+        client_max_body_size 32m;
+    }
+}
+```
+
+**登录限制与反向代理。** 防止别人一个接一个地试密码，靠两道限制：
+
+- 按账号：同一个邮箱连续输错 10 次，要等一会儿才能再试（从第一次输错算起 15 分钟），登录页会写明还要等多久。不管对方从哪里来、换多少个地址都一样。
+  已经登录的设备不受影响，本人以前登录过的浏览器也有自己单独的 10 次，所以别人乱试不会把他锁在门外。这一道不用设置。
+- 按来源地址：同一个地址 10 秒内只能登录 3 次。隔着反向代理，服务器看到的都是代理的地址，分不清谁是谁，
+  这时全公司合用 10 秒 30 次，审计里也只有代理的地址。
+
+想让每个人各算各的、审计里看到真实地址，分两步，顺序不能反：
+
+1. 先确认 Nginx 里有上面那行 `proxy_set_header X-Forwarded-For $remote_addr;`。只写 `Host` 是不够的，那样访问者自己编的地址会原样传进来。
+2. 再在 `.env.delivery` 里写 `TRUSTED_PROXIES=代理的地址`，重启。地址以服务器看到的为准：Nginx 装在主机上、熊宝在容器里时，
+   它是容器网络的网关地址（常见的是 `172.18.0.1`），不是 `127.0.0.1`。有人打开登录页后，容器日志里会出现一行 `client-address-unknown`，
+   其中 `connection` 就是这个地址。写错了格式，服务器会拒绝启动并说明。
+
+没做第 1 步就做第 2 步，来源地址又能随便编，按来源地址的那道限制就没用了，只剩按账号的一道。`TRUSTED_PROXIES` 只写代理自己的地址，不要写员工所在的网段。
+重建容器网络后网关地址可能会变，变了就会退回全公司合用，日志里会再出现那一行。前面还有 CDN 或负载均衡的写法见[配置参考](configuration.md#guessing-passwords-and-the-address-a-request-came-from)。
+
+登录失败会写进审计：谁的邮箱、从哪个地址、什么时候，不含密码。同一段等待只记一条；每小时最多记 200 条，再多只写一条说明后面的没有逐条列出。
+
 ### 3.1 内容源端口：让浏览器直接打开员工做的网页
 
 员工在工作区里做出的静态网页目录（有 `index.html` 的文件夹），可以在对话里点「打开」直接在浏览器里看。
@@ -123,7 +173,7 @@ XIONGBAO_SELF_HOST_BANNER=false
 3. **京东云（或任何云）安全组必须多放行 3773/TCP**（入方向，来源按你的访问范围；同时检查主机自己的防火墙）。
    不放行，「打开」给出的链接浏览器连不上，表现是一直转圈。
 4. 链接的形态是 `<协议>://<你打开应用时用的主机名>:3773/__open/<令牌>`：主机名取自你发起「打开」的那个请求，
-   协议取该请求自己的协议。**服务器不读 `X-Forwarded-Proto` 等转发头**，所以应用放在 HTTPS 反代后面时，服务器看到的是
+   协议取该请求自己的协议。**服务器不读 `X-Forwarded-Proto`**，所以应用放在 HTTPS 反代后面时，服务器看到的是
    HTTP，链接会写成 `http://…:3773`。点链接在新标签页里打开不受影响；但 3773 若要给 HTTPS 页面里嵌着用，浏览器会拦混合内容，
    这种情况请用方式二，或在 3773 前面再放一个带证书的反代。若在 3773 前另加 TLS 反代，要用
    `proxy_set_header Host $http_host;`（保留端口，而不是 `$host`），否则写请求与 WebSocket 的来源检查会因主机对不上而被误拒。
@@ -158,6 +208,7 @@ server {
     location / {
         proxy_pass http://127.0.0.1:3772;
         proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $remote_addr;
     }
 }
 ```
@@ -182,6 +233,9 @@ server {
 - 每次请求都会确认你仍是成员、员工仍在、卡片仍可见（同一授权的结果缓存 1 分钟，同时到达的请求合并成一次查询）：
   不通过则 404 并清掉 cookie。所以被移出对话的人约 1 分钟内失去访问。cookie 用满一半后续期 30 分钟，
   但从第一次打开起最多续到 12 小时，之后要重新点「打开」。
+- 管理员在「目录认不出的人」里答「不是同一个人」，把别人从一个账号请出去以后，那以前打开的网页同样约 1 分钟内打不开，
+  账号主人自己开着的也一样：重新登录，再点「打开」（只凭公司令牌、没有网页登录的，要等 10 分钟以后再点）。
+  撤回结论也不会让旧的网页重新能看。
 - 页面地址里的 `/u/<令牌>/` 令牌 30 分钟过期且不续期；过期后在同一个浏览器里刷新页面（带着同一目标的有效 cookie），
   会被自动带到新的令牌地址继续看，别的情况（比如换了浏览器）一律 404，重新点「打开」即可。
 - 每次成功「打开」写一条审计 `content.opened`（员工、目录、对话或卡片、方式），**不含令牌或链接**。
@@ -260,6 +314,10 @@ SELECT rolname, rolsuper, rolbypassrls FROM pg_roles
 
 发布镜像在构建期内置 `examples/xiongbao` 品牌包。SPA 首屏标题与主 JS 品牌在构建期注入，
 只设置运行期 TENANT_PACKAGE_DIR 不会重写 bundle；换品牌包需要按附录从源码构建。
+成员在「电脑与设备」里连接另一台电脑时，要先装设备端。设 `XIONGBAO_DEVICE_DOWNLOAD_URL=https://…`（安装包的下载页或文件），
+那一步就会出现下载入口；不设，页面写的是找管理员要安装包。这个地址不登录也能读到，不要在里面带口令。
+从 v0.2.28 或更早的版本升级服务器以前，先把这个地址换成新的安装包：升级以后，`device-v0.2.28-rc.1` 和更早的设备端已经连着的照旧能用，但不能再新连接或重新连接电脑。
+
 推广条默认关闭（只有 `XIONGBAO_SELF_HOST_BANNER=true` 且租户包配了 `support_url` 才显示），这里保留 `=false` 只是显式声明。
 
 模型可在产品模型库接入并绑定到员工；部署默认的 OpenAI 兼容接口配置为：
@@ -568,9 +626,9 @@ SQL
    并删掉 `backup/revoked.tsv`（如果有）；恢复以后在「成员」页照着记得的重新停用。
 3. 执行下面这一段：停下新容器，删掉空库、建一个同名的库、装回备份，补上停用名单，放回文件。它会**删掉 `c=` 那个容器的整个数据库**，
    只能对第 1 步新起的容器执行；Compose 的 `c=` 写成 `"$r-app-1"`。最后一行写着「已恢复，还没有启动」，才算恢复完。
-   备份里的登录和没用过的邀请都作废：不然备份以后退出的登录、撤回的邀请又能用。所有人要重新登录，邀请要重新发。
+   恢复后，所有人都要重新登录，未用的邀请和电脑配对码也要重新申请。否则，备份后已撤销或使用过的码可能再次生效。备份里的已登记设备和历史配对记录会保留，但备份后已移除的设备会在恢复后重新出现，必须人工核对并重新移除。外接库需用拥有 `BYPASSRLS` 或超级用户权限的恢复账号执行整个事务；若有行级策略限制，事务会在开头及 `FORCE ROW LEVEL SECURITY` 表（如 `device_pair_codes`）处报错并整体回滚，此时应停下核对账号。
    外接库也要做这几件：停掉服务以后导出 `revoked_access`（整行，包括目录编号 `directory_id`；没有这一列的版本不用管）和每个邮箱现在是哪个账号（`users.id`），
-   装回备份以后、启动服务以前补回去，这些账号在备份里用的邮箱也写进去，再清空 `sessions`、撤回没用过的邀请。
+   装回备份以后、启动服务以前补回去，这些账号在备份里用的邮箱也写进去，再清空 `sessions`、撤回没用过的邀请，并按下方 SQL 让 `device_pair_codes` 中仍可使用的配对码失效。
 
 <!-- restore:start -->
 ```bash
@@ -597,6 +655,8 @@ c="$r"
     $bin/createdb --maintenance-db=postgres xiongbao
     $bin/pg_restore --exit-on-error --single-transaction -d xiongbao /tmp/database.dump
     $bin/psql -d xiongbao -X -q -v ON_ERROR_STOP=1 --single-transaction <<"SQL"
+-- Abort at the start of the transaction if tenant policies would hide any rows from recovery.
+SET LOCAL row_security = off;
 CREATE TEMP TABLE kept (email text, revoked_at timestamptz, revoked_by text, directory_id text, account_id text);
 \copy kept from /tmp/revoked.tsv
 INSERT INTO kept (email, revoked_at, revoked_by, directory_id)
@@ -609,6 +669,12 @@ DO $$ BEGIN
   UPDATE revoked_access r SET directory_id = k.directory_id FROM kept k WHERE k.email = r.email;
 EXCEPTION WHEN undefined_column THEN NULL; END $$;
 DELETE FROM sessions;
+-- A code valid at backup time may have been cancelled or spent afterwards.
+-- Invalidate unused live codes before the restored service accepts any requests.
+DO $$ BEGIN
+  UPDATE device_pair_codes SET expires_at = to_timestamp(0)
+    WHERE used_at IS NULL AND expires_at > now();
+EXCEPTION WHEN undefined_table THEN NULL; END $$;
 DO $$ BEGIN
   UPDATE signup_invitations SET revoked_at = now() WHERE accepted_at IS NULL AND revoked_at IS NULL;
 EXCEPTION WHEN undefined_table THEN NULL; END $$;
@@ -661,17 +727,52 @@ docker start "$r"
 恢复以后到「设置 › 团队管理 › 成员」核对一遍。
 备份以后才同意协议的人，要再同意一次。
 
+**设备和配对码恢复核对。** 备份时已登记的设备与已消费配对记录会保留，但备份后被移除的设备会在恢复后重新出现（若该设备端仍持旧令牌且未被重新移除，仍可能连上）；备份后才新配对的设备则会失效、需要重新配对。恢复后启动前（或刚恢复后）用拥有 `BYPASSRLS` 或超级用户权限的恢复账号执行以下只读核对，并到「设置 › 我的设备」逐台核对、重新移除备份后已撤销的设备：
+
+<!-- restore-verify-devices:start -->
+```sql
+BEGIN;
+SET LOCAL row_security = off;
+SELECT
+  (SELECT count(*) FROM sessions) AS live_sessions,
+  (SELECT count(*) FROM device_pair_codes WHERE used_at IS NULL AND expires_at > now()) AS live_unused_pair_codes,
+  (SELECT count(*) FROM device_pair_codes WHERE used_at IS NOT NULL) AS spent_pair_codes,
+  (SELECT count(*) FROM registered_devices) AS restored_devices;
+SELECT id, tenant_id, device_id, name, paired_by_user_id, last_seen_at
+  FROM registered_devices
+  ORDER BY tenant_id, last_seen_at DESC NULLS LAST;
+ROLLBACK;
+```
+<!-- restore-verify-devices:end -->
+
+核对标准：`live_sessions` 为 `0`、`live_unused_pair_codes` 为 `0`；`spent_pair_codes` 与 `restored_devices` 和备份时点一致，且不存在备份后已撤销的设备。
+前提说明：`device_pair_codes` 和 `registered_devices`（含 `paired_by_user_id`、`minted_by_user_id`）自 `0000_baseline.sql`（`v0.2.17`）起存在；`SET LOCAL row_security = off;` 必须由拥有 `BYPASSRLS` 或超级用户权限的恢复账号（例如内嵌库 owner `xiongbao`）执行，若误用 `xiongbao_app` 会触发 `row-level security` 报错而不会静默返回 `0`。若更早的旧备份尚无 `device_pair_codes` 表，上述原样 SQL 会报 `device_pair_codes` 不存在，此时跳过对应子查询即可。
+
 接了熊宝账号的部署，备份比某个老用户绑定熊宝账号更早的，恢复以后他要重新绑。第 1 步起容器之前，先在 `.env.delivery` 里去掉 `PHONE_MCP_KEY`、
 把 `XIONGBAO_ACCOUNT_ONLY` 设成 `false`，等这些人用邮箱登录重新绑好，再把 `PHONE_MCP_KEY` 加回去重启。
 不先关手机入口的话，开放注册（`SIGNUP_MODE=open`）的部署上，他在手机上一派任务，服务端就会给这个熊宝账号另建一个新工作区，之后就绑不回原来的了。
 
 一定要装进**刚建的空库**，外接库也一样。对着已经跑过迁移的库用 `pg_restore`（加了 `--clean` 也不行），库里的默认授权会
-盖到每张新建的表上：审计、角色这些应用只能读或只能追加的表，会变成应用能改能删，服务端查到就拒绝启动。
+盖到每张新建的表上：审计、角色这些应用只能读或只能追加的表，会变成应用能改能删，服务端查到就拒绝启动（隔离演练中 `--clean` 实测触发 8 条报错且 ACL 摘要漂移）。
 中途出错时后面的步骤都不做，容器停着、没有启动；查清原因后把这一段**整个**再执行一遍，它会从删库重新开始。
+
+**跨集群或新实例恢复的角色与口令。** 单库 `pg_dump` 不包含集群级角色属性和口令；`0000_baseline.sql` 新建的 `xiongbao_role_writer` 默认没有口令，而内嵌库在 `/var/lib/postgresql` 下另存 `pgpassword`、`pgpassword-app`、`pgpassword-role-writer`。恢复到新集群或新容器时：
+- 内嵌库卷级搬迁必须连同这三个口令文件和 `KEY_ENCRYPTION_KEY`、`BETTER_AUTH_SECRET` 一起带走；
+- 跨集群 / 新外接库逻辑恢复后，必须在启动 API 前按第 4 节 `g7:external-roles` 重新执行 `ALTER ROLE xiongbao_app ...` 与 `ALTER ROLE xiongbao_role_writer ...` 设置独立随机口令，并核验 `rolsuper = f`、`rolbypassrls = f`（否则启动会报 `rls-role-check-unavailable` 或 `28P01` 鉴权失败）；
+- 恢复后除 `/health` 外，还必须核验 `KEY_ENCRYPTION_KEY` 能解封已有模型凭据。
 
 换成新版本的镜像启动同一个恢复出来的卷，会照常补上缺的迁移。以上备份、恢复和「升级后直接换回上一个版本」，
 每次改动迁移或镜像启动脚本时都由 `scripts/ci/release-rollback-rehearsal.sh` 用上一个发布版的真实镜像演练，
 命令就取自这一节。
+
+**全量制品切换要求。** 升级、回退与恢复**必须按 digest 切换从同一提交完整构建的镜像**，**严禁只往旧镜像里覆盖 `server/dist` 和 `app/dist`**。
+主发布镜像（仓库根目录 `Dockerfile`，由 `release.yml` 构建推送至 GHCR）用 `bun build --packages=external` 打包后端，至少 `@xiongbao/shared/*`（例如 `@xiongbao/shared/voided-work`）与 `@xiongbao/toolkit/*` 均保留为外部模块，运行时经 `node_modules/@xiongbao/*` 解析；同时版本间会同步变动 `shared/`、`toolkit/`、`server/drizzle/`、`agent-computer/src/`、启动 shims 与依赖锁。只覆盖前后端 `dist` 会在启动时直接因缺模块（如 `Cannot find module '@xiongbao/shared/voided-work'`）或迁移/源码错配而失败。
+（另注：Compose 与 Helm 外接库场景使用的是 `server/Dockerfile`，直接运行 TypeScript 源码、不含 Chromium、s6 和内嵌 PostgreSQL，同样必须按完整镜像切换，不得只替换部分目录。）
+
+**主发布单容器镜像支持的运维命令。** 仓库根目录 `Dockerfile` 在打包阶段会删除 `server/src` 与 `server/scripts` 源码，仅保留 `docker/server-shims/` 中的单行入口垫片（指向 `server/dist/*.js`）：
+- 在 `/app/server` 下可用：`scripts/migrate.ts`、`scripts/fire-routines.ts`、`scripts/cull-idle-computers.ts`、`scripts/cull-staged-attachments.ts`、`scripts/grant-admin.ts`、`scripts/check-account-only.ts`。
+- 在 `/app` 下可用：`scripts/composio-smoke.ts`（`bun run composio:smoke`）。
+- **不在**主发布单容器镜像内（需在与目标版本一致的源码检出或 `server/Dockerfile` 源码运行镜像中执行）：`server/scripts/reseal-credentials.ts`、`server/scripts/role-writer-password.ts`（单容器内嵌库启动时直接由 `docker/s6/scripts/migrate.sh` 调 `psql` 设置口令）、`server/scripts/platform-models.ts`、`server/scripts/rollback-after-baseline.ts`，以及开发/测试脚本（`model-e2e.ts`、`reset-test-database.ts`、`test-network-guard.ts`、`test-preload.ts`）。
 
 升级先备份，按第 7 节取得新版本的 digest 并校验来源，在隔离环境验证迁移；
 单容器重建时使用原命名卷和原 env-file，并带上 `--restart unless-stopped`（服务端出错退出时整个容器会停下，没有它就要等人来启动），镜像写成 `ghcr.io/canquedehuiyi-cpu/xiongbao@sha256:<新 digest>`。
@@ -687,12 +788,29 @@ Compose 把 `.env.delivery` 中的 `XIONGBAO_IMAGE` 改为同样的 digest 引�
 升级、退回或恢复之后，`/health` 正常只说明服务端起来了，它不查数据库。还要登录一次，打开一个原来的对话，再让一位员工回一句话
 （这一步会用到加密保存的模型密钥；`KEY_ENCRYPTION_KEY` 不是原来那把时，服务照常启动，到用密钥时才出错）。
 
+**从 v0.2.28 或更早的版本升级，以前设好却一直没跑的定时任务会开始跑。** 那些版本的单容器和 Compose 里没有程序到点去执行它们。
+升级后从各自的下一次时间开始，会用模型、花模型的钱；以前错过的不补。不想要的，升级前先在「工作台」的「自主工作」页关掉或删掉。
+
+每执行一次，也算进设它的那个人每月的任务数，和他在对话里交代的事算在一起。要登录的部署，每个人默认是 Free 套餐，每月 50 次：
+两件每天执行的，25 天就会用完；一件每 15 分钟执行的，半天多就会用完。用完以后，他这个月在对话里发消息也会被拒绝，到下个月才恢复。
+管理员可以在设置的「套餐与用量」页把自己换成 Pro（每月 1000 次），但不能替别人换。不用登录的单用户模式本来就是 Pro。
+
+每个人只看得到自己设的定时任务，管理员在设置的「平台管理」页能看到每个人开着几个，但不能替他关。几个人一起用的，可以先不让它们跑：
+升级前在 `.env.delivery` 里加一行 `XIONGBAO_ROUTINE_SWEEP=off` 再升级，请各人把不要的关掉或删掉，然后去掉这一行，
+用原来的卷重建一次容器（只重启不会重新读这个文件）。
+没去掉之前，所有人的定时任务到点都不会执行，「自主工作」页会写着「没有在执行这些定时任务」；这期间错过的，超过 10 分钟的不补。
+
+为这件事自己在宿主机上设过计划任务（定时运行 `fire-routines.ts`）的，可以撤掉；留着也不会重复执行。退回旧版本以后又不会自己跑了。
+
 **退回上一个版本。** 先看 CHANGELOG 里现在这个版本开头写的退回方法，再选下面一种：
 
 - **没有数据库迁移的版本**：停掉新容器，用原来的卷和 env-file 起回上一个版本的 digest（或留着的旧容器）。升级后新产生的数据都在。
 - **有数据库迁移、CHANGELOG 写明可以直接换回的版本**：做法一样。新加的表和列留在库里，旧版本不读它们，之后再升级也不会重跑迁移。
   **不要撤销迁移**：撤销会连同数据删掉新表和新列；源码里的 `scripts/rollback-after-baseline.ts` 更是撤掉 v0.2.17 以来的全部迁移，只用于回到 v0.2.16。
 - **其余的**：按上面「恢复」用升级前的备份恢复，再用上一个版本的镜像启动。备份之后产生的数据会丢。
+
+从把一台电脑上的各账号分开的版本退回更早的服务器时，已经连着的电脑照旧能用。更早的服务器不说电脑是谁的，所以退回期间不要重新连接电脑：
+每重新连接一次，文件夹、本机应用、工作文件和浏览器登录都从空的开始，原来的只是收起来，没有删除。升级时先更新设备端，再更新服务器。
 
 退回 v0.2.28 或更早的版本，停用、移除和注销了的人，他们员工的心跳、主动巡检、自己安排的跟进和「从对话中学习」会重新跑起来，会花模型的钱：旧版只在登录时看停用名单。
 停掉新版以后、启动旧版以前，执行下面这一段。恢复了账号的人，心跳、巡检和从对话中学习要自己重新打开。旧版也没有「先同意协议」这一步，没同意的人的任务照常跑。
@@ -734,6 +852,20 @@ docker run --rm -i --volumes-from "$c" --entrypoint sh "$(docker inspect --forma
 ' < stop-revoked.sql
 ```
 <!-- stop-revoked-run:end -->
+
+**从 `v0.2.28`（`0013_responsibility_event_subject`）到 `0021_directory_claims` 的回退策略约束。** 这一段共新增 8 条迁移：
+- `0014_phone_tasks`：新增两张强制行级安全表 `xiongbao_account_links`、`phone_tasks`；
+- `0015_work_signed_in_with`、`0016_account_paused_at`、`0017_standing_work_signed_in_with`：新增 `signed_in_with`、`account_paused_at`；
+- `0018_board_cards_signed_in_with`：修改 `board_cards_status`/`board_cards_claimed` 约束（增加 `paused`）并改写历史行；
+- `0019_invitations_and_consents`：新增 `signup_invitations`、`legal_acceptances`（含最小授权与强制 RLS）及 2 个触发器；
+- `0020_former_addresses`：新增 `former_addresses`、1 个触发器与历史邮箱回填；
+- `0021_directory_claims`：新增 `directory_claims`、`directory_stops`、4 个触发器与停用目录回填。
+
+凡包含上述触发器、函数、约束/表/列删除、行回填/改写或 `signed_in_with`/`account_paused_at` 等需人工执行 `stop-revoked`、`clear-origins`、重放 `revoked.tsv`、清空 `sessions` 或封堵 `/api/auth/sign-up/email` 的版本，**禁止在 `release-policy.json` 中标为 `rollbackCompatible: true` 或 `recovery: "restart-previous"`**，必须标为 `rollbackCompatible: false` 与 `recovery: "restore-backup"`（`scripts/release-manifest.ts` 与 `tests/release-policy.test.ts` 会自动校验）。
+
+**真实演练边界说明（候选头 `d86f3a92` 隔离合成演练）。**
+- **已实测**：`v0.2.28` → 候选头升级（`0014`–`0021`）、静默同点 `pg_dump -Fc` + `files.tar.gz`、截断备份原子失败、`--clean` 覆盖已迁移库 ACL 漂移、`restore-revoked` 改邮箱账号重映射、`sessions` 归零、`stop-revoked`、`clear-origins`、`credentials.ts` AES-GCM+AAD 凭据解封、跨账号撤销 `409`、恢复后启动 `v0.2.28` 与幂等再升级（环境：PG `17.12` + `pgvector`、Bun `1.4.4`、合成 `WORKSPACE_DIR`/`PROFILES_DIR`）。
+- **未覆盖（正式发布前仍需单独验收）**：GHCR 正式单容器镜像（`s6` + **PG 16**）与 `workspace` 文件属主 `uid:gid` 恢复、Kubernetes/Helm/PVC 快照编排、WAL/PITR 连续归档、`reseal-credentials.ts` 密钥轮换、真实桌面/浏览器 profile 运行时、外部模型/OAuth/SCIM/熊宝 AIGC 联调，以及待人工补齐的法律材料、备案号与签名。
 
 接了熊宝账号的部署，有老用户的熊宝账号断开着的，**停掉新版以前**还有两步要做，见 [phone-tasks.md](phone-tasks.md#账号注销或停用后马上生效)。
 
@@ -797,13 +929,13 @@ docker exec -it xiongbao-local sh -c \
 
 外接库用第 4 节 `.env.migration` 里的 owner 串连接。
 
-**第一步：停用 0207 的停用触发器。** 这一步单独做，与第二步的数据回滚无关，换回旧镜像时就做。下面这段先自动核对这张表上除了作废离任管理员邀请的那个（迁移 0019 建的，留着），只有 0207 建的一个触发器，多出别的就报错停下，不会停用任何东西；核对通过才停用：
+**第一步：停用 0207 的停用触发器。** 这一步单独做，与第二步的数据回滚无关，换回旧镜像时就做。下面这段先自动核对：除了作废离任管理员邀请的（迁移 0019 建的）和作废离任管理员核实结论的（迁移 0021 建的）那两个，这张表上只有 0207 建的一个触发器，多出别的就报错停下，不会停用任何东西；核对通过才停用。那两个留着，旧代码运行期间照样有用：
 
 ```sql
 DO $$
 DECLARE
   hand_over text[] := ARRAY(SELECT tgname::text FROM pg_trigger WHERE tgrelid = 'public.revoked_access'::regclass
-    AND NOT tgisinternal AND tgname <> 'xiongbao_invitations_leave_with_inviter');
+    AND NOT tgisinternal AND tgname NOT IN ('xiongbao_invitations_leave_with_inviter', 'xiongbao_directory_answers_leave'));
 BEGIN
   IF cardinality(hand_over) <> 1 THEN
     RAISE EXCEPTION 'public.revoked_access 上要停用的触发器不是恰好一个，先查清楚再停用';
@@ -1016,6 +1148,7 @@ docker logs xiongbao-local
 
 根 CI 镜像测试：启动 60 秒内 health 200；capabilities 200 / selfHostBanner=false；
 日志无 rls-not-enforced（同时拒绝 role-check-unavailable）；HTML、主 JS 含品牌且无推广字面量；
+设一个马上到点的定时任务，容器自己执行、只执行一次；
 两个口令文件 600；app 角色 f/f，固定密码不能登录；显式 owner 串的容器必须退出非零。
 同时验证强制终止后复用原卷保留数据和口令、旧卷补齐 app 口令，以及登录模式下
 两人注册、私有员工跨租户读取 404、Free 档第三位员工 402；不发送模型请求。

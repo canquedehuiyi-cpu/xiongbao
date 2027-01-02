@@ -1,8 +1,14 @@
 import { afterAll, afterEach, beforeAll, expect, test } from "bun:test";
 import { GlobalRegistrator } from "@happy-dom/global-registrator";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { cleanup, render } from "@testing-library/react";
+import { cleanup, fireEvent, render } from "@testing-library/react";
+import {
+  APPROVAL_ACCESS_REVOKED,
+  VOIDED_REASON,
+  VOIDED_STEP,
+} from "@xiongbao/shared/voided-work";
 import { InlineApproval } from "@/components/approvals/inline-approval";
+import { networkOf } from "./network";
 import { settleReactWork } from "./settle-react-work";
 
 /*
@@ -69,6 +75,20 @@ function serving() {
           request("always", "approved", "allow_always", "a.txt"),
           request("conversation", "consumed", "allow_conversation", "b.txt"),
           request("waiting", "pending", null, "c.txt"),
+          // 账号停用时还没答的，和答了还没做的。
+          {
+            ...request("voided", "completed", null, "d.txt"),
+            result: { error: VOIDED_REASON },
+          },
+          {
+            ...request("voided-allowed", "completed", "allow_once", "e.txt"),
+            result: { error: VOIDED_REASON },
+          },
+          // 答了还没做，停用期间就轮到了它。
+          {
+            ...request("met-while-out", "completed", "allow_once", "f.txt"),
+            result: { error: APPROVAL_ACCESS_REVOKED },
+          },
         ],
       });
     return Response.json({ error: "not served" }, { status: 404 });
@@ -130,6 +150,26 @@ test("a rejected step keeps only its own tool line after a reload, no outcome li
   ).toBeDefined();
 });
 
+test("allowed with no network, it says so at once, and is not sent once there is one, whatever page they are on by then", async () => {
+  serving();
+  const network = networkOf(global.fetch);
+  global.fetch = network.fetch;
+  try {
+    const view = drawFresh("call-waiting");
+    const allow = await view.findByRole("button", { name: "允许一次" });
+    await network.goes();
+    fireEvent.click(allow);
+    expect((await view.findByRole("alert")).textContent).toContain(
+      "没有连上服务器，什么都没有改。请看一下网络，再试一次。",
+    );
+    expect(allow).toHaveProperty("disabled", false);
+    await network.isBack();
+    expect(network.posts).toEqual([]);
+  } finally {
+    await network.restore();
+  }
+});
+
 test("the standing answers name where they hold", async () => {
   serving();
   let view = drawFresh("call-always");
@@ -141,6 +181,22 @@ test("the standing answers name where they hold", async () => {
   expect(
     await view.findByText("已在这段对话里都允许：保存文件 b.txt"),
   ).toBeDefined();
+});
+
+test("账号停用时还没办的：写已作废和怎么办，批准过的也不写「已允许」", async () => {
+  serving();
+  for (const [call, path] of [
+    ["call-voided", "d.txt"],
+    ["call-voided-allowed", "e.txt"],
+    ["call-met-while-out", "f.txt"],
+  ] as const) {
+    const view = drawFresh(call);
+    expect(await view.findByText(`已作废：保存文件 ${path}`)).toBeDefined();
+    expect(view.getByText(VOIDED_STEP)).toBeDefined();
+    expect(view.queryByText(/已允许/)).toBeNull();
+    expect(view.queryByRole("button")).toBeNull();
+    cleanup();
+  }
 });
 
 test("a request still waiting draws the card, not an outcome", async () => {

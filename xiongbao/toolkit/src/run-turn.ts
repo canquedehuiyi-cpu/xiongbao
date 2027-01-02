@@ -53,9 +53,14 @@ import type {
   BaseEvent,
   Message,
   RunAgentInput,
+  ToolCall,
 } from "@ag-ui/client";
 import { EventType } from "@ag-ui/client";
-import { NOT_RUN_WHILE_WAITING } from "@xiongbao/shared/approval-outcomes";
+import {
+  NO_ANSWER_YET,
+  NOT_RUN_WHILE_WAITING,
+  saysNothingOfTheStep,
+} from "@xiongbao/shared/approval-outcomes";
 import { NOT_SHOWN } from "@xiongbao/shared/component-markers";
 import { frameFiring } from "@xiongbao/shared/routine-firing";
 import {
@@ -74,7 +79,11 @@ import {
   isHeadlessWaitingEvent,
   stopSignal,
 } from "./headless-tools";
-import { sanitizeSeededHistory } from "./history-sanitize";
+import {
+  callsWithoutResult,
+  sanitizeSeededHistory,
+  withAnswersInPlace,
+} from "./history-sanitize";
 import type { AuditInitiator } from "./initiator";
 import { keepLease } from "./lease";
 import { TURN_LIMITS } from "./limits";
@@ -193,6 +202,8 @@ export type TurnRunner = (input: {
    * is not a failure to try again -- they stopped it.
    */
   stopped?: true;
+  /** Its person's access was asked about as it said its last word, and was there: gone since, it is done. */
+  inTime?: true;
 }>;
 
 /** A display component the Bot drew in a turn and the server allowed, with the props it drew. */
@@ -229,6 +240,14 @@ export type IntelligenceLike = {
     threadId: string;
     userId: string;
   }): Promise<{ messages: ThreadHistoryMessage[] }>;
+  /**
+   * 对话里没有结果的那几步，问过本人的，各自该怎么答：还没定的为 null，没问过的不在里面。没有审批的部署不给。
+   */
+  stepAnswers?(params: {
+    threadId: string;
+    userId: string;
+    calls: readonly string[];
+  }): Promise<ReadonlyMap<string, string | null>>;
   ɵacquireThreadLock(params: {
     threadId: string;
     runId: string;
@@ -417,10 +436,137 @@ export function turnMessages(input: {
         ];
   return {
     messages,
+    // 「还没有结果」不算这一轮说的话，不必存。本机的存储不看这一份，照样会存下它：它让位给真正的答案，不顶掉什么。
     persistedInputMessages: messages.filter(
-      (message) => !historicIds.has(message.id),
+      (message) =>
+        !historicIds.has(message.id) && message.content !== NO_ANSWER_YET,
     ),
   };
+}
+
+/** 一步的参数写完整了没有：停下时流一断，后面那一步可能只写了一半。有结果的不用问，它已经做了。 */
+function wholeCall({ function: { arguments: args } }: ToolCall): boolean {
+  try {
+    JSON.parse(args);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * 停下时的那一份，加上同一口气里别的步骤，和存着的对话里已经有的结果。
+ *
+ * 内置员工同时做一口气要的几步。要问本人的那一步停下时，那一份只到它自己为止：排在它后面的步骤不在里面，旁边不用
+ * 问的已经做完了，结果也不在里面。这些都在存着的对话里。不带上，员工就以为没有做过，再做一遍。
+ */
+function withStoredSteps(
+  { messages, toolCallId }: { messages: Message[]; toolCallId: string },
+  stored: readonly Message[],
+): Message[] {
+  const callsOf = (message: Message): ToolCall[] =>
+    message.role === "assistant" ? (message.toolCalls ?? []) : [];
+  const has = (message: Message) =>
+    callsOf(message).some(({ id }) => id === toolCallId);
+  const known = new Set(messages.flatMap(callsOf).map(({ id }) => id));
+  const done = new Map<string, Message>();
+  for (const message of stored)
+    if (
+      message.role === "tool" &&
+      !saysNothingOfTheStep(message.content) &&
+      !done.has(message.toolCallId)
+    )
+      done.set(message.toolCallId, message);
+  const beside = stored
+    .filter(has)
+    .flatMap(callsOf)
+    .filter(
+      (call) => !known.has(call.id) && (done.has(call.id) || wholeCall(call)),
+    );
+  const whole = beside.length
+    ? messages.map((message) =>
+        has(message)
+          ? ({
+              ...message,
+              toolCalls: [...callsOf(message), ...beside],
+            } as Message)
+          : message,
+      )
+    : messages;
+  const results = callsWithoutResult(whole).flatMap(
+    (id) => (id !== toolCallId && done.get(id)) || [],
+  );
+  return results.length ? [...whole, ...results] : whole;
+}
+
+/** `context` 里 {@link SinceTheStop} 那一段的名字。后面跟着从哪一步停下算起（工具调用 id）。 */
+const SINCE_THE_STOP =
+  "Said and done in this conversation since the step that waited";
+
+export const isSinceTheStop = ({ description }: { description: string }) =>
+  description.startsWith(SINCE_THE_STOP);
+
+/**
+ * 从哪一步停下算起。接着说的那一轮又停下来等本人，快照里带着上一次说的那一段：从那一段算起的地方重新算，原来那一段换掉。
+ * 接着往后添的话，前一段说「还在等」的一步后来做完了，两段就对不上。
+ */
+function firstStop({
+  context,
+  toolCallId,
+}: {
+  context: RunAgentInput["context"];
+  toolCallId: string;
+}): string {
+  const told = context.find(isSinceTheStop)?.description;
+  return told?.slice(SINCE_THE_STOP.length + 2, -1) || toolCallId;
+}
+
+/**
+ * 停在 `toolCallId` 以后又存进这段对话的：本人接着说的话、员工另一轮做过的事。这一轮手上的 `messages` 里有的不算，那几步
+ * 自己的结果也不算，它们由 `withStoredSteps` 带进来。存着的对话里找不到停在哪里，就从两边都有的最后一条算起。
+ */
+function storedSince(
+  { messages, toolCallId }: { messages: Message[]; toolCallId: string },
+  stored: readonly Message[],
+): Message[] {
+  const callsOf = (message: Message): string[] =>
+    message.role === "assistant"
+      ? (message.toolCalls ?? []).map(({ id }) => id)
+      : [];
+  const ids = new Set(messages.map(({ id }) => id));
+  const calls = new Set([toolCallId, ...messages.flatMap(callsOf)]);
+  const asked = stored.findLastIndex((message) =>
+    callsOf(message).includes(toolCallId),
+  );
+  const stop =
+    asked === -1 ? stored.findLastIndex(({ id }) => ids.has(id)) : asked;
+  if (stop === -1) return [];
+  return stored
+    .slice(stop + 1)
+    .filter(
+      (message) =>
+        !ids.has(message.id) &&
+        !(message.role === "tool" && calls.has(message.toolCallId)),
+    );
+}
+
+/** `messages`，每一步的结果都在它的位置上；没有结果的，问 `ask`（`withAnswersInPlace`）。问不到就叫员工别重复，这一轮照跑。 */
+async function withStepAnswers(
+  messages: Message[],
+  settling: string | undefined,
+  ask: (
+    calls: readonly string[],
+  ) => Promise<ReadonlyMap<string, string | null>> | undefined,
+): Promise<Message[]> {
+  const calls = callsWithoutResult(messages).filter((id) => id !== settling);
+  let known: ReadonlyMap<string, string | null> | undefined;
+  try {
+    if (calls.length) known = await ask(calls);
+  } catch (error) {
+    console.error("could not look up the answers of earlier steps", error);
+    known = new Map(calls.map((id) => [id, null]));
+  }
+  return withAnswersInPlace(messages, known);
 }
 
 /**
@@ -434,6 +580,7 @@ export function turnMessages(input: {
  * goes on, waited for them for ever: the person's decision reached it and it said nothing.
  *
  * A step that was answered before the turn stopped keeps its answer; only a step with none gets this.
+ * 内置员工是同时做的：旁边做完了的，结果先由 `withStoredSteps` 带进来，到这里还没有的才是真没做。
  */
 function notRunBeside(
   continuation: NonNullable<Parameters<TurnRunner>[0]["continuation"]>,
@@ -461,6 +608,23 @@ function notRunBeside(
     }));
 }
 
+/**
+ * 停下以后这段对话里又说过、做过的（`since`），写成给员工看的一段话。没有什么可说的，就不说。
+ *
+ * 接着说的那一轮读的是停下时的那一份。等本人批准的时候，对话没有停：本人可能先让员工把别的做了，同一条消息里另一步批准
+ * 以后也可能接着做完了剩下的。不说这些，员工会把做过的再做一遍，也不知道本人后来改了主意。
+ *
+ * 放在 `context` 里，不放进消息：员工这边有好几处按「本人最后一句话以后」算这一轮（交付、计划、步数），那条线不能动；
+ * 它也不是谁说的话，不存进对话。又停下来等批准，再接着说时从头一次停下的地方重新写（`firstStop`）。
+ */
+export type SinceTheStop = (told: {
+  since: Message[];
+  /** 存着的整段对话，`since` 是它的后一截。 */
+  stored: readonly Message[];
+  /** 这一轮停在哪一步：工具名。 */
+  stoppedAt: string;
+}) => string | undefined;
+
 /** The run's input: this run's id, the conversation, the tools it is offered, and any resume. */
 /**
  * The `forwardedProps` key a headless turn names the skill the person picked under. The server's
@@ -476,10 +640,20 @@ export function turnInput(input: {
   state: unknown;
   tools: readonly HeadlessTool[];
   continuation?: Parameters<TurnRunner>[0]["continuation"];
+  /** What is said of the conversation since the turn stopped, instead of what was said before. See {@link SinceTheStop}. */
+  since?: RunAgentInput["context"][number];
   skill?: string;
 }): RunAgentInput {
-  const { threadId, runId, messages, state, tools, continuation, skill } =
-    input;
+  const {
+    threadId,
+    runId,
+    messages,
+    state,
+    tools,
+    continuation,
+    since,
+    skill,
+  } = input;
   const carried = continuation?.snapshot.forwardedProps;
   return {
     threadId,
@@ -487,7 +661,14 @@ export function turnInput(input: {
     messages,
     state,
     tools: tools.filter((tool) => !tool.hidden).map((tool) => tool.definition),
-    context: continuation?.snapshot.context ?? [],
+    context: since
+      ? [
+          ...(continuation?.snapshot.context ?? []).filter(
+            (entry) => !isSinceTheStop(entry),
+          ),
+          since,
+        ]
+      : (continuation?.snapshot.context ?? []),
     // An approval's resume carries what the run it continues was sent, the picked skill with it.
     forwardedProps: skill
       ? {
@@ -726,21 +907,62 @@ export function settle(evidence: TurnEvidence): TurnOutcome {
  * turn completed, with an empty reply.
  */
 /**
- * Whether a turn that failed had asked for a tool first, keyed by the error it failed with.
+ * The tools a turn that failed had asked for first, keyed by the error it failed with.
  *
  * A failure before any tool was asked for did nothing anywhere, so its work can be done again from
- * the start; after one, doing it again may do that thing twice. Read with {@link askedForAToolBefore}.
+ * the start; after one, doing it again may do that thing twice. Read with {@link askedForAToolBefore}
+ * and {@link toolsAskedBefore}.
  */
-const toolsBeforeFailure = new WeakMap<object, boolean>();
+const toolsBeforeFailure = new WeakMap<object, readonly AskedTool[]>();
+/** The run a turn that failed was, by the error it failed with. */
+const runBeforeFailure = new WeakMap<object, string>();
+
+/** The run that ended in `error`: none for an error no turn recorded, as of one that never ran. */
+export function runThatFailed(error: unknown): string | undefined {
+  return typeof error === "object" && error !== null
+    ? runBeforeFailure.get(error)
+    : undefined;
+}
+
+/** A tool a turn asked for, and what it answered: no `result` for one that never did. */
+export type AskedTool = { name: string; result?: string };
+
+/** Which tools the turn that failed with `error` had asked for: none for an error no turn recorded. */
+export function toolsAskedBefore(error: unknown): readonly AskedTool[] {
+  return typeof error === "object" && error !== null
+    ? (toolsBeforeFailure.get(error) ?? [])
+    : [];
+}
+
+/** The tools asked for in these messages, in order. A result whose call is not among them has no name. */
+function toolsAskedIn(messages: readonly Message[]): AskedTool[] {
+  const asked = new Map<string, AskedTool>();
+  for (const message of messages) {
+    if (message.role === "assistant")
+      for (const call of message.toolCalls ?? [])
+        asked.set(call.id, { name: call.function.name });
+    if (message.role === "tool")
+      asked.set(message.toolCallId, {
+        name: asked.get(message.toolCallId)?.name ?? "",
+        result:
+          typeof message.content === "string"
+            ? message.content
+            : JSON.stringify(message.content),
+      });
+  }
+  return [...asked.values()];
+}
 
 /**
  * Whether the turn that failed with `error` had asked for a tool before it did: `undefined` for an
  * error no turn recorded, which a caller treats as "it may have".
  */
 export function askedForAToolBefore(error: unknown): boolean | undefined {
-  return typeof error === "object" && error !== null
-    ? toolsBeforeFailure.get(error)
-    : undefined;
+  const tools =
+    typeof error === "object" && error !== null
+      ? toolsBeforeFailure.get(error)
+      : undefined;
+  return tools && tools.length > 0;
 }
 
 export class EmptyTurnError extends Error {
@@ -815,6 +1037,8 @@ export function createTurnRunner(options: {
   components?: ComponentCatalog;
   /** How long one headless turn may take before it is stopped. */
   turnTimeoutMs?: number;
+  /** Whether the run ends itself when its time is up (an external employee's work): then this clock does not. */
+  timedByItself?: (runId: string) => boolean;
   /** How many rounds of headless tool calls it may take (`TURN_LIMITS.toolSegments` when not said). */
   maxToolSegments?: number;
   /**
@@ -843,10 +1067,13 @@ export function createTurnRunner(options: {
   /**
    * Whether a tool result is the turn's hand-in (for the server, an accepted `deliver_task`). A turn
    * that made one and then said nothing completed with an empty reply: it answered by handing in,
-   * and the agent may well have been stopped right after on purpose. Absent, a turn that said
-   * nothing is always {@link EmptyTurnError}.
+   * and the agent may well have been stopped right after on purpose. Nor is one called off after it
+   * reported as cancelled: it answered, with what it had said by then. Absent, a turn that said nothing
+   * is always {@link EmptyTurnError}.
    */
   handedIn?: (toolName: string, result: string) => boolean;
+  /** Absent, a carried-on turn is told nothing of what happened since it stopped. */
+  sinceTheStop?: SinceTheStop;
   /**
    * Looks at the whole stream of a turn that runs tools between the model's steps. The model's steps
    * are separate runs of the agent and the tools run between them, outside any one step's stream, so
@@ -864,6 +1091,7 @@ export function createTurnRunner(options: {
     admission,
     buildAgentFor,
     toolsForTurn,
+    sinceTheStop,
     components,
     turnTimeoutMs: lightTurnTimeoutMs = TURN_LIMITS.turnTimeoutMs,
     maxToolSegments: lightMaxToolSegments = TURN_LIMITS.toolSegments,
@@ -877,6 +1105,7 @@ export function createTurnRunner(options: {
     scope,
     observeTurn,
     handedIn,
+    timedByItself,
   } = options;
 
   /*
@@ -907,7 +1136,13 @@ export function createTurnRunner(options: {
     const { runRef, tenantId } = hostTurn;
     if (signal?.aborted) throw new Error("The headless turn was cancelled.");
     // A paused Bot or a refused capability throws here; a pause mid-turn aborts the returned signal.
-    signal = await admission({ ownerUserId, agentId, threadId, signal });
+    signal = await admission({
+      ownerUserId,
+      agentId,
+      threadId,
+      ...(suppliedRunId ? { runId: suppliedRunId } : {}),
+      signal,
+    });
     if (continuation && continuation.snapshot.threadId !== threadId)
       throw new Error(
         "The interrupted conversation does not match this thread.",
@@ -962,7 +1197,39 @@ export function createTurnRunner(options: {
       { messages: [] as ThreadHistoryMessage[] },
     );
 
-    const seeded = sanitizeSeededHistory(history.messages.map(toAgentMessage));
+    /*
+     * 接着说的那一轮读的是停下时的那一份，别的轮次读存着的对话。里面没有结果的那几步，先问问服务器知不知道：
+     * 批准了、做成了，结果却没进对话的，照真的说；还没做完的，叫员工别重复。正接着的这一步自己带着结果。
+     */
+    const stored = history.messages.map(toAgentMessage);
+    const stepAnswers = (calls: readonly string[]) =>
+      intelligence.stepAnswers?.({ threadId, userId: ownerUserId, calls });
+    const known = continuation
+      ? withStoredSteps(continuation.snapshot, stored)
+      : stored;
+    const recalled = await withStepAnswers(
+      known,
+      continuation?.snapshot.toolCallId,
+      stepAnswers,
+    );
+    const stop = continuation && firstStop(continuation.snapshot);
+    const later =
+      stop && sinceTheStop
+        ? storedSince({ messages: known, toolCallId: stop }, stored)
+        : [];
+    const told =
+      continuation && later.length > 0
+        ? sinceTheStop?.({
+            since: await withStepAnswers(later, undefined, stepAnswers),
+            stored,
+            stoppedAt: continuation.snapshot.toolName,
+          })
+        : undefined;
+    const since = told && {
+      description: `${SINCE_THE_STOP} (${stop})`,
+      value: told,
+    };
+    const seeded = continuation ? [] : sanitizeSeededHistory(recalled);
     /*
      * This turn's own message — and the ONLY message that is framed. See {@link frameFiring} for the
      * firing it did nothing on. The seeded history above is untouched, which is what keeps a previous
@@ -979,7 +1246,14 @@ export function createTurnRunner(options: {
       seeded,
       historicIds: new Set(history.messages.map((message) => message.id)),
       turn,
-      ...(continuation ? { continuation } : {}),
+      ...(continuation
+        ? {
+            continuation: {
+              ...continuation,
+              snapshot: { ...continuation.snapshot, messages: recalled },
+            },
+          }
+        : {}),
     });
 
     /*
@@ -1079,6 +1353,7 @@ export function createTurnRunner(options: {
       state: agent.state,
       tools: headlessTools,
       ...(continuation ? { continuation } : {}),
+      ...(since ? { since } : {}),
       ...(skill ? { skill } : {}),
     });
 
@@ -1154,6 +1429,9 @@ export function createTurnRunner(options: {
      */
     let stopPromise: Promise<boolean | undefined> | undefined;
     let cancelTurn: (() => void) | undefined;
+    const calledOffError = new Error("The headless turn was cancelled.");
+    /** The run has closed its stream, however it ended. */
+    let closed: Promise<unknown> | undefined;
 
     /** Stop this exact run, both ends: the agent's own abort and the runner's stop flag. */
     const stopTurn = () => {
@@ -1191,7 +1469,7 @@ export function createTurnRunner(options: {
       const cancelled = new Promise<never>((_resolve, reject) => {
         cancelTurn = () => {
           stopTurn();
-          reject(new Error("The headless turn was cancelled."));
+          reject(calledOffError);
         };
         signal?.addEventListener("abort", cancelTurn, { once: true });
         if (signal?.aborted) cancelTurn();
@@ -1266,6 +1544,7 @@ export function createTurnRunner(options: {
       const timeout = new Promise<never>((_resolve, reject) => {
         const stopAfter = (ms: number) => {
           deadline = setTimeout(() => {
+            if (timedByItself?.(runId)) return;
             // Only waiting for a person: that is put on record, and the turn ends by itself.
             if (asking > 0 && !timeUp.signal.aborted) {
               timeUp.abort();
@@ -1294,9 +1573,32 @@ export function createTurnRunner(options: {
         stopAfter(turnTimeoutMs);
       });
 
+      closed = completed.catch(() => undefined);
       await Promise.race([completed, timeout, cancelled]);
     } catch (error) {
       failed = { error };
+      /*
+       * Called off with its hand-in accepted: what it was asked for is done, and only a closing word is
+       * missing. Reported as cancelled, it would be done a second time. The host says in `answered` whether
+       * that stands, once the run has closed.
+       */
+      if (
+        error === calledOffError &&
+        handedInDuring(agent.messages, handedIn)
+      ) {
+        let late: ReturnType<typeof setTimeout> | undefined;
+        failed = await Promise.race([
+          closed?.then(() => undefined),
+          new Promise<{ error: unknown }>((resolve) => {
+            late = setTimeout(
+              () => resolve({ error }),
+              // What it left on the computer is listed after the stop, as in `giveUp`.
+              abortGraceMs + (observeTurn ? observeGraceMs : 0),
+            );
+          }),
+        ]);
+        clearTimeout(late);
+      }
     } finally {
       /*
        * THE SINGLE MOST IMPORTANT LINES IN THIS FILE, on every exit path — success, a thrown run, the
@@ -1331,27 +1633,31 @@ export function createTurnRunner(options: {
       componentNames: components?.names ?? new Set(),
       ...(handedIn ? { handedIn, conversation: [...agent.messages] } : {}),
     });
-    if (
-      outcome.kind === "failed" &&
-      typeof outcome.error === "object" &&
-      outcome.error !== null
-    )
-      toolsBeforeFailure.set(
-        outcome.error,
-        added.some(
-          (message) =>
-            message.role === "tool" ||
-            (message.role === "assistant" &&
-              (message.toolCalls?.length ?? 0) > 0),
-        ),
-      );
-    const reply = await conclude(outcome, stopPromise, turnTimeoutMs);
+    const asked = toolsAskedIn(added);
+    const reply = await conclude(outcome, stopPromise, turnTimeoutMs).catch(
+      (error: unknown) => {
+        if (typeof error === "object" && error !== null)
+          runBeforeFailure.set(error, runId);
+        // One that ended without a word or ran out of time is only recorded for having asked.
+        if (
+          typeof error === "object" &&
+          error !== null &&
+          (asked.length > 0 || outcome.kind === "failed")
+        )
+          toolsBeforeFailure.set(error, asked);
+        throw error;
+      },
+    );
     /*
      * Only here, once the turn has answered: a refused, failed or waiting turn did not finish on any
      * model and handed nothing over, so the host hears of none of them.
      */
     if (!answered) return reply;
-    const { attachments, stopped: short } = await answered({
+    const {
+      attachments,
+      stopped: short,
+      inTime,
+    } = await answered({
       ownerUserId,
       agentId,
       threadId,
@@ -1365,6 +1671,7 @@ export function createTurnRunner(options: {
       ...reply,
       ...(attachments && attachments.length > 0 ? { attachments } : {}),
       ...(short ? { stopped: true as const } : {}),
+      ...(inTime ? { inTime } : {}),
     };
   };
 

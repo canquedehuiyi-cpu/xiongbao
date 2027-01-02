@@ -20,8 +20,8 @@ import {
 } from "@/lib/autonomous/queries";
 import { routineKeys } from "@/lib/routines/queries";
 import { Route as AutonomousRoute } from "@/routes/_authed/_app/autonomous";
-import { settleReactWork } from "./settle-react-work";
 import { editRoute } from "./route-sandbox";
+import { settleReactWork } from "./settle-react-work";
 
 /**
  * Spec C1's 启停开关 on 自主工作 for responsibilities and proactive check-ins.

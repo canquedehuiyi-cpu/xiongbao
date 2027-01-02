@@ -34,10 +34,11 @@ export function createDeliveryStore(database: Database) {
     kind: string,
     key: string,
     runAt?: Date,
+    payload: Record<string, unknown> = {},
   ) {
     await db
       .insert(workItems)
-      .values({ kind, key, payload: {}, ...(runAt ? { runAt } : {}) })
+      .values({ kind, key, payload, ...(runAt ? { runAt } : {}) })
       .onConflictDoNothing();
     await db.execute(sql`select pg_notify('xiongbao_work_offered', ${kind})`);
   }
@@ -503,7 +504,10 @@ export function createDeliveryStore(database: Database) {
           .onConflictDoNothing()
           .returning();
         if (!row) return { queued: false };
-        await enqueue(tx, "delivery.inbound", row.id);
+        // The conversation's messages are done in the order they came (`line.ts`).
+        await enqueue(tx, "delivery.inbound", row.id, undefined, {
+          threadId: row.threadId,
+        });
         return { queued: true, id: row.id };
       });
     },
@@ -518,13 +522,35 @@ export function createDeliveryStore(database: Database) {
         .where(eq(deliveryInbox.id, id));
     },
     /**
+     * A row goes on from the state it was read in. False when it is in another by now: one voided meanwhile
+     * (`tenant/void-waiting.ts`) stays closed and keeps its reason.
+     */
+    async moveInbox(
+      read: { id: string; state: DeliveryState },
+      state: DeliveryState,
+      error: string | null = null,
+    ) {
+      const moved = await database
+        .update(deliveryInbox)
+        .set({ state, error })
+        .where(
+          and(
+            eq(deliveryInbox.id, read.id),
+            eq(deliveryInbox.state, read.state),
+          ),
+        )
+        .returning({ id: deliveryInbox.id });
+      return moved.length > 0;
+    },
+    /**
      * 这个绑定上停着等人处理（`accepted`）的入站行一起置终态：回复交出去了，或者交不出去。连发合并的一轮带着
-     * 好几行，一条语句一起改；正在跑的行（`running`）不碰。
+     * 好几行，一条语句一起改；正在跑的行（`running`）不碰。`ids`：说得出是哪一轮的，只收那一轮的几行，别的还在等。
      */
     async closeWaitingInbox(
       bindingId: string,
       state: DeliveryState,
       error: string | null = null,
+      ids?: readonly string[],
     ) {
       await database
         .update(deliveryInbox)
@@ -533,6 +559,7 @@ export function createDeliveryStore(database: Database) {
           and(
             eq(deliveryInbox.bindingId, bindingId),
             eq(deliveryInbox.state, "accepted"),
+            ...(ids ? [inArray(deliveryInbox.id, [...ids])] : []),
           ),
         );
     },
@@ -607,6 +634,15 @@ export function createDeliveryStore(database: Database) {
         .update(deliveryOutbox)
         .set({ state, error, ...(providerId ? { providerId } : {}) })
         .where(eq(deliveryOutbox.id, id));
+    },
+    /** Refuse one still waiting to go out. One ended meanwhile keeps what was said of it. */
+    async refuseOutbox(id: string, error: string) {
+      await database
+        .update(deliveryOutbox)
+        .set({ state: "failed", error })
+        .where(
+          and(eq(deliveryOutbox.id, id), eq(deliveryOutbox.state, "queued")),
+        );
     },
     async offerReceipt(id: string) {
       await enqueue(

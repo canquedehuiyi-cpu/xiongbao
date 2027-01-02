@@ -1,6 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
 import { Button } from "@/components/ui/button";
+import { atOnce } from "@/lib/at-once";
 import { currentUserQueryOptions } from "@/lib/auth/queries";
 import {
   type AppAccessRequest,
@@ -38,11 +39,11 @@ function AdminAccessRequests() {
     return cache.invalidateQueries({ queryKey: pluginKeys.all });
   };
   const approve = useMutation({
-    mutationFn: approveAccessRequest,
+    ...atOnce(approveAccessRequest),
     onSettled: (data, error, id) => settle(id)(data, error),
   });
   const dismiss = useMutation({
-    mutationFn: dismissAccessRequest,
+    ...atOnce(dismissAccessRequest),
     onSettled: (data, error, id) => settle(id)(data, error),
   });
   const busy = approve.isPending || dismiss.isPending;

@@ -21,6 +21,9 @@ import { asPlatform, isPersonTenant, runAsTenant } from "../../tenant/context";
 export const EXTERNAL_UNATTENDED_REFUSAL =
   "外部员工现在只接有人发起的活（单聊、群里 @、别人转给它）和试运行的长期职责，例行任务、主动工作和定时唤醒还不能交给它。";
 
+/** Why it is not made public, shared or published to the team, in the words the screens show. */
+export const EXTERNAL_HIRER_ONLY = "外部员工只归招它的人，不能公开或分享。";
+
 /** Why an external employee's goal stays on trial, in the words the screens show. */
 export const EXTERNAL_GOAL_TRIAL_ONLY =
   "外部员工的长期职责目前只能试运行：它只读不动手，把本来要做的列在结果里。";

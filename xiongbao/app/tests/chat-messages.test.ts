@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import type { Message, ToolCall } from "@ag-ui/core";
+import { NO_ANSWER_YET } from "@xiongbao/shared/approval-outcomes";
 import { toVisibleChatItems } from "../src/components/channels/chat-messages";
 
 /**
@@ -1050,3 +1051,37 @@ describe("what a sent attachment is drawn as", () => {
     }
   });
 });
+
+test.each(["", '{"waiting":true}', NO_ANSWER_YET])(
+  "a step's real answer is drawn whatever says nothing of it comes after: %p",
+  (empty) => {
+    const call: ToolCall = {
+      id: "c1",
+      type: "function",
+      function: { name: "computer_write_file", arguments: "{}" },
+    };
+    const answer = (id: string, content: string): Message => ({
+      id,
+      role: "tool",
+      toolCallId: "c1",
+      content,
+    });
+    const asked: Message = {
+      id: "a1",
+      role: "assistant",
+      content: "",
+      toolCalls: [call],
+    };
+    const drawn = (messages: Message[]) =>
+      toVisibleChatItems(messages).flatMap((item) =>
+        item.kind === "tool" ? [item.result] : [],
+      );
+    expect(drawn([asked, answer("t1", "real"), answer("t2", empty)])).toEqual([
+      "real",
+    ]);
+    expect(drawn([asked, answer("t1", empty), answer("t2", "real")])).toEqual([
+      "real",
+    ]);
+    expect(drawn([asked, answer("t1", empty)])).toEqual([empty]);
+  },
+);

@@ -51,8 +51,9 @@ import { placeDeliveryEvent } from "@/lib/tasks/delivery-chat";
 import { queryClient } from "@/query-client";
 import { Route as ApprovalsRoute } from "@/routes/_authed/_app/approvals";
 import { speakerOf } from "@/skins/xiongbao/message-list";
-import { settleReactWork } from "./settle-react-work";
+import { networkOf } from "./network";
 import { editRoute } from "./route-sandbox";
+import { settleReactWork } from "./settle-react-work";
 
 type Sent = { url: string; method: string; body: unknown };
 const sent: Sent[] = [];
@@ -633,6 +634,28 @@ describe("中断卡", () => {
     expect(resent).toHaveLength(1);
   });
 
+  test("a turn cut by a suspended account does not ask for the computer to be turned on", async () => {
+    const tracker = createAcpCardTracker();
+    feed(tracker, "run-1", [
+      {
+        name: "acp.interrupted",
+        value: { turnId: "turn-1", prompt: "修 401", reason: "suspended" },
+        upto: 3,
+      },
+    ]);
+    const view = drawTranscript({
+      cards: tracker.cards(),
+      onResend: async () => undefined,
+    });
+    const card = within(
+      await view.findByRole("region", { name: "这件活中断了" }),
+    );
+    expect(
+      card.getByText("账号恢复以后不会自己接着做，可以重新派。"),
+    ).toBeTruthy();
+    expect(card.queryByText(/电脑/)).toBeNull();
+  });
+
   test("a resend that could not go out says why and can be tried again", async () => {
     const tracker = createAcpCardTracker();
     feed(tracker, "run-1", [
@@ -957,6 +980,18 @@ describe("群里的许可状态行", () => {
     const card = within(await view.findByRole("region", { name: "请求许可" }));
     expect(card.getByText("git push origin fix/login")).toBeTruthy();
     const user = userEvent.setup({ document });
+    // 没有网时按的当场就说没连上，网回来也不补发：要他再按一次。
+    const network = networkOf(globalThis.fetch);
+    globalThis.fetch = network.fetch;
+    try {
+      await network.goes();
+      await user.click(card.getByRole("button", { name: "批准" }));
+      await card.findByText(/没有连上服务器，什么都没有改/);
+      await network.isBack();
+      expect(network.posts).toEqual([]);
+    } finally {
+      await network.restore();
+    }
     await user.click(card.getByRole("button", { name: "批准" }));
     await waitFor(() =>
       expect(sent.find((request) => request.method === "POST")).toMatchObject({
@@ -1319,6 +1354,98 @@ describe("分享到群的审批", () => {
         body: { decision: "allow_once" },
       }),
     );
+  });
+});
+
+describe("从应用里发出去的内容", () => {
+  test("the approvals list names everybody it goes to and all of its text, not the first 200 characters", async () => {
+    single.set("/api/me", {
+      user: { id: "user-he", role: "user", email: "he@example.test" },
+    });
+    const to = [
+      ...Array.from({ length: 24 }, (_, n) => `person${n + 1}@team.test`),
+      "outsider@rival.test",
+    ];
+    inbox = [
+      {
+        id: "share-mail",
+        status: "pending",
+        createdAt: "2026-11-15T08:02:00.000Z",
+        action: {
+          botId: "ext-codex",
+          toolRef: ["xiongbao", "share_private_information"].join("/"),
+          effect: "share_private",
+          scope: `external:${to.join(" ").slice(0, 200)}`,
+          threadId: "t-mail",
+          toolCallId: "call-mail",
+          args: {
+            audience: "Mail",
+            to,
+            subject: "季度数据",
+            body: `${"数据。".repeat(400)}最后一句。`,
+          },
+          target: { kind: "external", id: to.join(" ").slice(0, 200) },
+        },
+      },
+    ];
+    const view = openApproval("");
+    const card = within(await view.findByRole("region", { name: "分享到群" }));
+    const user = userEvent.setup({ document });
+    await user.click(
+      card.getByRole("button", {
+        name: "共 25 人，还有 5 人没显示，点开看全部",
+      }),
+    );
+    expect(card.getByText(/outsider@rival\.test/)).toBeTruthy();
+    await user.click(
+      card.getByRole("button", {
+        name: "共 1205 字，还有 605 字没显示，点开看全部",
+      }),
+    );
+    expect(card.getByText(/最后一句。/)).toBeTruthy();
+    expect(card.getByText("季度数据")).toBeTruthy();
+    // Nothing on the card was answered by looking.
+    expect(sent.filter((request) => request.method === "POST")).toEqual([]);
+  });
+
+  test("an argument the app itself calls preview or ref is listed with the others", async () => {
+    single.set("/api/me", {
+      user: { id: "user-he", role: "user", email: "he@example.test" },
+    });
+    const ask = (id: string, preview: unknown) => ({
+      id,
+      status: "pending" as const,
+      createdAt: "2026-11-15T08:02:00.000Z",
+      action: {
+        botId: "ext-codex",
+        toolRef: ["xiongbao", "share_private_information"].join("/"),
+        effect: "share_private",
+        scope: "external:a@team.test",
+        threadId: "t-mail",
+        toolCallId: `call-${id}`,
+        args: {
+          audience: "Mail",
+          to: ["a@team.test"],
+          preview,
+          ref: "draft-7",
+        },
+        target: { kind: "external", id: "a@team.test" },
+      },
+    });
+    inbox = [
+      ask("share-object", { html: "<b>另一段要发给外人的内容</b>" }),
+      ask("share-text", "写成文字的预览"),
+    ];
+    const view = openApproval("");
+    await view.findAllByRole("region", { name: "分享到群" });
+    const rows = view
+      .getAllByRole("region", { name: "分享到群" })
+      .map((card) => card.textContent ?? "");
+    expect(rows[0]).toContain("Preview");
+    expect(rows[0]).toContain("<b>另一段要发给外人的内容</b>");
+    // Drawn on its own above the list, and once.
+    expect(rows[1]?.split("写成文字的预览")).toHaveLength(2);
+    for (const row of rows) expect(row).toContain("Refdraft-7");
   });
 });
 

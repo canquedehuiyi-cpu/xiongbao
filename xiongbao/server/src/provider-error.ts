@@ -1,6 +1,7 @@
 import { type BaseEvent, EventType } from "@ag-ui/client";
 import { droppedConnection } from "@xiongbao/toolkit/network-error";
 import { catchError, type Observable, of, throwError } from "rxjs";
+import { type RefusalKind, refusalToldBy } from "./agents/provider-refusal";
 import { BILLING } from "./model-billing";
 import { isRunErrorCode, runErrorCode } from "./wire-codes";
 
@@ -150,8 +151,69 @@ export function providerFailureAsRunError(
   );
 }
 
-/** The status {@link runError} writes into its sentence, read back by {@link worthTryingAgain}. */
+/** The status {@link runError} writes into its sentence, read back below. */
 const STATUS_IN_SENTENCE = /（HTTP (\d{3})）/;
+
+/**
+ * What {@link runError} said of a refusal: the status, and the sentence without the provider's own words,
+ * which may well name another status or a rate limit. Undefined for any other failure.
+ */
+function refusalSaid(
+  error: unknown,
+): { status: number; sentence: string; passes: boolean } | undefined {
+  if (!(error instanceof Error) || !error.message.startsWith("模型供应商"))
+    return undefined;
+  const found = STATUS_IN_SENTENCE.exec(error.message);
+  if (!found) return undefined;
+  const status = Number(found[1]);
+  const sentence = error.message.slice(0, found.index);
+  return {
+    status,
+    sentence,
+    passes:
+      sentence !== BILLING_REFUSAL &&
+      (status === 408 || status === 429 || (status >= 500 && status < 600)),
+  };
+}
+
+/**
+ * Whether the model was only too busy to take the turn: what a provider answers with a 429, unless that is
+ * its way of saying the account is out of credit.
+ */
+export function rateLimited(error: unknown): boolean {
+  const said = refusalSaid(error);
+  if (said) return said.status === 429 && said.passes;
+  const told =
+    error instanceof Error ? refusalToldBy(error.message) : undefined;
+  if (told) return told === "rate_limit";
+  const failure = findFailure(error);
+  if (failure) return failure.status === 429 && !BILLING.test(failure.body);
+  return (
+    error instanceof Error &&
+    /^[\s"([]*(?:HTTP[\s:/.\d]*)?429\b|\bstatus(?: code)?[\s:=]*429\b|\btoo many requests\b|\brate.?limit(?:ed| exceeded| reached)\b/i.test(
+      error.message,
+    )
+  );
+}
+
+/** The refusals of `agents/provider-refusal.ts` that waiting does not help, as their person is told them. */
+const LASTING: Partial<Record<RefusalKind, string>> = {
+  key: "模型供应商不认现在的密钥或登录了",
+  billing: "模型账户的余额用完了，或者到了消费上限",
+  model: "这个账户用不了员工现在选的模型",
+  too_many_tools: "员工的工具比这个模型收得下的多",
+  too_long: "这段对话对这个模型来说太长了",
+  too_large: "这次要发给模型的内容太大了",
+};
+
+/** Why a provider refused, where waiting does not help: somebody has to add credit or change a setting. */
+export const lastingRefusal = (error: unknown): string | undefined => {
+  const said = refusalSaid(error);
+  if (said) return said.passes ? undefined : said.sentence;
+  const told =
+    error instanceof Error ? refusalToldBy(error.message) : undefined;
+  return told && LASTING[told];
+};
 
 /**
  * Whether a failed turn failed for a reason that passes: a connection that dropped or never opened,
@@ -173,9 +235,6 @@ export function worthTryingAgain(error: unknown): boolean {
    */
   if (typeof code !== "string" || !code.startsWith(runErrorCode("")))
     return droppedConnection(error);
-  if (!(error instanceof Error)) return false;
   if (!isRunErrorCode(code, "PROVIDER_REQUEST_REFUSED")) return false;
-  if (error.message.startsWith(BILLING_REFUSAL)) return false;
-  const status = Number(STATUS_IN_SENTENCE.exec(error.message)?.[1]);
-  return status === 408 || status === 429 || (status >= 500 && status < 600);
+  return refusalSaid(error)?.passes === true;
 }

@@ -833,6 +833,7 @@ export function createTaskRoutes(
         threadId: cancelled.threadRef,
         agentId: cancelled.agentId,
         runId: cancelled.runId,
+        runRef: cancelled.runRef,
       });
     return context.json({ ok: true });
   });

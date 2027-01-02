@@ -110,6 +110,45 @@ running() { docker inspect --format '{{.State.Running}}' "$1"; }
 owner_sql() {
   docker exec -i "$NAME" sh -c 'u=$(cat /run/s6/container_environment/MIGRATION_DATABASE_URL); exec /usr/lib/postgresql/16/bin/psql "$u" -X -q -A -t -v ON_ERROR_STOP=1'
 }
+run_sql_on_stopped() { # container sql_file [extra psql flags...]
+  local c=$1 sql_file=$2
+  shift 2
+  docker run --rm -i --volumes-from "$c" --entrypoint sh "$(docker inspect --format '{{.Image}}' "$c")" -c '
+    set -eu
+    bin=/usr/lib/postgresql/16/bin
+    home=/var/lib/postgresql
+    export PGPASSWORD="$(cat $home/pgpassword)" PGHOST=127.0.0.1 PGUSER=xiongbao
+    postgres() { runuser -u postgres -- $bin/pg_ctl -D $home/data -l /tmp/postgres.log -w "$@" >&2; }
+    postgres start -o "-c listen_addresses=127.0.0.1"
+    trap "postgres stop -m fast" EXIT
+    "$bin/psql" -d xiongbao -X -v ON_ERROR_STOP=1 "$@"
+  ' sh "$@" <"$sql_file"
+}
+check_device_schema() { # label
+  local missing
+  missing=$(owner_sql <<'SQL'
+SELECT coalesce(string_agg(req, ',' ORDER BY req), '')
+FROM (VALUES
+  ('table:device_pair_codes', to_regclass('public.device_pair_codes') IS NOT NULL),
+  ('table:registered_devices', to_regclass('public.registered_devices') IS NOT NULL),
+  ('col:device_pair_codes.code', EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema='public' AND table_name='device_pair_codes' AND column_name='code')),
+  ('col:device_pair_codes.tenant_id', EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema='public' AND table_name='device_pair_codes' AND column_name='tenant_id')),
+  ('col:device_pair_codes.minted_by_user_id', EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema='public' AND table_name='device_pair_codes' AND column_name='minted_by_user_id')),
+  ('col:device_pair_codes.used_at', EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema='public' AND table_name='device_pair_codes' AND column_name='used_at')),
+  ('col:device_pair_codes.expires_at', EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema='public' AND table_name='device_pair_codes' AND column_name='expires_at')),
+  ('col:device_pair_codes.device_id', EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema='public' AND table_name='device_pair_codes' AND column_name='device_id')),
+  ('col:registered_devices.id', EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema='public' AND table_name='registered_devices' AND column_name='id')),
+  ('col:registered_devices.tenant_id', EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema='public' AND table_name='registered_devices' AND column_name='tenant_id')),
+  ('col:registered_devices.device_id', EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema='public' AND table_name='registered_devices' AND column_name='device_id')),
+  ('col:registered_devices.name', EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema='public' AND table_name='registered_devices' AND column_name='name')),
+  ('col:registered_devices.paired_by_user_id', EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema='public' AND table_name='registered_devices' AND column_name='paired_by_user_id')),
+  ('col:registered_devices.last_seen_at', EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema='public' AND table_name='registered_devices' AND column_name='last_seen_at'))
+) AS checks(req, ok)
+WHERE NOT ok;
+SQL
+)
+  expect "$1" "" "$missing"
+}
 ledger() { echo "SELECT count(*) || ' ' || coalesce(string_agg(hash, ',' ORDER BY created_at), '') FROM drizzle.__drizzle_migrations;" | owner_sql; }
 # Every right on every table and function, whoever holds it: a restore must neither widen nor narrow them.
 rights() {
@@ -161,6 +200,24 @@ person sign-up "$EMAIL"
 person add "$EMAIL" before-upgrade
 expect "the group is there" before-upgrade "$(person list "$EMAIL")"
 person sign-up "$STOPPED"
+check_device_schema "the last release has the device and pairing tables"
+# At the backup boundary two live codes (one revoked after snapshot, one left untouched so restore itself
+# must invalidate it), one spent code, and one paired device exist. An hour, so that they are still live
+# when a slow machine comes to the restore.
+owner_sql <<SQL
+INSERT INTO device_pair_codes (code, tenant_id, minted_by_user_id, expires_at)
+  SELECT v.code, u.id, u.id, now() + interval '1 hour'
+  FROM users u, (VALUES ('TESTWXYZ'), ('TESTKEEP')) AS v(code)
+  WHERE u.email = '$EMAIL';
+INSERT INTO device_pair_codes (code, tenant_id, minted_by_user_id, expires_at, used_at, device_id)
+  SELECT 'TESTSPNT', id, id, now() + interval '1 hour', now(), 'dev-before'
+  FROM users WHERE email = '$EMAIL';
+INSERT INTO registered_devices (tenant_id, device_id, name, token_hash, paired_by_user_id)
+  SELECT id, 'dev-before', 'rehearsal-device', 'rehearsal-token-hash', id
+  FROM users WHERE email = '$EMAIL';
+SQL
+expect "two pending pairings, one spent code and one device exist at backup" "2 1 1" \
+  "$(echo "SELECT (SELECT count(*) FROM device_pair_codes WHERE code IN ('TESTWXYZ','TESTKEEP') AND used_at IS NULL AND expires_at > now()) || ' ' || (SELECT count(*) FROM device_pair_codes WHERE code = 'TESTSPNT' AND used_at IS NOT NULL) || ' ' || (SELECT count(*) FROM registered_devices WHERE device_id = 'dev-before');" | owner_sql)"
 OLD_LEDGER=$(ledger)
 OLD_RIGHTS=$(rights)
 manual backup
@@ -173,6 +230,7 @@ stop
 # 2. ------------------------------------------------------------------------------------------------
 start "$NAME" "$NEW_IMAGE" "this tree starts on the last release's volume"
 expect "every migration has run" "$FOLDER_LEDGER" "$(ledger)"
+check_device_schema "this tree has the device and pairing tables"
 expect "the person signs in and finds the group" before-upgrade "$(person list "$EMAIL")"
 person add "$EMAIL" after-upgrade
 printf 'last_release=%s\nthis_tree=%s\nnew_migrations=%s\n' "$OLD_IMAGE" "$NEW_IMAGE" "$((${FOLDER_LEDGER%% *} - ${OLD_LEDGER%% *}))" | tee "$EVIDENCE/images.txt"
@@ -196,7 +254,11 @@ fi
 
 # 5. ------------------------------------------------------------------------------------------------
 start "$NAME" "$NEW_IMAGE" "this tree serves while a second server is made ready"
-echo "INSERT INTO revoked_access (email, revoked_by) VALUES ('$STOPPED', 'rehearsal');" | owner_sql
+owner_sql <<SQL
+INSERT INTO revoked_access (email, revoked_by) VALUES ('$STOPPED', 'rehearsal');
+UPDATE device_pair_codes SET expires_at = to_timestamp(0) WHERE code = 'TESTWXYZ';
+DELETE FROM registered_devices WHERE device_id = 'dev-before';
+SQL
 manual restore-new
 wait_healthy "the last release starts on new volumes beside it" "$R" 3780
 docker stop --time 30 "$NAME" >/dev/null
@@ -212,6 +274,15 @@ expect "the restore leaves the server stopped" false "$(running "$R")"
 awk '$0 == "<!-- stop-revoked:start -->" {on = 1; next} $0 == "<!-- stop-revoked:end -->" {on = 0} on' docs/deployment-xiongbao.md | sed '/^```/d' >"$WORK/stop-revoked.sql"
 [ -s "$WORK/stop-revoked.sql" ] || die "docs/deployment-xiongbao.md has no stop-revoked block"
 manual stop-revoked-run
+awk '$0 == "<!-- restore-verify-devices:start -->" {on = 1; next} $0 == "<!-- restore-verify-devices:end -->" {on = 0} on' docs/deployment-xiongbao.md | sed '/^```/d' >"$WORK/restore-verify-devices.sql"
+[ -s "$WORK/restore-verify-devices.sql" ] || die "docs/deployment-xiongbao.md has no restore-verify-devices block"
+run_sql_on_stopped "$R" "$WORK/restore-verify-devices.sql" -q -A -t -F '|' >"$EVIDENCE/restore-verify-devices.txt"
+expect "restore-verify-devices counts match pre-start expectation" "0|0|1|1" "$(head -n 1 "$EVIDENCE/restore-verify-devices.txt")"
+if grep -q '|dev-before|rehearsal-device|' "$EVIDENCE/restore-verify-devices.txt"; then
+  pass "restore-verify-devices surfaces the device removed after backup"
+else
+  fail "restore-verify-devices did not list dev-before: $(cat "$EVIDENCE/restore-verify-devices.txt")"
+fi
 manual restore-start
 wait_healthy "after the restore it starts again" "$R" 3780
 manual restore-switch
@@ -221,6 +292,10 @@ expect "the restored ledger is the last release's" "$OLD_LEDGER" "$(ledger)"
 expect "nobody has other rights in the database than before" "$OLD_RIGHTS" "$(rights)"
 expect "who was stopped after the backup is still stopped, and nobody is signed in" "$STOPPED 0" \
   "$(echo "SELECT (SELECT string_agg(email, ',') FROM revoked_access) || ' ' || (SELECT count(*) FROM sessions);" | owner_sql)"
+expect "both backup-time unused codes are unusable after restore (revoked or untouched)" 2 \
+  "$(echo "SELECT count(*) FROM device_pair_codes WHERE code IN ('TESTWXYZ','TESTKEEP') AND used_at IS NULL AND expires_at = to_timestamp(0);" | owner_sql)"
+expect "the backup-time spent code remains linked to its device" 1 \
+  "$(echo "SELECT count(*) FROM device_pair_codes WHERE code = 'TESTSPNT' AND used_at IS NOT NULL AND device_id = 'dev-before';" | owner_sql)"
 expect "the person signs in and finds only the group from before the backup" before-upgrade "$(person list "$EMAIL")"
 expect "the employee's file is back, its owner and mode too, and so is the browser's" "1234:1234 600 kept login" \
   "$(docker exec "$NAME" sh -c 'echo "$(stat -c "%u:%g %a" /workspace/rehearsal/note.txt) $(cat /workspace/rehearsal/note.txt /profiles/rehearsal.txt | tr "\n" " ")"' | sed 's/ *$//')"
@@ -228,6 +303,12 @@ stop
 start "$R" "$NEW_IMAGE" "this tree starts on the restored volume"
 expect "every migration has run there too" "$FOLDER_LEDGER" "$(ledger)"
 expect "and the group is there" before-upgrade "$(person list "$EMAIL")"
+# One sign-in for all four: the server takes three from one address in ten seconds.
+mapfile -t PAIRS < <(person pair-check "$EMAIL" TESTWXYZ TESTKEEP TESTSPNT)
+expect "revoked code reports unavailable via HTTP" unavailable "${PAIRS[0]-}"
+expect "backup-live code invalidated by restore reports unavailable via HTTP" unavailable "${PAIRS[1]-}"
+expect "spent code reports used via HTTP" used "${PAIRS[2]-}"
+expect "live mint, status, cancel and replay cancel work on upgraded restored DB" revoked "${PAIRS[3]-}"
 stop
 
 if [ "$FAILS" -ne 0 ]; then

@@ -40,11 +40,13 @@ import {
   type MeteredBinding,
   sha256Hex,
 } from "../src/models/token-metering";
+import { wordsOnly } from "../src/tasks/answer-only";
 import { clockOf } from "../src/tasks/due-time";
 import { appendTaskEvent, type TaskEventKind } from "../src/tasks/events";
 import { createTaskProjector } from "../src/tasks/projector";
 import { createTaskRoutes } from "../src/tasks/routes";
 import { runAsTenant } from "../src/tenant/context";
+import { VOIDED_REASON } from "../src/tenant/voided";
 import {
   createConversationSidebar,
   type SidebarDeps,
@@ -550,6 +552,29 @@ describe("conversation sidebar", () => {
     expect(byChannel.body).toEqual(body);
   });
 
+  test("员工只答了一段话就交了的：本人查收以前不说「已完成」", async () => {
+    const viewer = await person();
+    const agentId = await employee(viewer, "跟班");
+    const { threadId } = await directChat(viewer, agentId);
+    const shown = async () =>
+      (await routesFor(viewer).thread(threadId)).body.goal?.lastCheck;
+    await card(viewer, {
+      title: "昨天有几单",
+      channelRef: threadId,
+      status: "awaiting_review",
+      executorAgentId: agentId,
+      deliverableRef: wordsOnly([]),
+    });
+    expect(await shown()).toStartWith("只答了一段话，待查收");
+    await runAsTenant(viewer, () =>
+      database
+        .update(tasks)
+        .set({ deliverableRef: null })
+        .where(eq(tasks.tenantId, viewer)),
+    );
+    expect(await shown()).toStartWith("已完成，待查收");
+  });
+
   test("云端部署：主人看得到员工另外能用的那台电脑，没配对时是 null，读不到时不给", async () => {
     const viewer = await person();
     const agentId = await employee(viewer, "跟班");
@@ -596,6 +621,111 @@ describe("conversation sidebar", () => {
     expect(await environment({ machinesOf: onDesk })).toMatchObject({
       ownComputer: { name: "办公室 PC", online: false },
     });
+  });
+
+  test("设备部署：仅在主人本人且明确读到零台设备时返回 unpaired，读失败、离线或非主人查看均不返回", async () => {
+    const owner = await person();
+    const other = await person();
+    const agentId = await employee(owner, "跟班");
+    const { threadId } = await directChat(owner, agentId);
+    const environment = async (viewer: string, deps: Partial<SidebarDeps>) =>
+      (await routesFor(viewer, { runtime: "device", ...deps }).thread(threadId))
+        .body.environment;
+
+    // 1. Owner, read succeeded, empty devices -> unpaired: true.
+    expect(
+      await environment(owner, {
+        machinesOf: async () => new Map(),
+        unpairedOf: async (ids) => new Set(ids),
+      }),
+    ).toMatchObject({ kind: "device", unpaired: true });
+
+    // 2. machinesOf read failed -> unpairedOf is never called, unpaired omitted.
+    let called = false;
+    const failedMachines = await environment(owner, {
+      machinesOf: async () => {
+        throw new Error("db down");
+      },
+      unpairedOf: async (ids) => {
+        called = true;
+        return new Set(ids);
+      },
+    });
+    expect(called).toBe(false);
+    expect(failedMachines).not.toHaveProperty("unpaired");
+
+    // 3. unpairedOf read failed -> unpaired omitted.
+    const failedUnpaired = await environment(owner, {
+      machinesOf: async () => new Map(),
+      unpairedOf: async () => {
+        throw new Error("db down");
+      },
+    });
+    expect(failedUnpaired).not.toHaveProperty("unpaired");
+
+    // 4. Non-owner viewer -> never exposes owner's unpaired state.
+    const nonOwnerEnv = await environment(other, {
+      machinesOf: async () => new Map(),
+      unpairedOf: async (ids) => new Set(ids),
+    });
+    expect(nonOwnerEnv).not.toHaveProperty("unpaired");
+
+    // 5. Paired offline device -> keeps deviceName & online: false, omits unpaired.
+    await runAsTenant(owner, () =>
+      database.insert(registeredDevices).values({
+        deviceId: "desk-offline",
+        name: "离线笔记本",
+        tokenHash: sha256Hex(randomUUID()),
+        lastSeenAt: new Date(Date.now() - 60 * 60 * 1000),
+      }),
+    );
+    const offlineEnv = await environment(owner, {
+      machinesOf: async (ids) =>
+        new Map(
+          ids.map((id) => [id, { tenantId: owner, deviceId: "desk-offline" }]),
+        ),
+      unpairedOf: async (ids) => new Set(ids),
+    });
+    expect(offlineEnv).toMatchObject({
+      kind: "device",
+      deviceName: "离线笔记本",
+      online: false,
+    });
+    expect(offlineEnv).not.toHaveProperty("unpaired");
+  });
+
+  test("the computer shown is the one this conversation goes on with", async () => {
+    const viewer = await person();
+    const agentId = await employee(viewer, "随从");
+    const { threadId } = await directChat(viewer, agentId);
+    const other = await directChat(viewer, agentId);
+    await runAsTenant(viewer, () =>
+      database.insert(registeredDevices).values(
+        ["first", "second"].map((deviceId) => ({
+          deviceId,
+          name: deviceId,
+          tokenHash: sha256Hex(randomUUID()),
+          lastSeenAt: new Date(),
+        })),
+      ),
+    );
+    const routes = routesFor(viewer, {
+      runtime: "device",
+      machinesOf: async (ids, asked) =>
+        new Map(
+          ids.map((id) => [
+            id,
+            {
+              tenantId: viewer,
+              deviceId: asked === threadId ? "second" : "first",
+            },
+          ]),
+        ),
+    });
+    const shown = async (thread: string) =>
+      (await routes.thread(thread)).body.environment;
+    expect(await shown(threadId)).toMatchObject({ deviceName: "second" });
+    expect(await shown(other.threadId)).toMatchObject({ deviceName: "first" });
   });
 
   test("a platform pool model the run cannot use is shown as the deployment's model", async () => {
@@ -1234,6 +1364,23 @@ describe("conversation sidebar", () => {
         .where(inArray(tasks.id, [taskId])),
     );
     expect(kept?.overdueAt).toBeInstanceOf(Date);
+
+    // Held when the account was disabled, until the person has it gone on with.
+    const during = async (activeRunRef: string | null) => {
+      await runAsTenant(viewer, () =>
+        database
+          .update(tasks)
+          .set({ activeRunRef })
+          .where(inArray(tasks.id, [taskId])),
+      );
+      return (await routesFor(viewer).thread(threadId)).body.goal?.lastCheck;
+    };
+    await line("run_failed", { reason: "account_cut", error: VOIDED_REASON });
+    expect(await during(null)).toBe(VOIDED_REASON);
+    expect(await during("run-asked-again")).toBe("进行中");
+    await line("run_failed", { error: "模型没有回应。" });
+    expect(await during("run-asked-again")).toContain("模型没有回应");
+    await during(null);
 
     // Handed in: the stage moves, and so does the line.
     await runAsTenant(viewer, () =>

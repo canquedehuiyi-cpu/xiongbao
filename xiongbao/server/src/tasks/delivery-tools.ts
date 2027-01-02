@@ -15,7 +15,9 @@ import { runTimeZone } from "../person-time-zone";
 import { type GrantedTool, REFUSAL_MARKER } from "../plugins/tools";
 import { TenantContextError } from "../tenant/context";
 import { emitRunEvent } from "../threads/run-side-events";
+import { accessLostSince } from "../threads/stopped-runs";
 import type { Delivery } from "./delivery";
+import type { DeliveryCopies } from "./delivery-copies";
 import { DELIVERY_EVENTS } from "./delivery-events";
 import { dueRefusalText, readDueTime } from "./due-time";
 import {
@@ -23,8 +25,8 @@ import {
   type EvidenceGate,
   isStrictTestKind,
   missingTestRunReason,
-  requiredItemsOf,
   recomputeNotDeclared,
+  requiredItemsOf,
   requiredTestRunsMissing,
 } from "./evidence-gate";
 import {
@@ -41,7 +43,7 @@ import {
   RECOMPUTE_HINT,
   uncheckedPhysical,
 } from "./physical-gate";
-import type { TaskProjector, TriggerSource } from "./projector";
+import type { DeliverableRef, TaskProjector, TriggerSource } from "./projector";
 import {
   bouncedThisTurn,
   CLAIM_BOUNCE_KEY,
@@ -327,6 +329,8 @@ function currentRun(): { runId: string; threadId: string } | undefined {
   return undefined;
 }
 
+/** 恢复时已经替它把活停住了：再接下、延期，就成了停用前的活自己接着做。 */
+const VOIDED_ROUND = `${REFUSAL_MARKER} 这一轮开始以后，这个人的账号停用过：这一轮不再接着做，也不能再接活、交付和延期。`;
 const OUTSIDE_A_RUN = `${REFUSAL_MARKER} 这个工具只能在一轮对话里用：现在不在任何一轮里，什么都没改。`;
 
 export function deliveryTools(options: {
@@ -353,6 +357,11 @@ export function deliveryTools(options: {
    * the hand-in goes through as before.
    */
   seatOf?: () => Promise<string | undefined>;
+  /**
+   * 交付时把工作区文件另存一份（`delivery-copies.ts`）：交付卡打开的是那一份，不是工作区里后来的。没有时卡上
+   * 不记版本，页面照实写没有留底。必填：漏接了交付照样成立、页面照样能开，只有类型检查看得出来。
+   */
+  copies: DeliveryCopies | undefined;
   /**
    * 交付时复跑员工声明的核对命令要的（`rerun-gate.ts`）：这张卡的运行事件、因复跑挡回过几次、员工的电脑能不能
    * 由服务器执行、规则放不放行、真去执行。没有时声明的命令都记「未复核」，不挡回。
@@ -414,7 +423,11 @@ export function deliveryTools(options: {
     name: string,
     description: string,
     parameters: z.ZodType<T>,
-    execute: (value: T, execution?: ToolExecution) => Promise<string>,
+    execute: (
+      value: T,
+      run: { runId: string; threadId: string },
+      execution?: ToolExecution,
+    ) => Promise<string>,
     /** 交给 AI SDK 的参数 schema（比 `parameters` 宽）：没有就用 `parameters`。 */
     sdkParameters?: z.ZodType,
   ): GrantedTool {
@@ -435,7 +448,15 @@ export function deliveryTools(options: {
         if (!value.success)
           return `${REFUSAL_MARKER} ${value.error.issues[0]?.message ?? "参数不对。"}`;
         try {
-          return await execute(value.data, execution);
+          const run = currentRun();
+          if (!run) return OUTSIDE_A_RUN;
+          if (await accessLostSince(run.runId)) return VOIDED_ROUND;
+          const answer = await execute(value.data, run, execution);
+          // 问的时候还没停用，接下以前停用又恢复了：恢复时没看见这张卡。
+          if (name !== ACCEPT_TASK || !(await accessLostSince(run.runId)))
+            return answer;
+          await delivery.holdTakenOn(tenantId, run.runId);
+          return VOIDED_ROUND;
         } catch (error) {
           if (error instanceof TenantContextError)
             return `${REFUSAL_MARKER} 只能替这一轮对话的人接活和交付。`;
@@ -522,9 +543,7 @@ export function deliveryTools(options: {
       ACCEPT_TASK,
       "接活回执：判断对方交给你的是一件有交付物的活时调用（规约第 1 条）。due_at 写预计几点交，可以是「40 分钟」「2 小时」「15:00」「下午三点」「明早 10 点」，按对方的时区算；不知道就不填，按接下后 2 小时核对。criteria 是你根据对方的话整理的验收标准，一两句；有必须交的项就在末尾写「必需：A、B、C」，每项是要交的东西或要点的短名称（如「汇总表、检索日期」），不写成整句条件。同一个对话里再接另一件活，再调一次，会另开一张卡。",
       acceptSchema,
-      async (value) => {
-        const run = currentRun();
-        if (!run) return OUTSIDE_A_RUN;
+      async (value, run) => {
         const timeZone = await zone();
         const due = value.due_at
           ? readDueTime(value.due_at, now(), timeZone)
@@ -614,14 +633,12 @@ export function deliveryTools(options: {
         `rerun 最多 ${RERUN_MAX} 条、每条不超过 500 字，只写直接调用的核对命令；原样写你这张卡里跑过、能证明结果的核对命令（测试、校验脚本、统计数），服务器会在你的电脑上再跑一次核对；没有能复跑的，在 checks 里写一条『无法复跑：原因』。` +
         RECOMPUTE_HINT,
       deliverSchema,
-      async (value, execution) => {
+      async (value, run, execution) => {
         // An app item has no ref of its own: its port and path say what it is.
         const handedIn = value.items.map((item) => ({
           ...item,
           ref: item.ref ?? "",
         }));
-        const run = currentRun();
-        if (!run) return OUTSIDE_A_RUN;
         const card = await cardOf(run);
         if (!card)
           return `${REFUSAL_MARKER} 这一轮没有接下的活：先用 accept_task 接下，再交付。`;
@@ -846,9 +863,20 @@ export function deliveryTools(options: {
               )}\n\n用代码从来源数据重算、改好表或改对 recompute 口径后再交。`,
             RECOMPUTE_BOUNCE_KEY,
           );
-        const deliverable = reruns?.length
-          ? { ...verdict.ref, reruns }
-          : verdict.ref;
+        /*
+         * 留底（`delivery-copies.ts`）：交付成立之前把文件读出来、记下摘要，成立了才存。读不到、存不了都不拦交付，
+         * 只是这份文件没有底。
+         */
+        const taken = await options.copies?.take({
+          tenantId,
+          card: { taskId: card.id, agentId },
+          paths: verdict.ref.workspaceFiles ?? [],
+        });
+        const deliverable: DeliverableRef = {
+          ...verdict.ref,
+          ...(reruns?.length ? { reruns } : {}),
+          ...(taken ? { keptFiles: taken.files } : {}),
+        };
         /*
          * 交付卡上的文件和程序在哪台电脑上：记下服务器这时给这位员工和这个人算出的座位。卡片预览按它找电脑，
          * 不再靠这张卡的某一轮发过 `computer.turn_artifacts`：经过审批的写入在所有轮之外执行，没有那条事件。
@@ -859,6 +887,11 @@ export function deliveryTools(options: {
             : undefined;
         // Each hand-in its own line id: a second, identical hand-in after a 退回 is its own card.
         const deliveredLine = randomUUID();
+        // 上面的检查要花时间：这中间停用的，和一开始就问到的一样不收。
+        if (await accessLostSince(run.runId)) {
+          if (autoAccepted) await delivery.holdTakenOn(tenantId, run.runId);
+          return VOIDED_ROUND;
+        }
         const merged = await delivery.delivered(tenantId, card.id, {
           eventId: deliveredLine,
           runId: run.runId,
@@ -869,11 +902,21 @@ export function deliveryTools(options: {
         });
         if (!merged)
           return `${REFUSAL_MARKER} 这件活现在交不了：它已经结束、还在等对方处理，或已经换给别的员工。`;
+        await options.copies?.store(taken);
         said(run.runId, DELIVERY_EVENTS.delivered, {
           taskId: card.id,
           eventId: deliveredLine,
           agentId,
-          deliverable,
+          // 卡片只用得上「是哪一版」；存在哪一行是服务器自己的事，不进聊天记录。
+          deliverable: taken
+            ? {
+                ...deliverable,
+                keptFiles: taken.files.map(({ path, sha256 }) => ({
+                  path,
+                  sha256,
+                })),
+              }
+            : deliverable,
         });
         return JSON.stringify({
           delivered: true,
@@ -888,9 +931,7 @@ export function deliveryTools(options: {
       REQUEST_EXTENSION,
       "申请延期（规约第 3 条）：接下的活到预计时间交不了时调用。due_at 写想延到几点（「1 小时」「明早 10 点」…），reason 写缺什么、为什么。对方准许前，预计时间不变。",
       extensionSchema,
-      async (value) => {
-        const run = currentRun();
-        if (!run) return OUTSIDE_A_RUN;
+      async (value, run) => {
         const card = await cardOf(run);
         if (!card?.tracked)
           return `${REFUSAL_MARKER} 这一轮没有接下的活，不用申请延期。`;

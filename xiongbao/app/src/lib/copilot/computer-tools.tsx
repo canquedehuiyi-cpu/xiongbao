@@ -20,6 +20,7 @@ import {
   runHelpRequest,
   runNavigation,
 } from "@/lib/computers/handoff";
+import { waitsForComputer } from "@/lib/computers/queued";
 import { appCallFailed, appCallText } from "@/lib/plugins/tool-result";
 import {
   COMMAND_TIMEOUT_DESCRIPTION,
@@ -105,6 +106,10 @@ type ComputerOutcome = {
   staleRefs?: boolean;
   /** The computer was still starting and the call was not performed. */
   starting?: boolean;
+  /** 电脑不在线，只排了队，还没做。见 `lib/computers/queued.ts`。 */
+  queued?: boolean;
+  /** 还没有答案，记着的只是占位（`readOutcome` 读不出结果）：做没做都还不知道。 */
+  unanswered?: boolean;
   elements?: unknown[];
   element?: { role?: string; name?: string };
   /** What a shell call reports back, so the line can show the output rather than only the command. */
@@ -132,7 +137,7 @@ type ComputerOutcome = {
  * and the line said "Ran a command ... It printed nothing." beside a pane that said "You declined it."
  */
 function outcomeOf(result: string | undefined): ComputerOutcome {
-  return (readOutcome(result) ?? {}) as ComputerOutcome;
+  return (readOutcome(result) ?? { unanswered: true }) as ComputerOutcome;
 }
 
 /**
@@ -163,6 +168,8 @@ function ActionLine({
   failed,
   unknown,
   notYet,
+  queued,
+  unanswered,
   byYou,
   declined,
 }: {
@@ -183,6 +190,10 @@ function ActionLine({
   unknown?: boolean;
   /** The computer was still starting, so nothing was done yet. See `stillStarting`. */
   notYet?: boolean;
+  /** 电脑不在线，只排了队，见 `ToolLine` 的同名属性。 */
+  queued?: boolean;
+  /** 还没有答案，见 `ToolLine` 的同名属性。 */
+  unanswered?: boolean;
   /** It was handed to the person, who did it themselves. See `ToolLine`. */
   byYou?: boolean;
   /** 拒绝它的是主人自己，不是策略或边界：行上写「已拒绝」而不是「已拦截」。 */
@@ -199,8 +210,10 @@ function ActionLine({
       link={link}
       notYet={notYet}
       onLinkClick={onLinkClick}
+      queued={queued}
       refused={refused}
       running={running}
+      unanswered={unanswered}
       unknown={unknown}
     />
   );
@@ -268,7 +281,8 @@ function didNotWork(outcome: ComputerOutcome): boolean {
   return (
     outcome.ok === false &&
     outcome.refused !== true &&
-    outcome.starting !== true
+    outcome.starting !== true &&
+    outcome.queued !== true
   );
 }
 
@@ -281,6 +295,8 @@ function stateOf(outcome: ComputerOutcome) {
     failed: notDone && outcome.unknown !== true,
     unknown: notDone && outcome.unknown === true,
     notYet: stillStarting(outcome),
+    queued: outcome.queued === true,
+    unanswered: outcome.unanswered === true,
     byYou: byPerson(outcome),
   };
 }
@@ -458,7 +474,8 @@ export function ComputerTools() {
     ) => {
       const computerId = botOf(agent);
       const result = await runNavigation(computerId, url, toolCall?.id, signal);
-      if (result.ok) noteBrowsed(computerId);
+      // 只排了队的那一步没有打开什么页面。
+      if (result.ok && !waitsForComputer(result)) noteBrowsed(computerId);
       return result;
     },
     render: ({ args, result, status, toolCallId }) => (
@@ -830,7 +847,7 @@ export function ComputerTools() {
           detail={
             outcome.refused === true || didNotWork(outcome)
               ? outcomeForPerson(String(outcome.reason ?? ""))
-              : byPerson(outcome)
+              : byPerson(outcome) || !Array.isArray(outcome.entries)
                 ? undefined
                 : entries.length
                   ? `${entries.length} item${entries.length === 1 ? "" : "s"} in the workspace`
@@ -966,7 +983,9 @@ export function ComputerTools() {
               ? outcomeForPerson(String(outcome.reason ?? ""))
               : stillStarting(outcome)
                 ? STILL_STARTING_DETAIL
-                : outputOf(outcome as ToolOutcome)
+                : outcome.unanswered === true
+                  ? ""
+                  : outputOf(outcome as ToolOutcome)
           }
           status={commandStatus({
             running: status !== "complete",
@@ -980,6 +999,8 @@ export function ComputerTools() {
             timedOut: outcome.timedOut === true,
             failed: didNotWork(outcome),
             unknown: outcome.unknown === true,
+            queued: outcome.queued === true,
+            unanswered: outcome.unanswered === true,
           })}
           truncated={outcome.truncated === true}
         />
@@ -1324,14 +1345,16 @@ type LocalOutcome = ComputerOutcome & {
   window?: { title?: unknown };
 };
 
-/** A refusal's or failure's reason, else what `detail` makes of a result that worked. */
+/** A refusal's or failure's reason, else what `detail` makes of a result; nothing with no answer yet. */
 function localDetail(
   outcome: LocalOutcome,
   detail: () => string | undefined,
 ): string | undefined {
   return outcome.refused === true || didNotWork(outcome)
     ? outcomeForPerson(String(outcome.reason ?? ""))
-    : detail();
+    : outcome.unanswered === true
+      ? undefined
+      : detail();
 }
 
 /**
