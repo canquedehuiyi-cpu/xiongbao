@@ -5460,6 +5460,18 @@ await startupLifecycle.run(async (startup) => {
       line: createInboundLine(database),
       goingOn: async ({ threadId }, id) =>
         (await localThreadRunner.waitsBehind(threadId, id)) !== undefined,
+      pausedSince: async ({ ownerUserId, agentId }, id) => {
+        const said = await deliveryStore.inbox(id);
+        return said
+          ? runAsTenant(ownerUserId, () =>
+              createBotLifecycleStore(database).pausedSince(
+                ownerUserId,
+                agentId,
+                said.createdAt,
+              ),
+            )
+          : false;
+      },
       stop: async ({ threadId }, runId) => {
         const asked = textOf(localThreadRunner.atWorkOn(threadId)?.content);
         const stopped = await (runId
