@@ -108,6 +108,11 @@ export type QueuedOrigin = {
   by?: string;
   /** The turn that one is still part of, where nobody came back to it after a wait (`goesOn` in audit.ts). */
   turn?: string;
+  /**
+   * The message its turn works on, by that one's card (`entryCardRefOf`): what goes on after an approval is a
+   * turn of its own, and says nowhere else whose it is.
+   */
+  card?: string;
   /** When the person approved it or came back to its turn, where they did. */
   decidedAt?: string;
   /** When they approved this very step, where it was asked about. */
@@ -175,6 +180,7 @@ function originOf(value: unknown): QueuedOrigin | null {
     "runId",
     "by",
     "turn",
+    "card",
     "decidedAt",
     "approvedAt",
     "cameBackAt",
@@ -563,7 +569,7 @@ export async function giveUpWaiting(
  * 「停下」 said in a chat app, about what it is no longer joined to (`delivery/chat-stop.ts`): what these turns
  * have waiting for a computer that is away. Either one `turn`, which was stopped, or every one of what the
  * person said to this employee in that chat (`bindingId`), in whichever conversation that was and however long
- * ago it ended. What was asked for elsewhere in those conversations is left alone. In the person's own frame;
+ * ago it ended. What went on after an approval is the same turn (`card`). What was asked for elsewhere in those conversations is left alone. In the person's own frame;
  * answers as {@link giveUpWaiting}.
  */
 export async function giveUpTurns(
@@ -571,7 +577,8 @@ export async function giveUpTurns(
   tenantId: string,
   of: StoppedTurns,
 ): Promise<DispatchTarget[]> {
-  const asked = sql`(${workItems.payload}->'origin'->>'runId', ${workItems.payload}->'origin'->>'turn')`;
+  const asked = sql`(${workItems.payload}->'origin'->>'runId', ${workItems.payload}->'origin'->>'turn',
+    ${workItems.payload}->'origin'->>'card')`;
   if ("turn" in of)
     // For a step of it that is still on its way to the queue.
     await writeTakenBack(transaction, tenantId, `turn:${of.turn}`, {
@@ -583,7 +590,7 @@ export async function giveUpTurns(
     "turn" in of
       ? sql`${of.turn} in ${asked}`
       : sql`exists (select 1 from ${deliveryInbox} said
-          where said.tenant_id = ${tenantId} and said.binding_id = ${of.bindingId}
+          where said.tenant_id = ${tenantId} and said.owner_user_id = ${tenantId} and said.binding_id = ${of.bindingId}
             and said.agent_id = ${of.agentId} and said.id in ${asked})`,
     calledOffFor(tenantId, "stopped"),
   );
@@ -803,6 +810,7 @@ export function createDeviceQueue(
       threadId,
       runId: origin.runId,
       turn: origin.turn,
+      card: origin.card,
       by: origin.by,
       unsaid: !origin.askedAt,
       decidedAt: origin.decidedAt,

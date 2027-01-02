@@ -114,6 +114,7 @@ import {
   toldIn,
 } from "../src/threads/called-off";
 import { createLocalThreadPlatform } from "../src/threads/local-platform";
+import { oneAtATime } from "../src/threads/one-at-a-time";
 import {
   PostgresAgentRunner,
   whenRunPersisted,
@@ -2919,8 +2920,13 @@ async function inChatApp(here: World) {
       giveUpSaid: ({ ownerUserId, agentId }, bindingId) =>
         giveUp(ownerUserId, { bindingId, agentId }),
     },
-    runTurn: (input) =>
-      asPersonsMessage(input.runId, () =>
+    runTurn: async (input) => {
+      if (input.text === NEEDS_APPROVAL)
+        throw Object.assign(new Error("waiting for approval"), {
+          name: "HeadlessToolSuspension",
+          waiting: { kind: "approval", approvalId: randomUUID() },
+        });
+      return asPersonsMessage(input.runId, () =>
         runTurn({
           ownerUserId: input.ownerUserId,
           tenantId: input.tenantId,
@@ -2938,7 +2944,8 @@ async function inChatApp(here: World) {
           signal: input.signal,
           ...(input.onStarted ? { onStarted: input.onStarted } : {}),
         }),
-      ),
+      );
+    },
     providers: {},
   });
   const say = async (text: string) => {
@@ -2963,8 +2970,73 @@ async function inChatApp(here: World) {
     await here.asks(`echo ${text}`, { runId: turn.runId });
     return { over, turn };
   };
-  return { place, say, asksFor };
+  /**
+   * They asked for something that had to be approved, and did approve it: it goes on in a turn of its own, as
+   * `approvals/resume-sweep.ts` has it go on.
+   */
+  const goesOnApproved = async () => {
+    const { kind, inboxId } = JSON.parse(await say(NEEDS_APPROVAL));
+    expect(kind).toBe("waiting");
+    const nth = place.told.length;
+    const toolCallId = randomUUID();
+    const by = carriedOnBy(PERSON_INITIATOR, { at: new Date().toISOString() });
+    const over = here
+      .as(() =>
+        oneAtATime(
+          (turn) => turns.hold(turn),
+          runTurn,
+        )({
+          ownerUserId: here.tenant,
+          tenantId: here.tenant,
+          agentId: here.botId,
+          threadId: here.threadId,
+          routineId: "approval",
+          instruction: "",
+          initiator: by,
+          continuation: {
+            snapshot: {
+              runId: inboxId,
+              threadId: here.threadId,
+              toolCallId,
+              toolName: "pay",
+              args: {},
+              messages: [
+                { id: randomUUID(), role: "user", content: NEEDS_APPROVAL },
+                {
+                  id: randomUUID(),
+                  role: "assistant",
+                  content: "",
+                  toolCalls: [
+                    {
+                      id: toolCallId,
+                      type: "function",
+                      function: { name: "pay", arguments: "{}" },
+                    },
+                  ],
+                },
+              ],
+              state: {},
+              context: [],
+              forwardedProps: {},
+            },
+            result: { content: "付好了，接着通知老王" },
+            messageId: randomUUID(),
+          },
+        } as Parameters<typeof runTurn>[0]),
+      )
+      .catch(() => undefined);
+    await poll(() => place.told.length > nth);
+    const turn = place.told[nth];
+    if (!turn) throw new Error("no turn");
+    return {
+      over,
+      turn,
+      asks: (command: string) => here.asks(command, { runId: turn.runId, by }),
+    };
+  };
+  return { place, say, asksFor, goesOnApproved };
 }
+const NEEDS_APPROVAL = "付这笔款";
 
 test("「停下」 said in a chat app while the employee works: what it queued for the computer is not done either", async () => {
   const here = await world("chat-stop");
@@ -3059,6 +3131,61 @@ test("「停下」 said in a chat app that has since joined another conversation
   here.comesOnline();
   await settle(500);
   expect(here.ran).toEqual(["echo page"]);
+}, 20_000);
+
+test("「停下」 said in a chat app that has since joined another conversation: what it still had in line there is dropped, what the page asked for earlier stays", async () => {
+  const here = await world("chat-stop-in-line");
+  const { say, asksFor } = await inChatApp(here);
+  await here.asks("echo page", { runId: await here.turn() });
+  const { over, turn } = await asksFor("weekly");
+  const next = say("tell them too");
+  await settle(400);
+  await talksElsewhere(here);
+  const answer = await say("停下");
+  expect(answer).toContain("「weekly」停下了");
+  expect(answer).toContain("tell them too");
+  await Promise.all([over, next]);
+  expect(turn.state).toBe("aborted");
+  here.comesOnline();
+  await settle(500);
+  expect(here.ran).toEqual(["echo page"]);
+}, 20_000);
+
+test("「停下」 said in a chat app that has since joined another conversation: a step of what went on after an approval there is taken back", async () => {
+  const here = await world("chat-stop-approved");
+  const { say, goesOnApproved } = await inChatApp(here);
+  const { over, turn, asks } = await goesOnApproved();
+  await asks("echo queued");
+  await talksElsewhere(here);
+  // One more is on its way to the queue while they say it.
+  const looked = Promise.withResolvers<void>();
+  Object.assign(here.gate, { ms: 800, reached: looked.resolve });
+  const onItsWay = asks("echo on its way").catch(() => undefined);
+  await looked.promise;
+  expect(await say("停下")).toContain(`「${NEEDS_APPROVAL}」停下了`);
+  await over;
+  expect(turn.state).toBe("aborted");
+  await onItsWay;
+  here.comesOnline();
+  await settle(500);
+  expect(here.ran).toEqual([]);
+}, 20_000);
+
+test("「停下」 said in a chat app that has since joined another conversation: also once that has ended, with what it asked for besides", async () => {
+  const here = await world("chat-stop-approved-over");
+  const { say, asksFor, goesOnApproved } = await inChatApp(here);
+  const approved = await goesOnApproved();
+  await approved.asks("echo queued");
+  approved.turn.finish();
+  await approved.over;
+  const { over, turn } = await asksFor("weekly");
+  turn.finish();
+  await over;
+  await talksElsewhere(here);
+  expect(await say("停下")).toContain("停下了");
+  here.comesOnline();
+  await settle(500);
+  expect(here.ran).toEqual([]);
 }, 20_000);
 
 test("「停下」 said in a chat app just as the computer takes the step: it is not said to have stopped", async () => {

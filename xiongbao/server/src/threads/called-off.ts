@@ -73,6 +73,8 @@ export type Work = {
   /** The requesting turn (for answers, the card’s turn), and the turn it continues, if any. */
   runId?: string | undefined;
   turn?: string | undefined;
+  /** The message that turn works on, where it goes on after an approval as a turn of its own. */
+  card?: string | undefined;
   /** What had arranged that turn, where the person did not start it themselves ({@link arrangementOf}). */
   by?: string | undefined;
   /** An older server queued it, which did not say (`by`). */
@@ -716,6 +718,7 @@ export async function calledOff(
     threadId,
     runId,
     turn,
+    card,
     by,
     decidedAt,
     cameBackAt,
@@ -727,7 +730,8 @@ export async function calledOff(
   const when = (why: CalledOff, is: SQL) =>
     cases.push(sql`when ${is} then ${why}::text`);
   const scopes: Scope[] = [`bot:${agentId}`, `thread:${threadId}`];
-  for (const id of [runId, turn]) if (id) scopes.push(`turn:${id}`);
+  for (const id of new Set([runId, turn, card]))
+    if (id) scopes.push(`turn:${id}`);
   // What they said on the computer's card a card asks about itself (`goesOn` in `devices/store.ts`).
   // Going on with the one an approval was given for takes nothing of it back. Not every approval says which.
   if (about !== "speaking" && about !== "answered" && !work.noComputer)

@@ -171,6 +171,7 @@ export {
   WorkspaceTooLargeError,
 } from "./client";
 
+import { entryCardRefOf } from "../tasks/turn-cards";
 import { createFrameKeeper } from "./page-frame-capture";
 import type { PageFrameStore } from "./page-frames";
 import {
@@ -1928,6 +1929,9 @@ export function createComputerGateway(
         ? { ...output, element: { role: element.role, name: element.name } }
         : output;
     const continuation = currentApprovalContext();
+    // Read while its turn is still on: it may be over by the time this has been looked at.
+    const askedBy = askedFrom.getStore()?.runId ?? continuation?.runId;
+    const card = continuation?.cardRef ?? (askedBy && entryCardRefOf(askedBy));
     let approval: Awaited<ReturnType<ApprovalGate>>;
     /** What the gate was asked: the person's answer is about exactly this. */
     let asked: ApprovalCandidate | undefined;
@@ -2248,6 +2252,7 @@ export function createComputerGateway(
           ...(runId ? { runId } : {}),
           ...(by ? { by } : {}),
           ...(turn ? { turn } : {}),
+          ...(card && card !== runId ? { card } : {}),
           ...(wanted ? { decidedAt: wanted } : {}),
           ...(decidedAt ? { approvedAt: decidedAt.toISOString() } : {}),
           ...(here ? { cameBackAt: here } : {}),

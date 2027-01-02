@@ -275,7 +275,8 @@ export function createDeliveryRouter(deps: {
    * `line`: where it stands until its turn begins (`line.ts`). `goingOn`: whether anything said before the
    * message `id` has yet to begin, or is still at work (`PostgresAgentRunner.waitsBehind`). `stop`: stops what
    * runs in the conversation, or only the turn `runId`, as the page's stop button does; nothing when nothing
-   * ran, or else what it had been asked for, where that is known.
+   * ran, or else what it had been asked for, where that is known. `elsewhere`: the chat is no longer joined to
+   * that conversation, and what waits there is left alone but for what the stopped turn asked for.
    */
   waiting?: {
     line: InboundLine;
@@ -285,6 +286,7 @@ export function createDeliveryRouter(deps: {
     stop(
       scope: DeliveryScope,
       runId?: string,
+      elsewhere?: boolean,
     ): Promise<{ asked?: string } | undefined>;
     /**
      * Takes back what the turns of what was said in this chat have waiting for a computer, ended or not, in
@@ -623,7 +625,7 @@ export function createDeliveryRouter(deps: {
       const runs = said.every(({ begun }) => begun)
         ? said.map((one) => one.id)
         : [undefined];
-      for (const runId of runs) halted.push(await stop(where, runId));
+      for (const runId of runs) halted.push(await stop(where, runId, true));
     }
     if ((await giveUpSaid?.(scope, bindingId))?.length) halted.push({});
     const at = halted.filter((one) => one !== undefined);

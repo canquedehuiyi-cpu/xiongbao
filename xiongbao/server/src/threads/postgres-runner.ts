@@ -154,6 +154,7 @@ import {
   stoppingForLostAccess,
   wasStopped,
   watchForStop,
+  workOf,
 } from "./stopped-runs";
 import { watched } from "./thread-viewers";
 import {
@@ -1262,6 +1263,12 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
     return store?.currentRunId && ownWorkOf(store.currentRunId)
       ? store.agent?.messages.findLast(({ role }) => role === "user")
       : undefined;
+  }
+
+  /** The turn it began with ({@link atWorkOn}): what goes on after an approval has a name of its own. */
+  workAt(threadId: string): string | undefined {
+    const runId = ɵGLOBAL_STORE.peek(threadId)?.currentRunId;
+    return runId && ownWorkOf(runId) ? workOf(runId) : undefined;
   }
 
   /**
