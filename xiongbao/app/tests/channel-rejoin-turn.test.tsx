@@ -1345,3 +1345,93 @@ test("原因里已经叫人先核对了：不再接一句意思一样的", async
   await page.findByText(RUN_ENDED_EARLY, undefined, { timeout: 4_000 });
   expect(seen(page)).not.toMatch(/这一轮员工已经开始了/);
 }, 20_000);
+
+const passing = (ms: number) =>
+  act(async () => {
+    await new Promise((resolve) => setTimeout(resolve, ms));
+  });
+/** 接上别处开着的一轮，接稳了。 */
+async function followsElsewhere(page: Page) {
+  begunElsewhere();
+  await act(async () => rosterSays(true));
+  await waitFor(() => expect(stopButton(page)).toBeTruthy(), {
+    timeout: 4_000,
+  });
+  await act(async () => say("pc-1", "正在写第一封，", "open"));
+  await pastTheDeadline();
+}
+const pressStop = (page: Page) =>
+  userEvent.setup({ document }).click(stopButton(page) as HTMLElement);
+
+test("停别处的一轮时正好断网，停止没送到：连上以后照实看得到它还在做，能再停", async () => {
+  const page = await open();
+  await followsElsewhere(page);
+  online = false;
+  await pressStop(page);
+  await act(async () => goOffline());
+  await passing(1_000);
+  await act(async () => goOnline());
+  await waitFor(() => expect(stopButton(page)).toBeTruthy(), {
+    timeout: 8_000,
+  });
+  // 服务器没听到停止，那一轮照做。
+  expect(stops).toBe(0);
+  expect(running).toBe("elsewhere");
+  await pressStop(page);
+  await waitFor(() => expect(stops).toBe(1));
+}, 40_000);
+
+test("停过别处的前一轮，跟着后一轮时断网：后一轮没人停过，排着的一句接着排，不算没发出去", async () => {
+  const page = await open();
+  await followsElsewhere(page);
+  onIdle = () => {
+    onIdle = null;
+    startRun("elsewhere-2", {
+      threadId: channel.threadId,
+      runId: "elsewhere-2",
+      messages: [{ id: "from-pc-2", role: "user", content: "电脑上加的一句" }],
+    });
+  };
+  await pressStop(page);
+  await page.findByText("电脑上加的一句", undefined, { timeout: 8_000 });
+  await pastTheDeadline();
+  await type(page, "手机上加的一句", "排队发送");
+  await act(async () => goOffline());
+  await passing(3_000);
+  await act(async () => goOnline());
+  await waitFor(() => expect(streams.size).toBe(1), { timeout: 8_000 });
+  expect(running).toBe("elsewhere-2");
+  expect(unsentAt(place)).toEqual([]);
+  expect(runs).toHaveLength(0);
+  await act(async () => {
+    say("pc-2", "加好了。", "all");
+    endRun();
+    rosterSays(false);
+  });
+  await waitFor(() => expect(runs).toHaveLength(1), { timeout: 10_000 });
+  expect(asked(runs[0])?.at(-1)).toBe("手机上加的一句");
+  await act(async () => endRun());
+}, 50_000);
+
+test("十步同时在做，连接悄悄关上又接回来：十步都还写着在做，没有几步改口", async () => {
+  const page = await halfway();
+  await act(async () => goOffline());
+  await rejoined(page);
+  await pastTheDeadline();
+  await act(async () => {
+    for (let n = 0; n < 10; n += 1) writeFile(`many-${n}`, "step-2");
+  });
+  const going = () => seen(page).match(/正在运行/g)?.length;
+  await waitFor(() => expect(going()).toBe(10));
+  const [before] = streams;
+  await act(async () => before?.end());
+  await waitFor(
+    () => {
+      expect(streams.size).toBe(1);
+      expect(streams.has(before as never)).toBe(false);
+    },
+    { timeout: 8_000 },
+  );
+  await passing(1_000);
+  expect(going()).toBe(10);
+}, 40_000);
