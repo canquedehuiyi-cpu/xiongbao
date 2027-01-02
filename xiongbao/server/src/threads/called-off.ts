@@ -109,6 +109,7 @@ const TAKEN_BACK = "work.taken-back";
  * left the one it had used for another (`left`), which going on with the same one again does not hide: once
  * for the conversation, and once for each computer that was not the one they went on with (`/<deviceId>`).
  * `removed`: a computer, which may be paired again ({@link removedSince}).
+ * `handed`: a computer that was another account's in between ({@link handedOnSince}).
  */
 type Scope =
   | `bot:${string}`
@@ -117,6 +118,7 @@ type Scope =
   | `computer:${string}`
   | `left:${string}`
   | `removed:${string}`
+  | `handed:${string}`
   | `goal:${string}`
   | `routine:${string}`
   | `automation:${string}`
@@ -172,18 +174,63 @@ export async function writeTakenBack(
         updated_at = now()`);
 }
 
-/** Whether they removed this computer since then. Paired again since or not, it is not what they had approved. */
-export async function removedSince(
+/** Whether it became so of this computer of theirs since then, or, where it is not known which, of any. */
+async function becameSince(
+  handle: Handle,
+  tenantId: string,
+  what: "removed" | "handed",
+  deviceId: string | undefined,
+  since: Moment,
+): Promise<boolean> {
+  const key = keyOf(tenantId, `${what}:${deviceId ?? ""}`);
+  const [mark] = await handle.execute(sql`
+    select 1 from ${workItems}
+    where tenant_id = ${tenantId} and kind = ${TAKEN_BACK}
+      and ${deviceId ? sql`key = ${key}` : sql`starts_with(key, ${key}::text)`}
+      and finished_at >= ${moment(since)}
+    limit 1`);
+  return mark !== undefined;
+}
+
+/**
+ * Whether they removed this computer since then. Paired again since or not, it is not what they had approved.
+ * Where the approval does not say which computer it was for, it may have been any they removed.
+ */
+export const removedSince = (
+  handle: Handle,
+  tenantId: string,
+  deviceId: string | undefined,
+  since: Moment,
+) => becameSince(handle, tenantId, "removed", deviceId, since);
+
+/** The same of one that was connected to another account since then, or cannot say that it was not, and is back. */
+export const handedOnSince = (
+  handle: Handle,
+  tenantId: string,
+  deviceId: string | undefined,
+  since: Moment,
+) => becameSince(handle, tenantId, "handed", deviceId, since);
+
+/** Either of the two, which is when what they approved for it before no longer counts. */
+export const computerChangedSince = async (
   handle: Handle,
   tenantId: string,
   deviceId: string,
   since: Moment,
-): Promise<boolean> {
-  const [mark] = await handle.execute(sql`
-    select 1 from ${workItems}
-    where tenant_id = ${tenantId} and kind = ${TAKEN_BACK}
-      and key = ${keyOf(tenantId, `removed:${deviceId}`)} and finished_at >= ${moment(since)}`);
-  return mark !== undefined;
+): Promise<boolean> =>
+  (await removedSince(handle, tenantId, deviceId, since)) ||
+  (await handedOnSince(handle, tenantId, deviceId, since));
+
+/** When they last removed this computer, if they ever did. */
+export async function removedAt(
+  handle: Handle,
+  tenantId: string,
+  deviceId: string,
+): Promise<Date | undefined> {
+  const [mark] = await handle.execute<{ at: string }>(sql`
+    select finished_at::text as at from ${workItems}
+    where tenant_id = ${tenantId} and kind = ${TAKEN_BACK} and key = ${keyOf(tenantId, `removed:${deviceId}`)}`);
+  return mark && new Date(mark.at);
 }
 
 /** The computers they ever removed: one may be paired again, and what was approved for it is still there. */

@@ -54,6 +54,7 @@ function memoryQueue() {
     },
     pending: async (target) => items.get(keyOf(target))?.length ?? 0,
     uncertain: async () => 0,
+    outlived: async () => false,
     reviews: async () => [],
     review: async () => false,
     receipt: async (target, key) =>

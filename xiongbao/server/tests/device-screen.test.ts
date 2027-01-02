@@ -232,7 +232,12 @@ test("the runner socket relays screen frames only while it is the device's live 
   const store: RunnerStore = { isCurrent: asked, heartbeat: asked };
   const ws = {
     data: {
-      runner: { ...deviceA, id: "row-1", credentialVersion: "v1" },
+      runner: {
+        ...deviceA,
+        id: "row-1",
+        account: null,
+        credentialVersion: "v1",
+      },
       connection,
     },
     send: () => undefined,
@@ -259,7 +264,14 @@ test("a runner opening asks for the screens still being watched", async () => {
   fresh.subscribe(v.socket, watchA);
   await runnerOpen(
     {
-      data: { runner: { ...deviceA, id: "row-1", credentialVersion: "v1" } },
+      data: {
+        runner: {
+          ...deviceA,
+          id: "row-1",
+          account: null,
+          credentialVersion: "v1",
+        },
+      },
       send: reopened.socket.send,
     },
     store,

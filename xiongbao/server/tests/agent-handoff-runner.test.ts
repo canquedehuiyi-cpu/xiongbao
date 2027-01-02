@@ -55,6 +55,8 @@ function runner(options?: {
   onSettled?: () => Promise<void>;
   /** What the asking conversation answers when it is told that a hop was given up. */
   sayStopped?: () => Promise<boolean>;
+  /** Whether the computer of the one asked was removed or somebody else's since. */
+  computerChanged?: () => Promise<boolean>;
 }) {
   const calls: Array<{ verb: string; key: string; owner?: string }> = [];
   const events: string[] = [];
@@ -176,6 +178,7 @@ function runner(options?: {
         said.push(line);
         return (await options?.sayStopped?.()) ?? true;
       },
+      computerChanged: options?.computerChanged,
       delivery: {
         deliver: async ({ work, message, shown, assertion }) => {
           delivered.push({ message, assertion });
@@ -609,6 +612,85 @@ describe("a hop that failed for good", () => {
     } finally {
       configureQueuedSignIn({});
     }
+  });
+
+  for (const [what, error, told, uncounted] of [
+    ["was being done", new Error("The run was stopped."), "请先核对", false],
+    ["could not begin", new ThreadBusyError("busy"), "还没开始", true],
+  ] as const)
+    test(`a hop that ${what} as its computer changed, and the asking conversation is mid-run: put back, and what is said later is so still`, async () => {
+      let changed = false;
+      const {
+        runner: sweeper,
+        released,
+        said,
+        reasons,
+      } = runner({
+        deliver: async () => {
+          changed = true;
+          throw error;
+        },
+        computerChanged: async () => changed,
+        sayStopped: async () => false,
+      });
+      await sweeper.sweep();
+      expect(said).toEqual([
+        expect.objectContaining({ text: expect.stringContaining(told) }),
+      ]);
+      // Counted where it had begun: the next claim then says so too.
+      expect(released.map((each) => each.uncounted)).toEqual([uncounted]);
+      expect(reasons).toEqual([]);
+    });
+
+  const claimed = (key: string, attempts: number) => ({
+    kind: "bot.message" as const,
+    tenantId: "user-1",
+    key,
+    payload: WORK,
+    attempts,
+  });
+
+  test("whether the computer changed cannot be looked up before a hop begins: it alone is put back, as if never tried", async () => {
+    let asked = 0;
+    const {
+      runner: sweeper,
+      calls,
+      released,
+      said,
+    } = runner({
+      claimed: [claimed("first", 1), claimed("second", 1)],
+      computerChanged: async () => {
+        asked += 1;
+        if (asked === 1) throw new Error("the database went away");
+        return false;
+      },
+    });
+    const report = await sweeper.sweep();
+    expect(calls).toEqual([
+      { verb: "release", key: "first", owner: "replica-a" },
+      { verb: "finish", key: "second", owner: "replica-a" },
+    ]);
+    expect(released.map((each) => each.uncounted)).toEqual([true]);
+    expect(report.delivered).toEqual(["researcher"]);
+    expect(said).toEqual([]);
+  });
+
+  test("whether the computer changed cannot be looked up after the last try went wrong: they are told all the same", async () => {
+    let went = false;
+    const { runner: sweeper, offered } = runner({
+      claimed: [claimed("run-1:abc", 5)],
+      deliver: async () => {
+        went = true;
+        throw new Error("The run was stopped.");
+      },
+      computerChanged: async () => {
+        if (went) throw new Error("the database went away");
+        return false;
+      },
+    });
+    await sweeper.sweep();
+    expect(offered).toHaveLength(1);
+    expect(offered[0]?.answerIn).toBe("thread-1");
   });
 
   test("an answer given before the cut is still carried home", async () => {

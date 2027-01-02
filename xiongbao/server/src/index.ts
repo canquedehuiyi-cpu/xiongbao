@@ -72,7 +72,10 @@ import { wireCoordination } from "./agents/coordination-wiring";
 import { createAgentFetch } from "./agents/endpoint";
 import { createHandoffDesk } from "./agents/handoff";
 import { createHandoffRunner } from "./agents/handoff-runner";
-import { startHandoffDelivery } from "./agents/handoff-wiring";
+import {
+  sayWhereTurnWasAsked,
+  startHandoffDelivery,
+} from "./agents/handoff-wiring";
 import {
   createHardModelRoutes,
   createHardModelStore,
@@ -778,6 +781,7 @@ import {
   loadTenantPackage,
   synchronizeTenantPackage,
 } from "./tenant-package";
+import { computerChangedSince } from "./threads/called-off";
 import { createChatServerTools } from "./threads/chat-server-tools";
 import {
   advisoryThreadLock,
@@ -2673,6 +2677,10 @@ await startupLifecycle.run(async (startup) => {
       ).includes(toBotId),
     // The same grants, listed, so a name that matches no Bot is answered with the ones it may ask.
     addressable: (fromBotId) => pluginStore.botsReachableFrom(fromBotId),
+    computerChanged: (userId, deviceId, since) =>
+      runAsTenant(userId, () =>
+        computerChangedSince(database, userId, deviceId, since),
+      ),
     /*
      * Deferred rather than passed directly, because `actorFor` is defined further down with the rest
      * of the run-building collaborators. It is only ever called during a hop, long after this module
@@ -4102,14 +4110,7 @@ await startupLifecycle.run(async (startup) => {
         failed: true,
         onlyUnsettled: true,
       }),
-    tell: ({ tenantId, agentId, threadId, turnId, text }) =>
-      sayWhereAsked({
-        tenantId,
-        agentId,
-        threadId,
-        id: `acp-dropped-${turnId}`,
-        text,
-      }),
+    tell: sayWhereTurnWasAsked(database, sayWhereAsked),
   });
 
   /*

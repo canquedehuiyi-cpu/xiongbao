@@ -102,8 +102,9 @@ export async function runnerOpen(
     ws.data.opening = undefined;
     opened();
   }
-  const { tenantId, deviceId } = ws.data.runner;
-  ws.send(JSON.stringify({ type: "welcome" }));
+  const { tenantId, deviceId, account } = ws.data.runner;
+  // With whose computer it is, for one that was paired before the server said so.
+  ws.send(JSON.stringify({ type: "welcome", ...(account ? { account } : {}) }));
   // Anybody still watching a coworker on this machine gets the screen back without reloading.
   screens?.resume({ tenantId, deviceId });
 }
