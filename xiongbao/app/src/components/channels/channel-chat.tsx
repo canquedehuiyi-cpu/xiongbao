@@ -1956,7 +1956,7 @@ export function ChannelChat({
     window.addEventListener("online", now);
 
     const joinAgain = async (running: boolean) => {
-      const drawn = agentRef.current.messages;
+      const drawn = withoutMadeUpAnswers(agentRef.current.messages);
       joiningAgain.current = true;
       setHeld(drawn);
       const from = Date.now();
@@ -2023,6 +2023,7 @@ export function ChannelChat({
           onSettled(answer);
           if (place) forgetArrived(place, answer.taken);
           if (followingRef.current === null) return;
+          if (answer.idle) stoppedElsewhere.current = false;
         } else if (!busy && stoppedElsewhere.current) return follow(null);
         if (answer?.idle) {
           if (behind && answer !== CONVERSATION_GONE) {
@@ -2055,6 +2056,8 @@ export function ChannelChat({
             const joined = await joinAgain(true);
             if (over) return;
             if (joined.carried) tries = 0;
+            if (joined.carried && !joined.lost && !joined.broken)
+              stoppedElsewhere.current = false;
             // A turn over in a moment is brought whole, and nothing is carried.
             if (joined.carried || joined.brought) misses = 0;
             if (!joined.broken && !joined.lost) {
@@ -2105,9 +2108,12 @@ export function ChannelChat({
       check();
       unsubscribe = queryClient.getQueryCache().subscribe(check);
     });
+    const again = () => void lookRef.current();
+    window.addEventListener("online", again);
     return () => {
       over = true;
       unsubscribe();
+      window.removeEventListener("online", again);
     };
   }, [channel.id, joinGatePromise]);
 
