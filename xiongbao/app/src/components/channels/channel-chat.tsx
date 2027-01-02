@@ -682,9 +682,12 @@ export function ChannelChat({
    * server said so itself, and takes no message until it can. Read again before the next one (`deliver`).
    */
   const historyMissing = useRef<"unread" | "refused" | null>(null);
+  /** This agent was given it once: a server that refuses a message later takes nothing of it off the screen. */
+  const historyWasRead = useRef(false);
   const historyRefused = () => historyMissing.current === "refused";
   // Ahead of the join below, which is told the same way when it cannot replay the conversation.
   useEffect(() => {
+    historyWasRead.current = false;
     const subscription = agent.subscribe?.({
       onRunErrorEvent: ({ event }) => {
         if (event.message === HISTORY_UNREAD)
@@ -979,8 +982,10 @@ export function ChannelChat({
           setHistoryAvailability(stored.availability);
           // A gateway snapshot may be partial; neither it nor a later send proves this read succeeded.
           setHistoryReadFailed(stored.availability === "unavailable");
-          if (stored.availability === "ready") historyMissing.current = null;
-          else historyMissing.current ??= "unread";
+          if (stored.availability === "ready") {
+            historyMissing.current = null;
+            historyWasRead.current = true;
+          } else historyMissing.current ??= "unread";
         }
       } finally {
         // Cleared on failure too: placeholders over an empty transcript promise messages that are
@@ -1094,6 +1099,7 @@ export function ChannelChat({
           setHistoryAvailability("ready");
           setHistoryReadFailed(false);
           historyMissing.current = null;
+          historyWasRead.current = true;
           const current = agentRef.current;
           const messages = mergeStoredMessages(
             withCurrentA2uiVersions(current.messages),
@@ -1383,8 +1389,9 @@ export function ChannelChat({
     /*
      * THE HISTORY THAT COULD NOT BE READ IS READ AGAIN FIRST. The Bot is told what this screen holds, so a
      * message sent without it was answered as the first of a new conversation, long after the server could
-     * read the rest. While it still cannot be read, a server that said so takes no message, and none is sent;
-     * any other failure is this screen's alone, and is no reason to keep somebody from talking.
+     * read the rest. While it still cannot be read, a server that said so takes no message, and none is sent
+     * from a screen that never had it; any other failure is this screen's alone, and is no reason to keep
+     * somebody from talking.
      */
     if (historyMissing.current) {
       const stored = await readThreadMessages(channel.threadId, runtimeAgentId);
@@ -1399,9 +1406,13 @@ export function ChannelChat({
         setHistoryAvailability("ready");
         setHistoryReadFailed(false);
         historyMissing.current = null;
-      } else if (historyRefused()) {
+        historyWasRead.current = true;
+      } else if (historyRefused() && !historyWasRead.current) {
         setRunError(HISTORY_UNREAD);
         throw new Error(HISTORY_UNREAD);
+      } else {
+        // Whether it takes messages again is the server's to say.
+        historyMissing.current = "unread";
       }
     }
     /*
