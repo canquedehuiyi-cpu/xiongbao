@@ -203,17 +203,19 @@ function Get-Deeds([string]$Program, [int[]]$Roots, [datetime]$From, [int[]]$Run
     $alive = @{}
     $ended = @{}
     $gaps = [Collections.Generic.List[double]]::new()
+    $back = [Collections.Generic.List[double]]::new()
+    $at = [datetime]::MinValue
     $lives = [Collections.Generic.List[object]]::new()
     $programs = [Collections.Generic.List[object]]::new()
     foreach ($event in Read-Audit 4688, 4689 $From) {
+        if ($event.At -lt $at) { $back.Add(($at - $event.At).TotalMilliseconds) }
+        $at = $event.At
         if ($event.Id -eq 4689) {
             $ended[$event.ProcessId] = $event.At
             if ($alive[$event.ProcessId]) { $alive[$event.ProcessId].To = $event.At; $alive.Remove($event.ProcessId) }
             continue
         }
         $new = [long]"$($event.NewProcessId)"
-        # Given on, so whoever had it is gone, also where Windows did not say so.
-        if ($alive[$new]) { $alive[$new].To = $event.At; $alive.Remove($new) }
         $early = $event.At.AddMilliseconds(-50)
         $since = $early
         if ($ended[$new]) {
@@ -288,16 +290,18 @@ function Get-Deeds([string]$Program, [int[]]$Roots, [datetime]$From, [int[]]$Run
         Say "INFO 审计：有 $($former.Count) 条记录，是 $Program 这边的程序接手进程号以前、上一个程序留下的，不算在它头上："
         $former | Sort-Object | ForEach-Object { Say "       $_" }
     }
-    [pscustomobject]@{ Ids = @($of.Keys | Sort-Object); Programs = $programs; RunOpened = $runs; Objects = @($objects | Sort-Object); Written = @($written | Sort-Object); Connections = @($connections | Sort-Object); Listening = @($open | Sort-Object); Udp = @($taken | Sort-Object); UdpTalk = @($talk | Sort-Object); Names = @($names | Sort-Object); Seen = $seen; Gaps = @($gaps | Sort-Object); Former = @($former | Sort-Object) }
+    [pscustomobject]@{ Lives = $lives; Programs = $programs; RunOpened = $runs; Objects = @($objects | Sort-Object); Written = @($written | Sort-Object); Connections = @($connections | Sort-Object); Listening = @($open | Sort-Object); Udp = @($taken | Sort-Object); UdpTalk = @($talk | Sort-Object); Names = @($names | Sort-Object); Seen = $seen; Gaps = @($gaps | Sort-Object); Back = @($back | Sort-Object -Descending); Former = @($former | Sort-Object) }
 }
 # What these processes asked of the start-at-login key while `Trace` was written: how often it was opened, and each
-# value asked for by name. Anything else done to it is named by its event's number.
-function Read-RunKey([string]$Trace, [long[]]$Ids) {
+# value asked for by name. Anything else done to it is named by its event's number. `Lives` are as in Get-Deeds.
+function Read-RunKey([string]$Trace, $Lives) {
     $opened = 0
     $asked = [Collections.Generic.List[string]]::new()
-    foreach ($id in $Ids) {
+    foreach ($life in $Lives) {
         $held = [Collections.Generic.HashSet[string]]::new()
-        foreach ($record in Get-WinEvent -Path $Trace -Oldest -FilterXPath "*[System[Execution[@ProcessID=$id]]]" -ErrorAction SilentlyContinue) {
+        foreach ($record in Get-WinEvent -Path $Trace -Oldest -FilterXPath "*[System[Execution[@ProcessID=$($life.Process)]]]" -ErrorAction SilentlyContinue) {
+            $at = $record.TimeCreated.ToUniversalTime()
+            if ($at -lt $life.From -or $at -gt $life.To) { continue }
             $opens = $record.Id -in 1, 2 -and @($record.Properties | Where-Object { "$($_.Value)" -match '(^|\\)CurrentVersion\\Run$' })
             if (-not $opens -and -not $held.Count) { continue }
             $of = @{}
@@ -582,8 +586,8 @@ try {
     Test-That (-not $asked -and -not $inside) '不带任何测试设置、照平常那样打开：能上线，网页组件没有调试端口，客户端程序里也没有这个开关' ($asked + $inside)
     Test-Ports $deeds @() '审计：照平常那样打开时，没有监听任何端口，也没有收发过 UDP'
     Test-That (-not $deeds.Objects -and -not ($deeds.Connections -notmatch $loopback)) '审计：照平常那样打开时，同样没有碰正式版，只连本机' ($deeds.Objects + $deeds.Connections)
-    $known = Read-RunKey $trace $control.Id
-    $run = Read-RunKey $trace $deeds.Ids
+    $known = Read-RunKey $trace @{ Process = $control.Id; From = $plain.ToUniversalTime(); To = [datetime]::MaxValue }
+    $run = Read-RunKey $trace $deeds.Lives
     Remove-Item -LiteralPath $trace
     Test-That ($known.Asked -ccontains 'xiongbao-device' -and $run.Opened -eq $deeds.RunOpened -and -not ($run.Asked -cnotmatch '^MicrosoftEdgeAutoLaunch_[0-9A-F]{32}$')) "跟踪：开机启动那一项是全账户共用的，微软的网页组件打开过 $($run.Opened) 次，只问它自己的 MicrosoftEdgeAutoLaunch_…，没有问正式版那一条；对照程序问正式版那一条，被记下来了" (@("审计记下 $($deeds.RunOpened) 次") + $run.Asked + '对照' + $known.Asked)
     # The usual order: the installed app starts at login, and the trial is opened later. This time after a
@@ -618,6 +622,8 @@ try {
     Say "INFO 审计：甲乙两轮里试用版打开 $($trials.Count) 次，一共启动了 $($deeds.Programs.Count) 个进程，这段时间 Windows 记下 $($deeds.Seen) 条文件和注册表访问"
     $deeds.Programs | Group-Object { Split-Path -Leaf $_.Path } | ForEach-Object { Say "       $($_.Count) 个 $($_.Name)" }
     Say "INFO 审计：进程号在前一个程序结束后又给了别的程序 $($deeds.Gaps.Count) 回，其中 50 毫秒内的 $(@($deeds.Gaps -lt 50).Count) 回$(if ($deeds.Gaps) { "，最快的几回隔 $(($deeds.Gaps | Select-Object -First 5 | ForEach-Object { '{0:0.0}' -f $_ }) -join '、') 毫秒" })"
+    # What whose a record is rests on: every one of these programs has ended by now, and the log is in the order of time.
+    Say "INFO 审计：试用版的进程里，Windows 没有记下结束的 $(@($deeds.Lives | Where-Object { $_.To -eq [datetime]::MaxValue }).Count) 个；启动和结束的记录里，比前一条时间早的 $($deeds.Back.Count) 条$(if ($deeds.Back) { '，最多早 {0:0.0} 毫秒' -f $deeds.Back[0] })"
     Test-That (-not $deeds.Objects) '审计：试用版的所有进程没有打开过正式版的任何文件、文件夹和注册表项；开机启动那一项，客户端和 runner 没有碰过' $deeds.Objects
     $parts = 'xiongbao-trial.exe', 'xiongbao-trial-runner.exe', 'msedgewebview2.exe'
     $names = @($deeds.Programs | ForEach-Object { Split-Path -Leaf $_.Path })
@@ -632,6 +638,8 @@ try {
     Test-Ports $deeds "msedgewebview2.exe 127.0.0.1:$cdp" '审计：除了验证用的调试端口，试用版没有监听任何端口，也没有收发过 UDP'
     $usual = Get-Deeds 'xiongbao-device.exe' $formals $from
     Say "INFO 审计：网页组件自己的习惯，两边比一比。打开开机启动那一项：试用版 $($deeds.RunOpened) 次（开了 $($trials.Count) 回），正式版 $($usual.RunOpened) 次（开了 $($formals.Count) 回）；临时占用 UDP 口：试用版 $($deeds.Udp.Count) 个，正式版 $($usual.Udp.Count) 个"
+    Say 'INFO 审计：正式版自己的 runner 打开过正式版的这些：'
+    $usual.Objects -match '^xiongbao-runner\.exe ' | ForEach-Object { Say "       $_" }
     $reached = @((Invoke-RestMethod -NoProxy -Uri "$trap/__seen" -TimeoutSec 5).seen | Where-Object path -ne '/control')
     Say "INFO 外部地址那一头收到的请求（系统代理指着它，别的程序的也在里面；试用版的看上面的审计）：$($reached.Count) 个"
     $reached | Select-Object -First 20 | ForEach-Object { Say "       $($_.method) $($_.path) $($_.agent)" }

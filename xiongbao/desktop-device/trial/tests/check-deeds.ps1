@@ -4,15 +4,18 @@
 # number alone does not say whose a record is. Runs anywhere PowerShell does.
 $ErrorActionPreference = 'Stop'
 $script = [Management.Automation.Language.Parser]::ParseFile((Join-Path $PSScriptRoot 'isolation-windows.ps1'), [ref]$null, [ref]$null)
-$function = $script.Find({ $args[0] -is [Management.Automation.Language.FunctionDefinitionAst] -and $args[0].Name -eq 'Get-Deeds' }, $true)
+$functions = $script.FindAll({ $args[0] -is [Management.Automation.Language.FunctionDefinitionAst] -and $args[0].Name -in 'Get-Deeds', 'Read-RunKey' }, $true)
 $lines = $script.FindAll({ $args[0] -is [Management.Automation.Language.AssignmentStatementAst] -and "$($args[0].Left)" -in '$formalObjects', '$webViewRun' }, $true)
-if (-not $function -or $lines.Count -ne 2) { throw 'isolation-windows.ps1 no longer has what is tried here.' }
-foreach ($part in @($lines) + $function) { . ([scriptblock]::Create($part.Extent.Text)) }
+if ($functions.Count -ne 2 -or $lines.Count -ne 2) { throw 'isolation-windows.ps1 no longer has what is tried here.' }
+foreach ($part in @($lines) + @($functions)) { . ([scriptblock]::Create($part.Extent.Text)) }
 $lookups = 'lookups'
 function Start-Sleep {}
 function Say {}
 function Read-Audit([int[]]$Ids, [datetime]$From) { $records | Where-Object { $_.Id -in $Ids } }
-function Get-WinEvent { $records | Where-Object Id -EQ 3006 | ForEach-Object { [pscustomobject]@{ ProcessId = $_.ProcessId; TimeCreated = $_.At; Properties = @([pscustomobject]@{ Value = $_.Name }) } } }
+function Get-WinEvent([string]$Path, [string]$FilterXPath, [switch]$Oldest, $FilterHashtable, $ErrorAction) {
+    if ($Path) { return $traced | Where-Object { $FilterXPath.Contains("ProcessID=$($_.ProcessId)]") } }
+    $records | Where-Object Id -EQ 3006 | ForEach-Object { [pscustomobject]@{ ProcessId = $_.ProcessId; TimeCreated = $_.At; Properties = @([pscustomobject]@{ Value = $_.Name }) } }
+}
 
 $zero = [datetime]::UtcNow
 $formal = 'C:\Users\a\AppData\Roaming\com.xiongbao.device'
@@ -49,8 +52,6 @@ Try-It 'the same between two web views, which have one name: not the trial''s' @
     (Starts 900 200 104 'msedgewebview2.exe'), (Reads 980 104 'msedgewebview2.exe' 'Preferences'), (Ends 990 104), (Starts 1000 100 104 'msedgewebview2.exe'), (Ends 1100 104)) "msedgewebview2.exe 4663 0x1 $formal\Preferences"
 Try-It 'the number goes from the trial to the installed app: not the trial''s' @() @(
     (Starts 900 100 104 'xiongbao-trial-runner.exe'), (Ends 990 104), (Starts 1000 200 104 'xiongbao-runner.exe'), (Reads 1010 104 'xiongbao-runner.exe' $roots), (Ends 1100 104))
-Try-It 'the same, and Windows did not say that the trial''s had ended: not the trial''s' @() @(
-    (Starts 900 100 104 'xiongbao-trial-runner.exe'), (Starts 1000 200 104 'xiongbao-runner.exe'), (Reads 1010 104 'xiongbao-runner.exe' $roots), (Ends 1100 104))
 Try-It 'what Windows itself does carries no program name: not the trial''s, and no error' @() @(
     (Starts 1000 100 104 'xiongbao-trial-runner.exe'), (At 1010 4663 4 @{ ProcessName = ''; ObjectName = "$formal\$roots"; AccessMask = '0x1' })
     (At 1011 5156 4 @{ DestAddress = '10.0.0.9'; DestPort = '443'; Protocol = '6' }), (Ends 1100 104))
@@ -66,4 +67,19 @@ Try-It 'a write and a connection from before the number changed hands that name 
 Try-It 'an end that Windows dates after the next start takes nothing from the trial' @("msedgewebview2.exe 4663 0x1 $formal\Preferences", 'evil.example') @(
     (Starts 900 200 104 'msedgewebview2.exe'), (Ends 1005 104), (Starts 1000 100 104 'msedgewebview2.exe')
     (Reads 1003 104 'msedgewebview2.exe' 'Preferences'), (At 1004 3006 104 @{ Name = 'evil.example' }), (Ends 1100 104))
+
+# The start-at-login key, in the trace: opened, asked for one value, closed.
+function Asks([double]$Ms, [long]$Process, [string]$Value) {
+    foreach ($step in @{ Id = 2; Fields = @{ KeyObject = '0x1'; Status = '0'; RelativeName = 'Software\Microsoft\Windows\CurrentVersion\Run' } }, @{ Id = 7; Fields = @{ KeyObject = '0x1'; ValueName = $Value } }, @{ Id = 13; Fields = @{ KeyObject = '0x1' } }) {
+        $data = ($step.Fields.GetEnumerator() | ForEach-Object { "<Data Name='$($_.Key)'>$($_.Value)</Data>" }) -join ''
+        [pscustomobject]@{ Id = $step.Id; ProcessId = $Process; TimeCreated = $zero.AddMilliseconds($Ms); Properties = @($step.Fields.Values | ForEach-Object { [pscustomobject]@{ Value = $_ } }) } |
+            Add-Member -PassThru -MemberType ScriptMethod -Name ToXml -Value { "<Event><EventData>$data</EventData></Event>" }.GetNewClosure()
+    }
+}
+$records = @((Starts 0 $PID 100 'xiongbao-trial.exe'), (Starts 900 200 104 'msedgewebview2.exe'), (Ends 990 104), (Starts 1000 100 104 'msedgewebview2.exe'), (Ends 1100 104))
+$traced = @(Asks 980 104 'the installed app''s') + @(Asks 1050 104 'the trial''s') + @(Asks 1200 104 'somebody else''s')
+$run = Read-RunKey 'trace' (Get-Deeds 'xiongbao-trial.exe' 100 $zero).Lives
+$same = $run.Opened -eq 1 -and "$($run.Asked)" -ceq 'the trial''s'
+Write-Host "$($same ? 'PASS' : 'FAIL') what was asked of the start-at-login key, before, while and after the trial had the number: only the trial's$($same ? '' : "`n  found: opened $($run.Opened), asked $($run.Asked -join ' | ')")"
+if (-not $same) { $wrong.Add('start-at-login key') }
 if ($wrong) { throw "$($wrong.Count) wrong, see FAIL above." }
