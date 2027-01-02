@@ -385,6 +385,40 @@ describe("what an approval does not show is counted, never dropped in silence", 
     ).toBe(`To 31 人、Body ${body.length} 字`);
   });
 
+  test("an argument that is null is named: it can take away what was there, as a link's end date", () => {
+    const action = {
+      toolRef: "drive/update_share_link",
+      scope: "drive",
+      args: { file_id: "f1", expires_at: null, note: undefined },
+    };
+    expect(approvalContent(action)).toEqual({
+      kind: "fields",
+      fields: [
+        { label: "File ID", value: "f1" },
+        { label: "写明为空", value: "Expires at" },
+      ],
+    });
+    expect(approvalAmounts(action)).toBe("File ID 2 字、Expires at 为空");
+    // One line for all of them, after what the action does carry, and one more than fits is counted too.
+    const many = Object.fromEntries(
+      Array.from({ length: 200 }, (_, n) => [`field_${n}`, null]),
+    );
+    const lines = approvalDetails({ ...many, to: "a@b.cn", bcc: null });
+    expect(lines.map(({ label }) => label)).toEqual(["To", "写明为空"]);
+    expect(lines[1]?.value).toStartWith("Field 0、Field 1、");
+    expect(lines[1]?.value).toEndWith("、Field 199、Bcc");
+    expect(lines[1]?.folded?.note).toMatch(/^共 \d+ 字，还有 \d+ 字没显示$/);
+    // A Bcc that is nobody is not said where there is no room, and the rest comes last.
+    expect(
+      approvalAmounts({
+        toolRef: "mail/send_email",
+        args: { ...many, body: "Hi.", to: "a@b.cn", bcc: null },
+      }),
+    ).toBe(
+      "To 6 字、Body 3 字、Field 0 为空、Field 1 为空、Field 2 为空、Field 3 为空等 202 项",
+    );
+  });
+
   test("a surface with no room for the content names what it leaves out", () => {
     const amounts = (args: unknown, toolRef = "mail/send_email") =>
       approvalAmounts({ toolRef, args });
