@@ -64,6 +64,8 @@ jobs:
         run: bun install --frozen-lockfile --ignore-scripts
       - name: What the trial is made of, and its runner compiled and connected (bun test)
         run: bun test ./desktop-device/trial/tests/check-source.ts ./desktop-device/trial/tests/check-guard.ts ./desktop-device/trial/tests/check-included.ts ./desktop-device/trial/tests/check-runner.ts
+      - name: Whose each record of Windows' auditing is
+        run: ./desktop-device/trial/tests/check-deeds.ps1
       # Apart from the build, which runs a lot of other people's code and gets no token.
       - name: Which commit of each pull request it holds
         env:

@@ -53,6 +53,8 @@ Windows 不拦同一个账户里的程序互相读文件，所以能绕开文件
 - `bun test ./desktop-device/trial/tests/check-source.ts`：派生出来的源码。`check-guard.ts`：放行规则。
   `check-included.ts`：包里写的提交号对不对。
   `check-runner.ts`：编译出来的 runner 真的连上、做事、被拒绝。路径前面的 `./` 不能少。
+- `tests/check-deeds.ps1`：下面的审计把每条记录算在哪个程序头上。程序结束后，它的进程号会再给别的程序，有时很快，
+  所以要连时间一起认。
 - `tests/isolation-windows.ps1`（云端 Windows 上跑）：装好发布过的 0.2.28 并配对、上线，再开、用、关、删
   试用版。两个客户端都以普通权限打开，和双击一样（`ordinary.cs`；云端机器默认什么都是管理员，那样看到的不算数）。
   用 Windows 自己的审计看试用版的每个进程打开过什么、连过哪里、查过什么域名，并把正式版的文件、
