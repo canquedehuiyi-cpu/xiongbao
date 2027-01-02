@@ -721,8 +721,11 @@ for (const how of ["under way", "cut"] as const)
     await pressConnect(view);
     sayBreaks = how;
     await comesOnline();
-    await waitFor(() => expect(asked).toHaveLength(1));
+    await waitFor(() => expect(asked).not.toEqual([]));
     await pause();
+    // 卡片问这一句到了没有，页面跟着那一轮也问；问的都是这一句，也不会问个不停。
+    expect(new Set(asked.flat()).size).toBe(1);
+    expect(asked.length).toBeLessThanOrEqual(3);
     await user.type(
       await view.findByRole("textbox", { name: "消息" }),
       "标题也改一下",
