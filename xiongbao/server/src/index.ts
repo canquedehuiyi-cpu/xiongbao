@@ -439,8 +439,10 @@ import { connectComputerTools } from "./devices/connect-offer-tool";
 import {
   createDeviceQueue,
   dropWaitingActions,
+  giveUpTurns,
   giveUpWaiting,
   type StoppedConversation,
+  type StoppedTurns,
 } from "./devices/queue";
 import {
   createQueuedResultNotices,
@@ -1104,11 +1106,13 @@ await startupLifecycle.run(async (startup) => {
   /** They pressed stop in this conversation, or said so in their chat app (`delivery/chat-stop.ts`). */
   const giveUpStopped = async (
     tenantId: string,
-    stopped: StoppedConversation,
+    stopped: StoppedConversation | StoppedTurns,
   ) => {
     const computers = await runAsTenant(tenantId, () =>
       database.transaction((transaction) =>
-        giveUpWaiting(transaction, tenantId, stopped),
+        "threadId" in stopped
+          ? giveUpWaiting(transaction, tenantId, stopped)
+          : giveUpTurns(transaction, tenantId, stopped),
       ),
     );
     tellGivenUp(computers);
@@ -5695,9 +5699,9 @@ await startupLifecycle.run(async (startup) => {
             )
           : false;
       },
-      stop: createChatStop(localThreadRunner, (ownerUserId, threadId) =>
-        giveUpStopped(ownerUserId, { threadId }),
-      ),
+      stop: createChatStop(localThreadRunner, giveUpStopped),
+      giveUpSaid: ({ ownerUserId, agentId }, bindingId) =>
+        giveUpStopped(ownerUserId, { bindingId, agentId }),
     },
     notifyEvent: (event) => responsibilityEngine.ingest(event),
     runTurn: async (input) => {

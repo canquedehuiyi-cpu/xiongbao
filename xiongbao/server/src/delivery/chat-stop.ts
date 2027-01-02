@@ -7,8 +7,8 @@ import { textOf } from "../agents/message-text";
  * (`giveUp`, `devices/queue.ts`). Having taken only that back counts as stopped too, for to the person it was
  * the same work; otherwise their word is passed on to the employee, and the computer still does it later.
  *
- * With a `runId`, only that one turn is meant. If it is not at work, what goes on in the conversation was asked
- * for elsewhere, and nothing of it is touched.
+ * With a `runId`, only that one turn is meant, in a conversation the chat is no longer joined to: the rest of
+ * what goes on or waits there was asked for elsewhere, and nothing of it is touched.
  *
  * Answers what they had asked for, if that is known, or nothing where there was nothing to stop.
  */
@@ -19,7 +19,10 @@ export const createChatStop =
       stop(input: { threadId: string }): Promise<boolean | undefined>;
       stopWorkOn(threadId: string, runId: string): Promise<boolean | undefined>;
     },
-    giveUp: (ownerUserId: string, threadId: string) => Promise<unknown[]>,
+    giveUp: (
+      ownerUserId: string,
+      stopped: { threadId: string } | { turn: string },
+    ) => Promise<unknown[]>,
   ) =>
   async (
     { ownerUserId, threadId }: { ownerUserId: string; threadId: string },
@@ -29,8 +32,10 @@ export const createChatStop =
     const stopped = await (runId
       ? runner.stopWorkOn(threadId, runId)
       : runner.stop({ threadId }));
-    if (runId && !stopped) return undefined;
-    const givenUp = await giveUp(ownerUserId, threadId);
+    const givenUp = await giveUp(
+      ownerUserId,
+      runId ? { turn: runId } : { threadId },
+    );
     if (!stopped && givenUp.length === 0) return undefined;
-    return asked ? { asked } : {};
+    return stopped && asked ? { asked } : {};
   };

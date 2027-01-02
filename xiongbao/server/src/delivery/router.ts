@@ -286,6 +286,11 @@ export function createDeliveryRouter(deps: {
       scope: DeliveryScope,
       runId?: string,
     ): Promise<{ asked?: string } | undefined>;
+    /**
+     * Takes back what the turns of what was said in this chat have waiting for a computer, ended or not, in
+     * whichever conversation they were. Answers the computers.
+     */
+    giveUpSaid?(scope: DeliveryScope, bindingId: string): Promise<unknown[]>;
   };
   /** Says one line in a Bot's own conversation, no model asked. */
   say?(input: {
@@ -590,10 +595,10 @@ export function createDeliveryRouter(deps: {
    * 可停的答 undefined，那句话照常交给员工。正要开工的也停（{@link began}）：宁可多停，不可漏停。
    *
    * 这个会话先前连着的那段对话里，他从这里说的也停（`line.elsewhere`）：在他眼里是同一个会话。那段里别处说的不动，除非是这里
-   * 说的正等着的那一件：先回他的那句说的就是它。
+   * 说的正等着的那一件：先回他的那句说的就是它。从这里说的、早就说完了的，还有步骤在等电脑上线，也一起作废。
    */
   async function stopAll(
-    { line, stop }: NonNullable<typeof deps.waiting>,
+    { line, stop, giveUpSaid }: NonNullable<typeof deps.waiting>,
     scope: DeliveryScope,
     id: string,
     bindingId: string,
@@ -620,6 +625,7 @@ export function createDeliveryRouter(deps: {
         : [undefined];
       for (const runId of runs) halted.push(await stop(where, runId));
     }
+    if ((await giveUpSaid?.(scope, bindingId))?.length) halted.push({});
     const at = halted.filter((one) => one !== undefined);
     if (!at.length && !starting.length && !dropped.length) return undefined;
     const asked = at.flatMap((one) => (one.asked ? [one.asked] : []));

@@ -21,7 +21,12 @@ import {
 } from "drizzle-orm";
 import { dropAcpTurnsOf } from "../agents/acp/account-cut";
 import type { Database } from "../db/client";
-import { registeredDevices, threadRuns, workItems } from "../db/schema";
+import {
+  deliveryInbox,
+  registeredDevices,
+  threadRuns,
+  workItems,
+} from "../db/schema";
 import { accessLost } from "../tenant/access";
 import { actAs } from "../tenant/act-as";
 import { runAsTenant } from "../tenant/context";
@@ -329,7 +334,7 @@ async function giveUp(
   for (const { kind } of devices) await transaction.execute(deviceLock(kind));
   if (devices.length === 0) return [];
   // Only where the lock is held: what has been queued for another computer since may just be going out.
-  await transaction
+  const gone = await transaction
     .update(workItems)
     .set(givenUp(why))
     .where(
@@ -340,11 +345,12 @@ async function giveUp(
           devices.map(({ kind }) => kind),
         ),
       ),
-    );
-  return devices.map(({ kind }) => ({
-    tenantId,
-    deviceId: kind.slice(prefix.length),
-  }));
+    )
+    .returning({ kind: workItems.kind });
+  // Not where it had just gone out by the time the lock was had: there it is being done.
+  return devices
+    .filter(({ kind }) => gone.some((each) => each.kind === kind))
+    .map(({ kind }) => ({ tenantId, deviceId: kind.slice(prefix.length) }));
 }
 
 /** Concluded without having been sent, and why. */
@@ -552,6 +558,39 @@ export async function giveUpWaiting(
     calledOffFor(tenantId, why),
   );
 }
+
+/**
+ * 「停下」 said in a chat app, about what it is no longer joined to (`delivery/chat-stop.ts`): what these turns
+ * have waiting for a computer that is away. Either one `turn`, which was stopped, or every one of what the
+ * person said to this employee in that chat (`bindingId`), in whichever conversation that was and however long
+ * ago it ended. What was asked for elsewhere in those conversations is left alone. In the person's own frame;
+ * answers as {@link giveUpWaiting}.
+ */
+export async function giveUpTurns(
+  transaction: Handle,
+  tenantId: string,
+  of: StoppedTurns,
+): Promise<DispatchTarget[]> {
+  const asked = sql`(${workItems.payload}->'origin'->>'runId', ${workItems.payload}->'origin'->>'turn')`;
+  if ("turn" in of)
+    // For a step of it that is still on its way to the queue.
+    await writeTakenBack(transaction, tenantId, `turn:${of.turn}`, {
+      why: "stopped",
+    });
+  return giveUp(
+    transaction,
+    tenantId,
+    "turn" in of
+      ? sql`${of.turn} in ${asked}`
+      : sql`exists (select 1 from ${deliveryInbox} said
+          where said.tenant_id = ${tenantId} and said.binding_id = ${of.bindingId}
+            and said.agent_id = ${of.agentId} and said.id in ${asked})`,
+    calledOffFor(tenantId, "stopped"),
+  );
+}
+export type StoppedTurns =
+  | { turn: string }
+  | { bindingId: string; agentId: string };
 
 /**
  * A removed computer takes what still waits for it along. The approval behind a waiting action was

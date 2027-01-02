@@ -79,8 +79,13 @@ import {
 } from "../src/devices/channel";
 import {
   createDeviceQueue,
+  deviceLock,
+  giveUpTurns,
   giveUpWaiting,
   notDone,
+  runnerQueueKind,
+  type StoppedConversation,
+  type StoppedTurns,
 } from "../src/devices/queue";
 import {
   createQueuedResultNotices,
@@ -2866,18 +2871,40 @@ async function inChatApp(here: World) {
     place,
   });
   const messages = createDeliveryStore(database);
-  await here.as(() =>
-    messages.bind({
-      ownerUserId: here.tenant,
-      agentId: here.botId,
-      channelId: here.channelId,
-      threadId: here.threadId,
-      transport: "wecom",
-      realm: suite,
-      identity: here.tenant,
-      address: here.tenant,
-    }),
-  );
+  /** What a message from there does first: join the conversation the two of them used last. */
+  const joins = () =>
+    here.as(async () => {
+      const channel = await conversations.direct(here.actor, here.botId);
+      const [mapped] = await database
+        .select({ threadId: intelligenceChannelMappings.threadId })
+        .from(intelligenceChannelMappings)
+        .where(eq(intelligenceChannelMappings.channelId, channel.id));
+      if (!mapped) throw new Error("no thread");
+      await messages.bind({
+        ownerUserId: here.tenant,
+        agentId: here.botId,
+        channelId: channel.id,
+        threadId: mapped.threadId,
+        transport: "wecom",
+        realm: suite,
+        identity: here.tenant,
+        address: here.tenant,
+      });
+    });
+  const giveUp = async (
+    tenantId: string,
+    stopped: StoppedConversation | StoppedTurns,
+  ) => {
+    const computers = await runAsTenant(tenantId, () =>
+      database.transaction((transaction) =>
+        "threadId" in stopped
+          ? giveUpWaiting(transaction, tenantId, stopped)
+          : giveUpTurns(transaction, tenantId, stopped),
+      ),
+    );
+    void tell(computers);
+    return computers;
+  };
   const router = createDeliveryRouter({
     store: messages,
     queue: createWorkQueue(database),
@@ -2888,15 +2915,9 @@ async function inChatApp(here: World) {
       line: createInboundLine(database),
       goingOn: async ({ threadId }, id) =>
         (await turns.waitsBehind(threadId, id)) !== undefined,
-      stop: createChatStop(turns, async (tenantId, threadId) => {
-        const computers = await runAsTenant(tenantId, () =>
-          database.transaction((transaction) =>
-            giveUpWaiting(transaction, tenantId, { threadId }),
-          ),
-        );
-        void tell(computers);
-        return computers;
-      }),
+      stop: createChatStop(turns, giveUp),
+      giveUpSaid: ({ ownerUserId, agentId }, bindingId) =>
+        giveUp(ownerUserId, { bindingId, agentId }),
     },
     runTurn: (input) =>
       asPersonsMessage(input.runId, () =>
@@ -2921,6 +2942,7 @@ async function inChatApp(here: World) {
     providers: {},
   });
   const say = async (text: string) => {
+    await joins();
     const answer = await router.converse({
       transport: "wecom",
       realm: suite,
@@ -2973,6 +2995,102 @@ test("「停下」 said in a chat app when only the queued step is left: taken b
   here.comesOnline();
   await settle(500);
   expect(here.ran).toEqual([]);
+}, 20_000);
+
+/** They open another conversation with the same employee on the page, and say something there. */
+const talksElsewhere = (here: World) =>
+  here.as(async () => {
+    const channel = await conversations.create(here.actor, [here.botId]);
+    const [mapped] = await database
+      .select({ id: intelligenceChannelMappings.threadId })
+      .from(intelligenceChannelMappings)
+      .where(eq(intelligenceChannelMappings.channelId, channel.id));
+    if (!mapped) throw new Error("no thread");
+    await database
+      .insert(threads)
+      .values({ ...mapped, agentId: here.botId, messagesSnapshot: [] })
+      .onConflictDoNothing();
+    await conversations.recordActivity(
+      here.actor,
+      channel.id,
+      { text: "something else", agentId: null, at: new Date() },
+      { id: randomUUID() },
+    );
+  });
+
+test("「停下」 said in a chat app that has since joined another conversation: the step it left in the first is taken back, and only that", async () => {
+  const here = await world("chat-stop-moved");
+  const { place, say, asksFor } = await inChatApp(here);
+  await here.asks("echo page", { runId: await here.turn() });
+  await here.asks("echo beside", {
+    in: here.beside,
+    runId: await here.turn(here.beside.threadId, here.beside.botId),
+  });
+  const { over, turn } = await asksFor("contract");
+  turn.finish();
+  await over;
+  await talksElsewhere(here);
+  expect(await say("停下")).toContain("停下了");
+  expect(place.told).toHaveLength(1);
+  const again = await asksFor("again");
+  again.turn.finish();
+  await again.over;
+  here.comesOnline();
+  await settle(500);
+  expect(here.ran.toSorted()).toEqual([
+    "echo again",
+    "echo beside",
+    "echo page",
+  ]);
+  const givenUp = (await here.told()).filter((line) => line.includes("作废"));
+  expect(givenUp).toHaveLength(1);
+  expect(givenUp[0]).toContain("echo contract");
+}, 20_000);
+
+test("「停下」 said in a chat app that has since joined another conversation: what it asked for in the first stops, what the page asked for there stays", async () => {
+  const here = await world("chat-stop-beside");
+  const { say, asksFor } = await inChatApp(here);
+  await here.asks("echo page", { runId: await here.turn() });
+  const { over, turn } = await asksFor("weekly");
+  await talksElsewhere(here);
+  expect(await say("停下")).toContain("「weekly」停下了");
+  await over;
+  expect(turn.state).toBe("aborted");
+  here.comesOnline();
+  await settle(500);
+  expect(here.ran).toEqual(["echo page"]);
+}, 20_000);
+
+test("「停下」 said in a chat app just as the computer takes the step: it is not said to have stopped", async () => {
+  const here = await world("chat-stop-taken");
+  const { place, say, asksFor } = await inChatApp(here);
+  const { over, turn } = await asksFor("contract");
+  turn.finish();
+  await over;
+  const kind = runnerQueueKind(here.target);
+  const taken = Promise.withResolvers<void>();
+  const sent = Promise.withResolvers<void>();
+  const taking = here.as(() =>
+    database.transaction(async (transaction) => {
+      await transaction.execute(deviceLock(kind));
+      await transaction
+        .update(workItems)
+        .set({ attempts: 1, claimedBy: "computer" })
+        .where(eq(workItems.kind, kind));
+      taken.resolve();
+      await sent.promise;
+    }),
+  );
+  await taken.promise;
+  const passedOn = say("停下");
+  await settle(300);
+  sent.resolve();
+  await taking;
+  await poll(() => place.told.length === 2);
+  const next = place.told[1];
+  next?.finish();
+  expect(await passedOn).not.toContain("停下了");
+  if (next) await whenRunPersisted(next.runId);
 }, 20_000);
 
 test("「停下」 said in a chat app with nothing left to stop goes to the employee as before", async () => {
